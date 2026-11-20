@@ -24,3 +24,7 @@ with two compile errors in xpu-native; the lead banked the work:
 - memtester limitation: RLIMIT_MEMLOCK caps a locked test at ~15.7 GiB,
   so only 12 GiB was lock-tested of 125 GiB. A fuller test needs a
   root-raised limit; noted for the lead.
+
+- 2026-11-20 follow-up (lead): fuller locked test completed — memtester 4.5.1
+  48 GiB, 1 loop, root-raised mlock (ulimit -l unlimited), all patterns OK,
+  0 failing addresses (/tmp/memtest48g.log). Supersedes the 12 GiB partial.
