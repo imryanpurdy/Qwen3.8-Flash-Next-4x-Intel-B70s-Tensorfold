@@ -537,6 +537,8 @@ pub const Runner = struct {
     pub const saveSlot = slot_states.saveSlot;
     pub const restoreSlot = slot_states.restoreSlot;
     pub const dropSnap = slot_states.dropSnap;
+    pub const demoteSnap = slot_states.demoteSnap;
+    pub const promoteSnap = slot_states.promoteSnap;
     pub const unallocatedSlots = slot_states.unallocatedSlots;
     pub const ensure = slot_states.ensure;
 
@@ -591,7 +593,11 @@ test "every open starts from the process's options, and a second runner is refus
     try std.testing.expectError(error.RunnerOpen, Runner.init("/nonexistent", 4096));
 }
 
+/// The pinned-host-RAM prompt-cache tier's bookkeeping (`--prompt-cache-host-gib`): pure, tested on the host.
+pub const snap_host = @import("snap_host.zig");
+
 test {
     _ = @import("prompt_tail.zig");
+    _ = @import("snap_host.zig");
     _ = @import("runner_drain_test.zig");
 }

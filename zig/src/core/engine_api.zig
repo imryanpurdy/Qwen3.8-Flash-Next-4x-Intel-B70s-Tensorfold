@@ -303,6 +303,9 @@ pub const Open = struct {
     record: ?[]const u8 = null,
     speed_up: ?[]const u8 = null,
     prompt_cache_gib: ?f64 = null,
+    /// --prompt-cache-host-gib: pinned host RAM the prompt cache's demoted states may hold (null or 0: no host tier).
+    /// Families without a host tier refuse it.
+    prompt_cache_host_gib: ?f64 = null,
     prompt_cache_over_cap: bool = false,
     ssd_experts_gib: ?f64 = null,
     ple_on_ssd: bool = false,

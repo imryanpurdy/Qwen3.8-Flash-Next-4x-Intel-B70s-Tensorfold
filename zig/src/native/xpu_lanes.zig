@@ -10,8 +10,10 @@ const Allocator = std.mem.Allocator;
 const ring = 64;
 const TAP_ROW = 5 * xq.D * 2; // bf16 [5 D]
 
-/// A kept prompt state (prompt cache): the slot's states after `at` tokens and its DFlash2 context.
-pub const Kept = struct { snap: xq.Runner.Snap, ctx: ?*anyopaque = null, range: [2]u32 = .{ 0, 0 } };
+/// A kept prompt state (prompt cache): the slot's states after `at` tokens and its DFlash2 context. `id` names it in
+/// the host tier's ledger and `key` is the hash of the prompt prefix it stands after, so a demoted state is found again
+/// by the exact prefix (never another prompt's rows).
+pub const Kept = struct { snap: xq.Runner.Snap, ctx: ?*anyopaque = null, range: [2]u32 = .{ 0, 0 }, id: u32 = 0, key: u64 = 0 };
 
 pub const Lanes = struct {
     gpa: Allocator,
@@ -42,6 +44,11 @@ pub const Lanes = struct {
     wrap: ?*lanes.drafted.Drafted = null, // the drafter in front of this backend for lane rounds
     prompt_skip: u32 = 0, // a prefill's first rows the drafter never reads (further than WIN from the prompt's end)
     costs: [16]lanes.config.Cost = undefined, // a window's ms by rows (verify and keep), timed by measure()
+    /// --prompt-cache-host-gib: the pinned-host-RAM tier's bookkeeping. 0: off, an evicted state is freed as before.
+    ledger: xq.snap_host.Ledger = .init(0),
+    host_kept: [xq.snap_host.MAX_ENTRIES]?*Kept = @splat(null), // the states it holds (the ledger owns their ids)
+    next_kept: u32 = 0,
+    closing: bool = false, // the lane host is closing: offer() frees instead of demoting
     timed: usize = 0,
 
     pub const max_slots = xq.MAX_SLOTS;
@@ -221,6 +228,9 @@ pub const Lanes = struct {
                     }
                 }
             } else s.reuse_failed = true;
+        } else if (b.hostTake(slot, ids)) |at_host| { // no VRAM state: a demoted one, promoted back
+            at = at_host;
+            s.cached = at_host;
         }
         if (b.drafter != null) b.prompt_skip = @intCast((ids.len -| xq.drafter.WIN) -| at);
         // chunks cut where the request's chunks and the cache's marks are, as a fresh pass cuts them
@@ -257,6 +267,10 @@ pub const Lanes = struct {
         errdefer b.gpa.destroy(k);
         k.* = .{ .snap = try b.runner.saveSlot(slot, at) };
         errdefer b.runner.dropSnap(k.snap);
+        k.id = b.next_kept;
+        b.next_kept +%= 1;
+        k.key = xq.snap_host.prefixHash(s.prompt(), at);
+        b.ledger.add(k.id, k.key, at, b.keptBytes(k)) catch {}; // full: the state stays VRAM-only, freed on drop
         if (b.drafter) |d| {
             const buf = try b.runner.d.alloc_(Drafter.ctxBytes());
             errdefer xq.freeAfterQueue(&b.runner.d, buf); // saveCtx's copies may be queued
@@ -266,14 +280,96 @@ pub const Lanes = struct {
         return k;
     }
 
+    /// An evicted kept state: demoted to the host tier when --prompt-cache-host-gib leaves room (the tier owns it
+    /// then), else freed. A refusal drops it: the store's LRU already chose what goes.
     pub fn keepDrop(b: *Lanes, k: *Kept) void {
+        if (b.hostOffer(k)) return;
+        b.keepFree(k);
+    }
+
+    fn keepFree(b: *Lanes, k: *Kept) void {
         b.runner.dropSnap(k.snap);
         if (k.ctx) |x| xq.freeAfterQueue(&b.runner.d, x);
         b.gpa.destroy(k);
     }
 
+    /// The bytes a kept state takes on every rank together: the prompt cache's charge for it.
+    fn keptBytes(b: *Lanes, k: *const Kept) u64 {
+        const ctx: u64 = if (b.drafter != null) Drafter.ctxBytes() * b.runner.tp else 0;
+        return b.runner.snapBytes(k.snap.at) * b.runner.tp + ctx;
+    }
+
+    /// VRAM -> pinned host, if the host budget takes it. False: the caller frees the state.
+    fn hostOffer(b: *Lanes, k: *Kept) bool {
+        if (b.closing or !b.ledger.enabled()) return false;
+        switch (b.ledger.demote(k.id)) {
+            .demoted, .demoted_after_dropping => {},
+            else => {
+                b.ledger.remove(k.id);
+                return false;
+            },
+        }
+        b.runner.demoteSnap(&k.snap) catch {
+            b.ledger.remove(k.id); // the copies failed: the bytes are still the device's, free them
+            return false;
+        };
+        b.host_kept[k.id % xq.snap_host.MAX_ENTRIES] = k;
+        return true;
+    }
+
+    /// A host-tier state standing after a prefix of `ids`, promoted and restored into `slot`: the prefill goes on from
+    /// its `at`. Null: no host state matches (or the promotion failed and the caller prefills from 0).
+    fn hostTake(b: *Lanes, slot: u32, ids: []const u32) ?u32 {
+        if (b.closing or !b.ledger.enabled()) return null;
+        var marks: [xq.snap_host.MAX_ENTRIES]u32 = undefined;
+        var n: usize = 0;
+        for (b.ledger.entries[0..b.ledger.len]) |e| {
+            if (!e.host or e.at == 0 or e.at > ids.len) continue;
+            marks[n] = e.at;
+            n += 1;
+        }
+        std.mem.sort(u32, marks[0..n], {}, std.sort.asc(u32));
+        // one pass over the ids: the hash after each candidate depth, deepest last
+        var h = std.hash.Wyhash.init(0);
+        var done: u32 = 0;
+        for (marks[0..n]) |m| {
+            h.update(std.mem.sliceAsBytes(ids[done..m]));
+            done = m;
+            var probe = h;
+            probe.update(std.mem.asBytes(&m));
+            const e = b.ledger.findHost(probe.final()) orelse continue;
+            const k = b.host_kept[e.id % xq.snap_host.MAX_ENTRIES] orelse continue;
+            if (k.id != e.id) continue;
+            if (b.ledger.promote(e.id) != .promoted) continue;
+            b.runner.promoteSnap(&k.snap) catch {
+                b.ledger.remove(e.id);
+                return null;
+            };
+            b.restoreKept(slot, k) catch {
+                b.ledger.remove(e.id);
+                b.keepFree(k);
+                return null;
+            };
+            b.ledger.remove(e.id); // restored: the promoted buffers and the host bytes are done
+            b.host_kept[e.id % xq.snap_host.MAX_ENTRIES] = null;
+            b.keepFree(k);
+            return m;
+        }
+        return null;
+    }
+
+    /// Frees every host-tier state (the lane host is closing: nothing is demoted, the pinned RAM goes back).
+    pub fn hostTierFree(b: *Lanes) void {
+        b.closing = true;
+        for (&b.host_kept) |*slot_k| if (slot_k.*) |k| {
+            b.keepFree(k);
+            slot_k.* = null;
+        };
+        b.ledger.clear();
+    }
+
     fn restoreKept(b: *Lanes, slot: u32, k: *const Kept) !void {
-        try b.runner.restoreSlot(slot, k.snap);
+        try b.runner.restoreSlot(slot, @constCast(&k.snap));
         if (b.drafter) |d| try d.restoreCtx(slot, k.ctx orelse return error.NoContext, k.range);
     }
 

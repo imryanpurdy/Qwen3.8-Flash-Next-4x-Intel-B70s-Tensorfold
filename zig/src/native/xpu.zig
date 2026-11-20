@@ -80,6 +80,7 @@ const LaneServed = struct {
     fn close(ptr: *anyopaque) void {
         const h: *LaneServed = @ptrCast(@alignCast(ptr));
         h.host.stop();
+        h.back.hostTierFree(); // the pinned-host tier's states, before the store drops what it holds
         if (h.cache) |*store| store.deinit();
         h.core.deinit();
         if (h.wrap) |*w| w.deinit();
@@ -121,6 +122,13 @@ fn cacheBudget(o: api.Open) u64 {
     return if (gib > 0) std.math.lossyCast(u64, gib * (1 << 30)) else 0;
 }
 
+/// --prompt-cache-host-gib: pinned host RAM the demoted states may hold (0 or unset: no host tier). It is not part of
+/// the card's budget: the states leave VRAM when they are demoted, so the prompt cache and --context stop competing.
+fn hostBudget(o: api.Open) u64 {
+    const gib = o.prompt_cache_host_gib orelse 0.0;
+    return if (gib > 0) std.math.lossyCast(u64, gib * (1 << 30)) else 0;
+}
+
 /// Streams the loaded card holds: each one past the first a GDN state and `context` tokens of K/V; 0 when none fits.
 fn slotsThatFit(runner: *xq.Runner, want: u32, reserve: u64) !u32 {
     const margin: u64 = 2 << 30; // activations of later chunks, the drafter's growth
@@ -131,6 +139,7 @@ fn slotsThatFit(runner: *xq.Runner, want: u32, reserve: u64) !u32 {
 
 fn openLanes(gpa: Allocator, io: std.Io, runner: *xq.Runner, drafter: ?*Drafter, o: api.Open, context: u32) !api.Opened {
     const budget = cacheBudget(o);
+    const host_budget = hostBudget(o);
     const slots = try slotsThatFit(runner, @min(@max(o.lanes, 1), xq.MAX_SLOTS), budget);
     if (slots == 0) return error.StreamDoesNotFit;
     const h = try gpa.create(LaneServed);
@@ -141,6 +150,7 @@ fn openLanes(gpa: Allocator, io: std.Io, runner: *xq.Runner, drafter: ?*Drafter,
     h.gpa = gpa;
     h.cache = null; // gpa.create leaves the defaults unset
     h.back = .{ .gpa = gpa, .runner = runner, .drafter = drafter, .pick = pickCtx, .pick_ctx = gpa_box, .slots = slots };
+    h.back.ledger = xq.snap_host.Ledger.init(host_budget);
     if (std.c.getenv("XPU_BLOCK")) |v| h.back.block = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 8;
     if (std.c.getenv("XPU_TREE")) |v| h.back.nodes = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 15;
     if (drafter != null) {
@@ -170,7 +180,7 @@ fn openLanes(gpa: Allocator, io: std.Io, runner: *xq.Runner, drafter: ?*Drafter,
         h.cache = api.prompt_cache.Store.init(gpa, .{ .ptr = h, .vtable = &.{ .bytes = Snaps.bytes, .save = Snaps.save, .restore = Snaps.restore, .drop = Snaps.drop } }, .{ .planned = true, .grid = 64 }, budget);
         h.host.cache = &h.cache.?;
         h.host.info_.prompt_cache = true;
-        std.log.info("qwen27-xpu: prompt cache of {d:.1} GiB", .{@as(f64, @floatFromInt(budget)) / (1 << 30)});
+        std.log.info("qwen27-xpu: prompt cache of {d:.1} GiB{s}", .{ @as(f64, @floatFromInt(budget)) / (1 << 30), if (host_budget > 0) " plus a pinned-host tier" else "" });
     }
     errdefer if (h.cache) |*store| store.deinit();
     try h.host.start();
