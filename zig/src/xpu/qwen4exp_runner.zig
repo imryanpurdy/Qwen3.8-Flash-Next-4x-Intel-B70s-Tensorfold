@@ -164,6 +164,7 @@ pub const Runner = struct {
             .logit_rows = try gpa.alloc(f32, 16 * VOCAB),
         };
         try l1.resetStates(g);
+        for (0..4) |k| std.debug.print("flash: card {d} allocated {d:.2} GiB after load (context {d})\n", .{ k, @as(f64, @floatFromInt(g.tp.devs[k].g.deviceBytes())) / (1 << 30), context });
         return r;
     }
 

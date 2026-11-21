@@ -701,15 +701,15 @@ const Layer = struct {
     shd: []u16,
     gu: []u16,
     dn: []u16,
-    d_wq: *anyopaque,
-    d_wout: *anyopaque,
-    d_wout16: *anyopaque,
+    d_wq: ?*anyopaque = null, // the widened plane: diagnostic modes only (lean leaves it null)
+    d_wout: ?*anyopaque = null, // the widened plane: diagnostic modes only (lean leaves it null)
+    d_wout16: ?*anyopaque = null, // the widened plane: diagnostic modes only (lean leaves it null)
     d_gate: *anyopaque,
     d_gu: *anyopaque,
     d_dn: *anyopaque,
-    d_shg: *anyopaque,
-    d_shu: *anyopaque,
-    d_shd: *anyopaque,
+    d_shg: ?*anyopaque = null, // the widened plane: diagnostic modes only (lean leaves it null)
+    d_shu: ?*anyopaque = null, // the widened plane: diagnostic modes only (lean leaves it null)
+    d_shd: ?*anyopaque = null, // the widened plane: diagnostic modes only (lean leaves it null)
     // Full-attention layers (interval 4) carry these instead of the GDN mixer; GDN layers leave
     // them empty/undefined. The attention path is the parity-proven 27B prep + decode + gate.
     aq: []u16,
@@ -719,10 +719,10 @@ const Layer = struct {
     awo16: []u16,
     qn: []u16,
     kn: []u16,
-    d_aq: *anyopaque,
-    d_ak: *anyopaque,
-    d_av: *anyopaque,
-    d_awo16: *anyopaque,
+    d_aq: ?*anyopaque = null, // the widened plane: diagnostic modes only (lean leaves it null)
+    d_ak: ?*anyopaque = null, // the widened plane: diagnostic modes only (lean leaves it null)
+    d_av: ?*anyopaque = null, // the widened plane: diagnostic modes only (lean leaves it null)
+    d_awo16: ?*anyopaque = null, // the widened plane: diagnostic modes only (lean leaves it null)
     d_qn: *anyopaque,
     d_iqk: ?*anyopaque = null, // the indexer's projection [640][2560] bf16 (4 query heads + 1 key head)
     d_gq: ?*anyopaque = null, // its q_layernorm / k_layernorm gammas as stored, f32 [128] (qsa.cl adds 1)
@@ -749,8 +749,9 @@ pub var lean = false;
 var use_mx = true;
 
 /// A dense projection on the serving path: the MXFP8 plane, or with Q4_MX=0 (lean off) the widened one.
-fn denseMm(d: *dv.Dev, x: *anyopaque, mw: dv.MxW, wide: *anyopaque, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize, x_f16: bool) !void {
+fn denseMm(d: *dv.Dev, x: *anyopaque, mw: dv.MxW, wide_: ?*anyopaque, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize, x_f16: bool) !void {
     if (use_mx or lean) return dv.gemmMx(d, x, mw, y, rows, n, k, out_mode, yld, x_f16);
+    const wide = wide_ orelse return error.NoWidePlane;
     if (x_f16) return dv.gemmF16(d, x, wide, y, rows, n, k, out_mode, yld);
     return dv.gemmBf16(d, x, wide, y, rows, n, k, out_mode, yld);
 }
@@ -816,15 +817,9 @@ fn loadLayer(c: *ck.Ck, d: *dv.Dev, layer: usize, with_experts: bool) !Layer {
         .shd = try c.mxBf16(gpa, try nm("mlp.shared_expert.down_proj.weight", layer), HID, MOE),
         .gu = try gpa.alloc(u16, if (with_experts) 8 * 2 * MOE * HID else 0),
         .dn = try gpa.alloc(u16, if (with_experts) 8 * HID * MOE else 0),
-        .d_wq = undefined,
-        .d_wout = undefined,
-        .d_wout16 = undefined,
         .d_gate = undefined,
         .d_gu = undefined,
         .d_dn = undefined,
-        .d_shg = undefined,
-        .d_shu = undefined,
-        .d_shd = undefined,
         .aq = try gpa.alloc(u16, if (attn) AQW * D else 0),
         .ak = try gpa.alloc(u16, if (attn) 512 * D else 0),
         .av = try gpa.alloc(u16, if (attn) 512 * D else 0),
@@ -832,10 +827,6 @@ fn loadLayer(c: *ck.Ck, d: *dv.Dev, layer: usize, with_experts: bool) !Layer {
         .awo16 = try gpa.alloc(u16, if (attn) D * OD else 0),
         .qn = try gpa.alloc(u16, if (attn) 256 else 0),
         .kn = try gpa.alloc(u16, if (attn) 256 else 0),
-        .d_aq = undefined,
-        .d_ak = undefined,
-        .d_av = undefined,
-        .d_awo16 = undefined,
         .d_qn = undefined,
         .d_kn = undefined,
     };
@@ -1044,7 +1035,7 @@ fn statU16(tag: []const u8, b: []const u16, fp16: bool) void {
 
 fn devGdn(d: *dv.Dev, a: dv.GdnA, pout: *anyopaque, mix: *anyopaque, l: *const Layer, br: *anyopaque, rows: usize) !void {
     var t0 = nowNs();
-    try dv.gemmBf16(d, mix, l.d_wq, pout, rows, GDN_W, D, 2, GDN_IN);
+    try dv.gemmBf16(d, mix, (l.d_wq orelse return error.NoWidePlane), pout, rows, GDN_W, D, 2, GDN_IN);
     try d.sync();
     projLog("qkv", GDN_W, D, rows, 2, t0);
     if (DBG) {
@@ -1087,7 +1078,7 @@ fn devGdn(d: *dv.Dev, a: dv.GdnA, pout: *anyopaque, mix: *anyopaque, l: *const L
     t0 = nowNs();
     // out_mode 3: f32 carrying the bf16-rounded dot. hc_writeback_norm reads the branch plane as f32
     // and rounds once at the residual, the same convention moe_combine uses.
-    try dv.gemmF16(d, a.h, l.d_wout16, br, rows, D, VD, 3, D);
+    try dv.gemmF16(d, a.h, (l.d_wout16 orelse return error.NoWidePlane), br, rows, D, VD, 3, D);
     try d.sync();
     projLog("out", D, VD, rows, 4, t0);
     if (DBG) {
@@ -1119,9 +1110,9 @@ const AttnCap = struct {
 /// the sigmoid gate, then o_proj. Same kernels as the standalone `attn` parity mode.
 fn devAttn(d: *dv.Dev, aa: dv.AttnA, mix: *anyopaque, l: *const Layer, br: *anyopaque, rows: usize, mt: *anyopaque, cap: *AttnCap) !void {
     var t0 = nowNs();
-    try dv.gemmBf16(d, mix, l.d_aq, aa.p, rows, AQW, D, 2, ATT_IN);
-    try dv.gemmBf16(d, mix, l.d_ak, dv.off(aa.p, AQW * 2), rows, 512, D, 2, ATT_IN);
-    try dv.gemmBf16(d, mix, l.d_av, dv.off(aa.p, (AQW + 512) * 2), rows, 512, D, 2, ATT_IN);
+    try dv.gemmBf16(d, mix, (l.d_aq orelse return error.NoWidePlane), aa.p, rows, AQW, D, 2, ATT_IN);
+    try dv.gemmBf16(d, mix, (l.d_ak orelse return error.NoWidePlane), dv.off(aa.p, AQW * 2), rows, 512, D, 2, ATT_IN);
+    try dv.gemmBf16(d, mix, (l.d_av orelse return error.NoWidePlane), dv.off(aa.p, (AQW + 512) * 2), rows, 512, D, 2, ATT_IN);
     try d.sync();
     projLog("aqkv", AQW + 512, D, rows, 2, t0);
     if (DBG) {
@@ -1146,7 +1137,7 @@ fn devAttn(d: *dv.Dev, aa: dv.AttnA, mix: *anyopaque, l: *const Layer, br: *anyo
         statU16("a hout", cap.h, true);
     }
     t0 = nowNs();
-    try dv.gemmF16(d, aa.h, l.d_awo16, br, rows, D, OD, 3, D);
+    try dv.gemmF16(d, aa.h, (l.d_awo16 orelse return error.NoWidePlane), br, rows, D, OD, 3, D);
     try d.sync();
     projLog("a_out", D, OD, rows, 4, t0);
 }
@@ -1273,9 +1264,9 @@ fn devMoe(d: *dv.Dev, mb: *const MoeBuf, l: *const Layer, ks: MoeKernels, rows: 
         const e: usize = items[3 * i];
         const cnt: usize = items[3 * i + 2];
         if (cnt == 0) continue;
-        const wg: *anyopaque = if (e < NL) dv.off(l.d_gu, e * 2 * MOE * HID * 2) else l.d_shg;
-        const wu: *anyopaque = if (e < NL) dv.off(l.d_gu, (e * 2 + 1) * MOE * HID * 2) else l.d_shu;
-        const wd: *anyopaque = if (e < NL) dv.off(l.d_dn, e * HID * MOE * 2) else l.d_shd;
+        const wg: *anyopaque = if (e < NL) dv.off(l.d_gu, e * 2 * MOE * HID * 2) else (l.d_shg orelse return error.NoWidePlane);
+        const wu: *anyopaque = if (e < NL) dv.off(l.d_gu, (e * 2 + 1) * MOE * HID * 2) else (l.d_shu orelse return error.NoWidePlane);
+        const wd: *anyopaque = if (e < NL) dv.off(l.d_dn, e * HID * MOE * 2) else (l.d_shd orelse return error.NoWidePlane);
         try d.launch(ks.gemm, .{ .x = (MOE + 127) / 128, .y = @intCast(cnt) }, .{
             dv.off(mb.xitem, first * HID * 2), @as(u32, HID), wg, mb.rmap_loc, mb.g, @as(u32, MOE), @as(u32, HID),
         });
@@ -1289,14 +1280,14 @@ fn devMoe(d: *dv.Dev, mb: *const MoeBuf, l: *const Layer, ks: MoeKernels, rows: 
         first += cnt;
     }
     try d.launch(ks.gemm, .{ .x = (MOE + 127) / 128, .y = @intCast(rows) }, .{
-        mb.xb, @as(u32, HID), l.d_shg, mb.rmap_loc, mb.g, @as(u32, MOE), @as(u32, HID),
+        mb.xb, @as(u32, HID), (l.d_shg orelse return error.NoWidePlane), mb.rmap_loc, mb.g, @as(u32, MOE), @as(u32, HID),
     });
     try d.launch(ks.gemm, .{ .x = (MOE + 127) / 128, .y = @intCast(rows) }, .{
-        mb.xb, @as(u32, HID), l.d_shu, mb.rmap_loc, mb.u, @as(u32, MOE), @as(u32, HID),
+        mb.xb, @as(u32, HID), (l.d_shu orelse return error.NoWidePlane), mb.rmap_loc, mb.u, @as(u32, MOE), @as(u32, HID),
     });
     try d.launch(ks.swi, .{ .x = @intCast((rows * MOE + 127) / 128) }, .{ mb.g, mb.u, mb.act, @as(u32, @intCast(rows * MOE)) });
     try d.launch(ks.gemm, .{ .x = (HID + 127) / 128, .y = @intCast(rows) }, .{
-        mb.act, @as(u32, MOE), l.d_shd, mb.rmap_sh, mb.ey, @as(u32, HID), @as(u32, MOE),
+        mb.act, @as(u32, MOE), (l.d_shd orelse return error.NoWidePlane), mb.rmap_sh, mb.ey, @as(u32, HID), @as(u32, MOE),
     });
     try dv.moeCombine(d, mb.ey, mb.wts, mb.br, rows, SLOTS);
 }
@@ -3007,10 +2998,10 @@ fn round512(tp: *TP512, c: *ck.Ck, layer: usize, l: *const Layer, mb: *const Moe
 
     // the shared expert, exactly as the fixture ran it (fn_bf16_gemm + fn_swiglu on bf16)
     try d0.copyIn(tp.xb, std.mem.sliceAsBytes(mixed_bf));
-    try d0.launch(ks.gemm, .{ .x = (MOE + 127) / 128, .y = @intCast(rows) }, .{ tp.xb, @as(u32, HID), l.d_shg, mb.rmap_loc, mb.g, @as(u32, MOE), @as(u32, HID) });
-    try d0.launch(ks.gemm, .{ .x = (MOE + 127) / 128, .y = @intCast(rows) }, .{ tp.xb, @as(u32, HID), l.d_shu, mb.rmap_loc, mb.u, @as(u32, MOE), @as(u32, HID) });
+    try d0.launch(ks.gemm, .{ .x = (MOE + 127) / 128, .y = @intCast(rows) }, .{ tp.xb, @as(u32, HID), (l.d_shg orelse return error.NoWidePlane), mb.rmap_loc, mb.g, @as(u32, MOE), @as(u32, HID) });
+    try d0.launch(ks.gemm, .{ .x = (MOE + 127) / 128, .y = @intCast(rows) }, .{ tp.xb, @as(u32, HID), (l.d_shu orelse return error.NoWidePlane), mb.rmap_loc, mb.u, @as(u32, MOE), @as(u32, HID) });
     try d0.launch(ks.swi, .{ .x = @intCast((rows * MOE + 127) / 128) }, .{ mb.g, mb.u, mb.act, @as(u32, @intCast(rows * MOE)) });
-    try d0.launch(ks.gemm, .{ .x = (HID + 127) / 128, .y = @intCast(rows) }, .{ mb.act, @as(u32, MOE), l.d_shd, mb.rmap_sh, mb.ey, @as(u32, HID), @as(u32, MOE) });
+    try d0.launch(ks.gemm, .{ .x = (HID + 127) / 128, .y = @intCast(rows) }, .{ mb.act, @as(u32, MOE), (l.d_shd orelse return error.NoWidePlane), mb.rmap_sh, mb.ey, @as(u32, HID), @as(u32, MOE) });
     try d0.sync();
     const sh = try readF32(d0, mb.ey, rows * SLOTS * HID);
     Lap.lap(rp, &tq, "shared expert");
@@ -3490,7 +3481,7 @@ pub const Qsa = struct {
     /// the cache, the blocks this chunk completes pooled, and (when any row has more than TOP complete
     /// blocks) scores and selections. Returns whether attention reads the selections.
     fn run(q: *const Qsa, d: *dv.Dev, li: usize, l: *const Layer, mix: *anyopaque, invf: *anyopaque, rows: usize, pos0: usize) !bool {
-        try denseMm(d, mix, l.m_iqk.?, l.d_iqk.?, q.ip, rows, 640, D, 1, 640, false);
+        try denseMm(d, mix, l.m_iqk.?, l.d_iqk, q.ip, rows, 640, D, 1, 640, false);
         const p0: i32 = @intCast(pos0);
         try d.launch(q.k_iq, .{ .x = @intCast(rows * 4) }, .{ q.ip, l.d_gq.?, invf, q.iq, p0 });
         try d.launch(q.k_ikc, .{ .x = @intCast((rows * 128 + 255) / 256) }, .{ q.ip, dv.off(q.ikc[li].?, pos0 * 128 * 2), @as(i32, @intCast(rows)) });
@@ -3679,7 +3670,7 @@ pub const Gen = struct {
         for (0..4) |r| {
             // diagnostic only: Sysman (zesInit) is not in every loader the engine runs under
             const m = g.tp.devs[r].g.memory() catch break;
-            std.debug.print("gen: card {d} free {d:.2} GiB of {d:.2} GiB\n", .{ r, @as(f64, @floatFromInt(m.free)) / (1 << 30), @as(f64, @floatFromInt(m.size)) / (1 << 30) });
+            std.debug.print("gen: card {d} allocated {d:.2} GiB (driver says free {d:.2} of {d:.2})\n", .{ r, @as(f64, @floatFromInt(g.tp.devs[r].g.deviceBytes())) / (1 << 30), @as(f64, @floatFromInt(m.free)) / (1 << 30), @as(f64, @floatFromInt(m.size)) / (1 << 30) });
         }
         if (!pleOff()) {
             const want: plem.Mode = if (pleStream()) .stream else .resident;
@@ -4196,6 +4187,7 @@ fn serverPid() ?i32 {
 pub fn runGen() !void {
     verbose = std.c.getenv("Q4_VERBOSE") != null;
     if (std.c.getenv("Q4_MX")) |v| use_mx = !std.mem.eql(u8, std.mem.span(v), "0");
+    if (std.c.getenv("Q4_LEAN") != null) lean = true; // the server's planes only (footprint runs)
     // one engine on the cards: a second one oversubscribes VRAM (2026-11-21 16:07Z, card 2 reset)
     if (serverPid()) |pid| {
         std.debug.print("gen: the :8022 server (pid {d}) holds the cards; stop it first (flash-stop.sh)\n", .{pid});
@@ -4340,6 +4332,7 @@ pub fn runGen() !void {
     }
     gpa.free(log64);
 
+    for (0..4) |r| std.debug.print("gen: card {d} allocated {d:.2} GiB before the continuations (context {d})\n", .{ r, @as(f64, @floatFromInt(g.tp.devs[r].g.deviceBytes())) / (1 << 30), ctx_len });
     // ---- greedy continuations through the same production path
     var prompt_buf: [1][]const u8 = undefined;
     var prompts: []const []const u8 = &[_][]const u8{

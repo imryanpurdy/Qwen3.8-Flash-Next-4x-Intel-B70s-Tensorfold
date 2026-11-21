@@ -430,7 +430,15 @@ pub const Gpu = struct {
     pub fn deviceAlloc(g: *Gpu, size: usize) Error!*anyopaque {
         var p: ?*anyopaque = null;
         try check(g.api.zeMemAllocDevice(g.context, &.{}, size, 4096, g.device, &p));
+        countDeviceBytes(g.device, size);
         return g.keepMem(p.?);
+    }
+
+    /// Bytes this process has allocated on the device (zeMemAllocDevice, never freed back here):
+    /// the reliable footprint, where the driver's free-memory query is not.
+    pub fn deviceBytes(g: *const Gpu) usize {
+        for (dev_handles[0..dev_n], 0..) |h, i| if (h == g.device) return dev_bytes[i];
+        return 0;
     }
 
     pub fn hostAlloc(g: *Gpu, size: usize) Error!*anyopaque {
@@ -550,4 +558,23 @@ test "close drains every list before it destroys anything, and destroys nothing 
     try std.testing.expect(Gpu.release(&api, null, &o));
     // both lists drained, then the kernel, both lists, the memory and the context
     try std.testing.expectEqualStrings("ssdddfd", Fake.calls[0..Fake.n]);
+}
+
+
+var dev_handles: [16]H = undefined;
+var dev_bytes: [16]usize = @splat(0);
+var dev_n: usize = 0;
+var dev_lock: u32 = 0; // a spin lock: loader threads allocate on their own cards concurrently
+
+fn countDeviceBytes(dev: H, size: usize) void {
+    while (@cmpxchgWeak(u32, &dev_lock, 0, 1, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+    defer @atomicStore(u32, &dev_lock, 0, .release);
+    for (dev_handles[0..dev_n], 0..) |h, i| if (h == dev) {
+        dev_bytes[i] += size;
+        return;
+    };
+    if (dev_n == dev_handles.len) return;
+    dev_handles[dev_n] = dev;
+    dev_bytes[dev_n] = size;
+    dev_n += 1;
 }
