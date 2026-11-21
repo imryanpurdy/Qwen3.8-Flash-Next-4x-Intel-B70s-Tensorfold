@@ -232,8 +232,6 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
 /// Qwen3.8-Flash-Next's admission: the config.json and the fixture slice are checked here; the
 /// runner that loads the NVFP4 experts is stage S2's, so a load is refused with that in the words.
 fn openQwen4(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]const u8) !?api.Opened {
-    _ = gpa;
-    _ = io;
     if (o.tp != 1 and o.tp != 2 and o.tp != 4) {
         problem.* = try std.fmt.allocPrint(a, "the XPU engine supports --tp 1, 2 or 4 for Qwen3.8-Flash-Next, not {d}", .{o.tp});
         return null;
@@ -246,8 +244,11 @@ fn openQwen4(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]
         problem.* = try std.fmt.allocPrint(a, "the XPU engine does not admit {s} as Qwen3.8-Flash-Next at layers {d}/{d} and experts {d}/{d}: {s}", .{ o.dir, slice.layers, q4cfg.max_layers, slice.experts, q4cfg.max_experts, @errorName(err) });
         return null;
     };
-    problem.* = try std.fmt.allocPrint(a, "the XPU engine admits Qwen3.8-Flash-Next (qwen4_exp_text) and checked {s} at layers {d}/{d} and experts {d}/{d}, but its runner lands in stage S2: no forward pass yet", .{ o.dir, slice.layers, q4cfg.max_layers, slice.experts, q4cfg.max_experts });
-    return null;
+    if (o.tp != 4 or slice.layers != q4cfg.max_layers or slice.experts != q4cfg.max_experts) {
+        problem.* = try std.fmt.allocPrint(a, "the XPU engine serves Qwen3.8-Flash-Next whole on four cards (--tp 4, every layer and expert), not --tp {d} at layers {d}/{d}, experts {d}/{d}", .{ o.tp, slice.layers, q4cfg.max_layers, slice.experts, q4cfg.max_experts });
+        return null;
+    }
+    return @import("xpu_flash.zig").open(a, gpa, io, o, problem);
 }
 
 fn openQwen27(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]const u8) !?api.Opened {

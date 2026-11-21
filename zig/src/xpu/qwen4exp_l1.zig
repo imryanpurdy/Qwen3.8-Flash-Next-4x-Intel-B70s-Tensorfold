@@ -16,10 +16,10 @@ const plem = @import("qwen4exp_ple_dev.zig");
 const pleref = @import("qwen4exp_ple_ref.zig");
 
 const gpa = std.heap.page_allocator;
-const T: usize = 64;
-const D: usize = 2560;
-const WIDE: usize = 10240;
-const VOCAB: usize = 248320;
+pub const T: usize = 64;
+pub const D: usize = 2560;
+pub const WIDE: usize = 10240;
+pub const VOCAB: usize = 248320;
 const NE: usize = 512;
 const NL: usize = 8; // expert matrices the fixture materialises; picks >= NL use the shared expert
 const NEP: usize = 576;
@@ -32,12 +32,12 @@ const GDN_IN: usize = 16640;
 /// and the packed weight plane only has this many rows — projecting GDN_IN rows read 160 rows past
 /// the end of the plane, which is what reset the xe engine on the last column chunk.
 const GDN_W: usize = NCONV + VD + 2 * GV;
-const NCONV: usize = 10240;
+pub const NCONV: usize = 10240;
 const VD: usize = 6144;
 const GA: usize = 16384;
 const GB: usize = 16432;
 const GK: usize = 16;
-const GV: usize = 48;
+pub const GV: usize = 48;
 const CK: usize = 64;
 const EPS: f64 = 1e-6;
 const LOW: usize = 320;
@@ -47,16 +47,26 @@ const S: usize = 4;
 // Fixture depth (rung B): layers 0,1,2 GDN + layer 3 full attention, the interval-4 dispatch.
 // Rung C escalates it: `-Dnly=N` builds the fixture at any depth up to 48, so the same chain and the
 // same clamped checker run on 8, 16, 32 and the full 48 layers.
-const NLY: usize = @import("q4_build").nly;
+pub const NLY: usize = @import("q4_build").nly;
 const NG: usize = 2 * NLY + 1; // chain groups: attn-HC and mlp-HC per layer, then the mixer
-const CTX: usize = 4096;
-const NS_ATTN: usize = 2; // attn_decode slices are 32 positions wide: a 64-row block needs 2
+/// Key positions a slice of attn_decode covers (decode_q4's -DQ27_SPLIT) and the KV planes' length:
+/// a row at position p reads ceil((p + 1) / SPLIT_ATTN) slices, so ns_attn must cover ctx_len.
+/// (NS_ATTN used to be 2 with 32-key slices: every row read at most its first 64 keys.)
+const SPLIT_ATTN: usize = 256;
+var ctx_len: usize = 4096;
+var ns_attn: usize = 4096 / SPLIT_ATTN;
+pub fn setContext(n: usize) void {
+    ctx_len = std.mem.alignForward(usize, @max(n, SPLIT_ATTN), SPLIT_ATTN);
+    ns_attn = ctx_len / SPLIT_ATTN;
+}
+const CTX: usize = 4096; // the fixtures' own planes (64-row checks)
+const NS_ATTN: usize = CTX / SPLIT_ATTN; // the fixtures' slices over their CTX planes
 const AQW: usize = 12288; // q_proj rows: 24 heads x (256 q | 256 gate)
 const OD: usize = 6144; // attention output width: 24 heads x 256
 const ATT_IN: usize = AQW + 2 * 512; // 13312: (q|gate) a head, then k (2 heads), then v (2 heads)
 const GQA: usize = 12;
 
-fn isAttnLayer(li: usize) bool {
+pub fn isAttnLayer(li: usize) bool {
     return li % 4 == 3;
 }
 
@@ -598,7 +608,7 @@ const Timespec = extern struct { sec: i64, nsec: i64 };
 extern "c" fn clock_gettime(clk: c_int, ts: *Timespec) c_int;
 
 /// Monotonic nanoseconds (CLOCK_MONOTONIC = 1); std.time has no Timer in this Zig.
-fn nowNs() i64 {
+pub fn nowNs() i64 {
     var ts: Timespec = undefined;
     _ = clock_gettime(1, &ts);
     return ts.sec * 1_000_000_000 + ts.nsec;
@@ -3276,17 +3286,17 @@ fn devAttnEx(d: *dv.Dev, aa: dv.AttnA, mix: *anyopaque, l: *const Layer, br: *an
     // rows sit at positions pos0..: the rope angle and the K/V cache row both follow (a decode step at
     // pos0 > 0 used to rope at 0 and overwrite position 0's K/V).
     try dv.attnPrep(d, a, rows, @intCast(pos0), null);
-    try dv.attnDecode(d, a, rows, NS_ATTN, mt);
+    try dv.attnDecode(d, a, rows, ns_attn, mt);
     try dv.attnGate(d, a, rows);
     try dv.gemmF16(d, a.h, l.d_awo16, br, rows, D, OD, 3, D);
 }
 
 // ---------------------------------------------------------------- the production-path model
 
-const GdnState = struct { s0: *anyopaque, cin: *anyopaque };
-const AttnState = struct { kc: *anyopaque, vc: *anyopaque };
+pub const GdnState = struct { s0: *anyopaque, cin: *anyopaque };
+pub const AttnState = struct { kc: *anyopaque, vc: *anyopaque };
 
-const Gen = struct {
+pub const Gen = struct {
     c: *ck.Ck,
     tp: TP512,
     dr: DevRound,
@@ -3317,7 +3327,7 @@ const Gen = struct {
     pleTin: ?*anyopaque = null,
     pleTout: ?*anyopaque = null,
 
-    fn init(c: *ck.Ck) !Gen {
+    pub fn init(c: *ck.Ck) !Gen {
         var g: Gen = undefined;
         g.c = c;
         g.ple = null;
@@ -3386,11 +3396,11 @@ const Gen = struct {
             @memset(zeros, 0);
             try d.copyIn(g.pout, zeros);
         }
-        g.aa = try dv.attnAlloc(d, T, CTX, NS_ATTN);
+        g.aa = try dv.attnAlloc(d, T, 1, ns_attn); // its own K/V planes unused: each layer has g.as
         for (0..NLY) |li| {
             if (!isAttnLayer(li)) continue;
-            g.as[li].kc = try d.alloc(CTX * dv.AKV * 256 * 2);
-            g.as[li].vc = try d.alloc(CTX * dv.AKV * 256 * 2);
+            g.as[li].kc = try d.alloc(ctx_len * dv.AKV * 256 * 2);
+            g.as[li].vc = try d.alloc(ctx_len * dv.AKV * 256 * 2);
         }
         {
             const mt = try gpa.alloc(u64, T * 8);
@@ -3413,7 +3423,8 @@ const Gen = struct {
             .swi = try d.kernel(try d.module(img2.route[0..]), "fn_swiglu", 128),
         };
         for (0..4) |r| {
-            const m = try g.tp.devs[r].g.memory();
+            // diagnostic only: Sysman (zesInit) is not in every loader the engine runs under
+            const m = g.tp.devs[r].g.memory() catch break;
             std.debug.print("gen: card {d} free {d:.2} GiB of {d:.2} GiB\n", .{ r, @as(f64, @floatFromInt(m.free)) / (1 << 30), @as(f64, @floatFromInt(m.size)) / (1 << 30) });
         }
         if (!pleOff()) {
@@ -3484,7 +3495,7 @@ fn setPosMt(g: *Gen, li: usize, rows: usize, pos0: usize) !void {
     try d.copyIn(g.mt_dev, std.mem.sliceAsBytes(mt));
 }
 
-fn resetStates(g: *Gen) !void {
+pub fn resetStates(g: *Gen) !void {
     const d = &g.tp.devs[0];
     for (0..NLY) |li| {
         const zs = try gpa.alloc(u8, GV * 128 * 128 * 4);
@@ -3508,11 +3519,14 @@ fn pleEnv(name: [*:0]const u8) ?[]const u8 {
     const e = std.c.getenv(name) orelse return null;
     return std.mem.span(e);
 }
+/// The serving runner sets the PLE mode; the diagnostic modes read Q4_PLE (off | stream | resident).
+pub var ple_mode: ?plem.Mode = null;
 fn pleOff() bool {
     const s = pleEnv("Q4_PLE") orelse return false;
     return std.mem.eql(u8, s, "off");
 }
 fn pleStream() bool {
+    if (ple_mode) |m| return m == .stream;
     const s = pleEnv("Q4_PLE") orelse return false;
     return std.mem.eql(u8, s, "stream");
 }
@@ -3643,6 +3657,17 @@ var prof_head: i64 = 0;
 var prof_attn: i64 = 0;
 var prof_gdn: i64 = 0;
 var prof_hc: i64 = 0;
+
+/// The serving forward: the last `want` rows' logits read back into `out` ([want][VOCAB]); 0 reads none
+/// (a prompt chunk that is not the prompt's last). The device plane holds every row's logits.
+pub fn forwardRows(g: *Gen, ids: []const i32, rows: usize, pos0: usize, want: usize, out: []f32) !void {
+    want_rows = want;
+    want_out = out;
+    defer want_rows = null;
+    _ = try forward(g, ids, rows, pos0, null);
+}
+var want_rows: ?usize = null;
+var want_out: []f32 = &.{};
 
 fn forward(g: *Gen, ids: []const i32, rows: usize, pos0: usize, caps: ?*[NLY]MoeCap512) ![]f32 {
     const prof = std.c.getenv("Q4_PROF") != null;
@@ -3844,6 +3869,10 @@ fn forward(g: *Gen, ids: []const i32, rows: usize, pos0: usize, caps: ?*[NLY]Moe
         gpa.free(sh);
         gpa.free(fu);
     }
+    if (want_rows) |w| {
+        if (w > 0) try d.read(dv.off(g.log_dev, (rows - w) * VOCAB * 4), std.mem.sliceAsBytes(want_out[0 .. w * VOCAB]));
+        return &.{};
+    }
     return try readF32(d, g.log_dev, rows * VOCAB);
 }
 
@@ -3860,7 +3889,7 @@ fn dumpStage(d: *dv.Dev, pre: []const u8, li: usize, tag: []const u8, p: *anyopa
     dumpFile(path, buf);
 }
 
-fn argmaxRow(log: []const f32, row: usize, vocab: usize) u32 {
+pub fn argmaxRow(log: []const f32, row: usize, vocab: usize) u32 {
     var best: u32 = 0;
     var bv: f32 = log[row * vocab];
     for (1..vocab) |i| {
@@ -3890,6 +3919,7 @@ fn logitStats(tag: []const u8, log: []const f32) void {
 
 pub fn runGen() !void {
     verbose = std.c.getenv("Q4_VERBOSE") != null;
+    if (std.c.getenv("Q4_CTX")) |v| setContext(std.fmt.parseInt(usize, std.mem.span(v), 10) catch 4096);
     const t0 = nowNs();
     var c = try ck.Ck.open(gpa, MODEL);
     defer c.deinit();
@@ -4047,26 +4077,36 @@ pub fn runGen() !void {
     for (prompts) |ptxt| {
         const pids = try tok.encode(gpa, ptxt);
         defer gpa.free(pids);
-        if (pids.len == 0 or pids.len >= T) {
-            std.debug.print("gen: prompt \"{s}\" tokenizes to {d} ids (need 1..{d}), skipped\n", .{ ptxt, pids.len, T - 1 });
+        if (pids.len == 0 or pids.len + ngen >= ctx_len) {
+            std.debug.print("gen: prompt \"{s}\" tokenizes to {d} ids (need 1..{d} with {d} to generate), skipped\n", .{ ptxt, pids.len, ctx_len - 1 - ngen, ngen });
             continue;
         }
-        const ids32 = try gpa.alloc(i32, T);
+        const ids32 = try gpa.alloc(i32, @max(T, pids.len));
         defer gpa.free(ids32);
         var nrows: usize = pids.len;
         if (pad_to > pids.len and pad_to <= T) nrows = pad_to;
         for (0..nrows - pids.len) |i| ids32[i] = 220;
         for (pids, 0..) |id, i| ids32[nrows - pids.len + i] = @intCast(id);
         try resetStates(&g);
-        std.debug.print("gen: prefill {d} rows ({s} path)\n", .{ nrows, if (nrows % CK == 0) "chunk" else "step" });
-        const pl = try forward(&g, ids32[0..nrows], nrows, 0, null);
+        // prompt chunks of up to T rows from position 0; the last chunk's logits are the prompt's
+        var at: usize = 0;
+        var pl: []f32 = &.{};
+        var last_rows: usize = 0;
+        while (at < nrows) {
+            const end = @min(at + T, nrows);
+            if (pl.len > 0) gpa.free(pl);
+            std.debug.print("gen: prefill rows {d}..{d} ({s} path)\n", .{ at, end, if ((end - at) % CK == 0) "chunk" else "step" });
+            pl = try forward(&g, ids32[at..end], end - at, at, null);
+            last_rows = end - at;
+            at = end;
+        }
         defer gpa.free(pl);
         var out = std.ArrayList(u32).empty;
         defer out.deinit(gpa);
         try out.appendSlice(gpa, pids);
-        var next = argmaxRow(pl, nrows - 1, VOCAB);
+        var next = argmaxRow(pl, last_rows - 1, VOCAB);
         {
-            const lr = nrows - 1;
+            const lr = last_rows - 1;
             var t5: [5]struct { id: u32, v: f32 } = undefined;
             for (&t5) |*q| q.* = .{ .id = 0, .v = -std.math.inf(f32) };
             for (0..VOCAB) |i| {

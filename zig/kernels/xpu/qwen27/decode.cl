@@ -73,7 +73,11 @@ KERNEL(16) void gdn_step(global const ushort *Q, global const ushort *K, global 
 }
 
 // Decode attention by key slices: one subgroup per (slice, K/V head, query part, row). Grid y is AKV * QPARTS.
+#ifdef Q27_SPLIT
+#define SPLIT Q27_SPLIT // a build that holds longer contexts in fewer slices (qwen4_exp: 256)
+#else
 #define SPLIT 32
+#endif
 // XPU_ATTN_PREF: the row at pos takes its keys below pref_base(pos, CH) from attn_pref's chunks, cut by position.
 #define PREW 16
 #define PREMIN 1024 // rows below PREMIN + PREW keep the slices alone

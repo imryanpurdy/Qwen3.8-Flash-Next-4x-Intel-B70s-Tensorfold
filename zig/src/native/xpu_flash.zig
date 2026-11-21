@@ -1,0 +1,140 @@
+//! Qwen3.8-Flash-Next on the XPU lane host: the 27B's LaneServed shape over the Flash runner (one slot, no drafter),
+//! with the prompt cache and its pinned-host tier (--prompt-cache-gib, --prompt-cache-host-gib).
+const std = @import("std");
+const api = @import("engine_api");
+const lanes = @import("lanes");
+const fq = @import("xpu_flash");
+const FlashLanes = @import("xpu_flash_lanes.zig").Lanes;
+const sampling = lanes.sampling;
+const Allocator = std.mem.Allocator;
+
+fn pickCtx(ctx: *anyopaque, row: []const f32, position: u64, s: api.Sampling) !u32 {
+    const gpa: *const Allocator = @ptrCast(@alignCast(ctx));
+    return pickRow(gpa.*, row, position, s);
+}
+
+fn pickRow(gpa: Allocator, row: []const f32, position: u64, s: api.Sampling) !u32 {
+    if (s.temperature <= 0 or s.top_k == 0 or s.top_k > 256) return pickAll(gpa, row, position, s);
+    const k: usize = s.top_k;
+    var vals: [256]f64 = undefined;
+    var ids: [256]u64 = undefined;
+    var n: usize = 0;
+    for (row, 0..) |v32, i| {
+        const v: f64 = v32;
+        if (!std.math.isFinite(v)) return error.NonfiniteLogits;
+        if (n == k and !(v > vals[k - 1])) continue; // equal values keep the lower id, already held
+        var j = if (n < k) n else k - 1;
+        if (n < k) n += 1;
+        while (j > 0 and v > vals[j - 1]) : (j -= 1) {
+            vals[j] = vals[j - 1];
+            ids[j] = ids[j - 1];
+        }
+        vals[j] = v;
+        ids[j] = i;
+    }
+    return @intCast(try sampling.choose(gpa, vals[0..n], ids[0..n], position, s));
+}
+
+fn pickAll(gpa: Allocator, row: []const f32, position: u64, s: api.Sampling) !u32 {
+    const values = try gpa.alloc(f64, row.len);
+    defer gpa.free(values);
+    const ids = try gpa.alloc(u64, row.len);
+    defer gpa.free(ids);
+    for (values, ids, row, 0..) |*v, *id, x, i| {
+        v.* = x;
+        if (!std.math.isFinite(v.*)) return error.NonfiniteLogits;
+        id.* = i;
+    }
+    return @intCast(try sampling.choose(gpa, values, ids, position, s));
+}
+
+const Served = struct {
+    gpa: Allocator,
+    back: FlashLanes,
+    cfg: lanes.Config,
+    wall: lanes.backend.WallClock,
+    core: lanes.Engine,
+    host: api.LaneHost,
+    cache: ?api.prompt_cache.Store = null,
+
+    fn close(ptr: *anyopaque) void {
+        const h: *Served = @ptrCast(@alignCast(ptr));
+        h.host.stop();
+        h.back.hostTierFree();
+        if (h.cache) |*store| store.deinit();
+        h.core.deinit();
+        h.cfg.deinit(h.gpa);
+        for (h.back.first_logits) |l| if (l) |x| h.gpa.free(x);
+        if (h.back.mask_bits) |x| h.gpa.free(x);
+        if (h.back.masked_vals) |x| h.gpa.free(x);
+        if (h.back.masked_ids) |x| h.gpa.free(x);
+        h.gpa.destroy(@as(*Allocator, @ptrCast(@alignCast(h.back.pick_ctx))));
+        h.back.runner.deinit();
+        h.gpa.destroy(h);
+    }
+};
+
+const Snaps = struct {
+    fn of(ptr: *anyopaque) *Served {
+        return @ptrCast(@alignCast(ptr));
+    }
+    fn bytes(ptr: *anyopaque, at: u32) u64 {
+        return of(ptr).back.keepBytes(at);
+    }
+    fn save(ptr: *anyopaque, owner: ?*anyopaque, at: u32) anyerror!api.prompt_cache.Saved {
+        const s: *lanes.Stream = @ptrCast(@alignCast(owner orelse return error.NoStream));
+        return @ptrCast(try of(ptr).back.keepSave(s, at));
+    }
+    fn restore(_: *anyopaque, _: ?*anyopaque, _: api.prompt_cache.Saved) anyerror!void {
+        return error.RestoredInPrefill;
+    }
+    fn drop(ptr: *anyopaque, saved: api.prompt_cache.Saved) void {
+        of(ptr).back.keepDrop(@ptrCast(@alignCast(saved)));
+    }
+};
+
+fn gib(v: ?f64, default: f64) u64 {
+    const g = v orelse default;
+    return if (g > 0) std.math.lossyCast(u64, g * (1 << 30)) else 0;
+}
+
+/// The engine on the four cards: `context` tokens a stream, one stream at a time (the lane host queues).
+pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]const u8) !?api.Opened {
+    const context: u32 = @intCast(o.context orelse 32768);
+    if (context < 256 or context > 262144) {
+        problem.* = try std.fmt.allocPrint(a, "the XPU engine holds 256 to 262144 tokens a stream of Qwen3.8-Flash-Next, not {d}", .{context});
+        return null;
+    }
+    const resident = if (std.c.getenv("TF_FLASH_PLE")) |v| std.mem.eql(u8, std.mem.span(v), "resident") else false;
+    const runner = fq.Runner.initFlash(o.dir, context, 4, !resident) catch |err| {
+        problem.* = try std.fmt.allocPrint(a, "the XPU engine could not load {s}: {s}", .{ o.dir, @errorName(err) });
+        return null;
+    };
+    const budget = gib(o.prompt_cache_gib, 2.0);
+    const host_budget = gib(o.prompt_cache_host_gib, 0.0);
+    const h = try gpa.create(Served);
+    errdefer gpa.destroy(h);
+    const gpa_box = try gpa.create(Allocator);
+    errdefer gpa.destroy(gpa_box);
+    gpa_box.* = gpa;
+    h.gpa = gpa;
+    h.cache = null;
+    h.back = .{ .gpa = gpa, .runner = runner, .drafter = null, .pick = pickCtx, .pick_ctx = gpa_box, .slots = fq.MAX_SLOTS };
+    h.back.ledger = @import("xpu_qwen27").snap_host.Ledger.init(host_budget);
+    h.cfg = try lanes.Config.init(gpa, h.back.facts(), 16, 15);
+    errdefer h.cfg.deinit(gpa);
+    h.wall = .{ .io = io };
+    h.core = lanes.Engine.init(gpa, &h.cfg, h.back.backend(), h.wall.clock());
+    errdefer h.core.deinit();
+    h.host = api.LaneHost.init(gpa, io, &h.core, .{ .name = "flash-next-xpu", .draft_sources = .{ .drafter = null }, .lanes = fq.MAX_SLOTS, .context_window = context, .prefill_step = 0, .structures = true });
+    if (budget > 0) {
+        h.cache = api.prompt_cache.Store.init(gpa, .{ .ptr = h, .vtable = &.{ .bytes = Snaps.bytes, .save = Snaps.save, .restore = Snaps.restore, .drop = Snaps.drop } }, .{ .planned = true, .grid = 64 }, budget);
+        h.host.cache = &h.cache.?;
+        h.host.info_.prompt_cache = true;
+        std.log.info("flash-next-xpu: prompt cache of {d:.1} GiB{s}", .{ @as(f64, @floatFromInt(budget)) / (1 << 30), if (host_budget > 0) " plus a pinned-host tier" else "" });
+    }
+    errdefer if (h.cache) |*store| store.deinit();
+    try h.host.start();
+    std.log.info("flash-next-xpu: tp=4, 1 stream of {d} tokens, PLE {s}", .{ context, if (resident) "resident" else "streamed from the checkpoint" });
+    return .{ .engine = h.host.engine(), .close = Served.close, .ctx = h };
+}

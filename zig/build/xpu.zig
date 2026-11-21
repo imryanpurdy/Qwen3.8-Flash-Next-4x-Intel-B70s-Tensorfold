@@ -34,7 +34,7 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         .{ "hc_q4", "zig/kernels/xpu/qwen4exp/hc.cl", " -I zig/kernels/xpu/qwen4exp -DQ27_D=2560 -DQ27_D512=5 -DQ27_AQ=24 -DQ27_AKV=2 -DQ27_GQA=12 -DQ27_QPG=6 -DQ27_QPARTS=2" },
         .{ "ple_q4", "zig/kernels/xpu/qwen4exp/ple.cl", " -I zig/kernels/xpu/qwen4exp -DQ27_D=2560 -DQ27_D512=5 -DQ27_AQ=24 -DQ27_AKV=2 -DQ27_GQA=12 -DQ27_QPG=6 -DQ27_QPARTS=2" },
         .{ "glue_q4", "zig/kernels/xpu/qwen27/glue.cl", " -DQ27_GATE_SIGMOID -DQ27_D=2560 -DQ27_D512=5 -DQ27_AQ=24 -DQ27_AKV=2 -DQ27_GQA=12 -DQ27_QPG=6 -DQ27_QPARTS=2" },
-        .{ "decode_q4", "zig/kernels/xpu/qwen27/decode.cl", " -DQ27_D=2560 -DQ27_D512=5 -DQ27_AQ=24 -DQ27_AKV=2 -DQ27_GQA=12 -DQ27_QPG=6 -DQ27_QPARTS=2" },
+        .{ "decode_q4", "zig/kernels/xpu/qwen27/decode.cl", " -DQ27_SPLIT=256 -DQ27_D=2560 -DQ27_D512=5 -DQ27_AQ=24 -DQ27_AKV=2 -DQ27_GQA=12 -DQ27_QPG=6 -DQ27_QPARTS=2" },
         .{ "tp", "zig/kernels/xpu/tp.cl", "" },
         .{ "glue_g4s", "zig/kernels/xpu/gemma4/glue_g4.cl", " -I zig/kernels/xpu/gemma4" },
         .{ "glue_g4g", "zig/kernels/xpu/gemma4/glue_g4.cl", " -DHD=512 -I zig/kernels/xpu/gemma4" },
@@ -161,46 +161,9 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     b.step("xpu-qwen27", "Build the Qwen3.8-27B XPU forward runner (needs ocloc, a C++17 compiler and nGEN headers)").dependOn(&install.step);
     {
         const q4 = b.createModule(.{ .root_source_file = b.path("zig/src/xpu/qwen4exp_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
-        q4.addImport("xpu_qwen4_kernels", embedded_q4);
-        q4.addImport("ze", ze_mod);
-        q4.addImport("core", runner_core);
-        const q4opts = b.addOptions();
-        q4opts.addOption(usize, "nly", q4_nly);
-        q4.addOptions("q4_build", q4opts);
+        q4Imports(b, target, optimize, ocloc, device, embedded_q4, ze_mod, runner_core, q4_nly, q4, "q4");
         const q4_layers_early = b.createModule(.{ .root_source_file = b.path("zig/src/core/qwen35_layers.zig"), .target = target });
         q4.addImport("qwen35_layers", q4_layers_early);
-        {
-            const files_moe = b.addWriteFiles();
-            const c2 = b.addSystemCommand(&.{ ocloc, "compile", "-file" });
-            c2.addFileArg(b.path("zig/kernels/xpu/fn_route.cl"));
-            c2.addArgs(&.{ "-device", device, "-options", "-cl-std=CL3.0 -cl-intel-256-GRF-per-thread", "-output_no_suffix", "-output", "fn_route", "-out_dir" });
-            c2.setCwd(b.path("."));
-            const dir2 = c2.addOutputDirectoryArg("ocloc-fn_route-q4");
-            _ = files_moe.addCopyFile(dir2.path(b, "fn_route.bin"), "fn_route.bin");
-            const moe_q4 = b.createModule(.{ .root_source_file = files_moe.add("xpu_fn_route_kernels.zig",
-                \\pub const route align(8) = @embedFile("fn_route.bin").*;
-            ), .target = target });
-            q4.addImport("fn_route_kernels", moe_q4);
-        }
-        {
-            // the NVFP4 expert path for the TP4 rung: fn_csf (the CSF plane), nvfp4_tile (the 272-B
-            // N16xK32 block packer) and fn_expert.cl's 8-row DPAS tile, compiled once here
-            const fn_csf_q4 = b.createModule(.{ .root_source_file = b.path("zig/src/xpu/fn_csf.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "core", .module = runner_core }} });
-            const fn_tile_q4 = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/nvfp4_tile.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "csf", .module = fn_csf_q4 }} });
-            q4.addImport("csf", fn_csf_q4);
-            q4.addImport("nvfp4_tile", fn_tile_q4);
-            const files_x = b.addWriteFiles();
-            const c3 = b.addSystemCommand(&.{ ocloc, "compile", "-file" });
-            c3.addFileArg(b.path("zig/kernels/xpu/fn_expert.cl"));
-            c3.addArgs(&.{ "-device", device, "-options", "-cl-std=CL3.0 -cl-intel-256-GRF-per-thread -DPASSROWS=8", "-output_no_suffix", "-output", "fn_expert8", "-out_dir" });
-            c3.setCwd(b.path("."));
-            const dir3 = c3.addOutputDirectoryArg("ocloc-fn_expert8-q4");
-            _ = files_x.addCopyFile(dir3.path(b, "fn_expert8.bin"), "fn_expert8.bin");
-            const moe_x = b.createModule(.{ .root_source_file = files_x.add("xpu_fn_moe_kernels.zig",
-                \\pub const expert8 align(8) = @embedFile("fn_expert8.bin").*;
-            ), .target = target });
-            q4.addImport("fn_moe_kernels", moe_x);
-        }
         const q4_exe = b.addExecutable(.{ .name = "xpu-qwen4exp", .root_module = q4 });
         b.step("xpu-qwen4exp", "qwen4_exp S3/S4: HC FP64 parity, the attention shape sibling, the 2-layer logits fixture").dependOn(&b.addInstallArtifact(q4_exe, .{}).step);
     }
@@ -331,6 +294,10 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     engines.addOptions("xpu_engine_options", engine_options);
     if (dpas) {
         engines.addImport("xpu_qwen27", qwen27);
+        // Qwen3.8-Flash-Next's serving runner: the 48-layer qwen4exp engine behind the lane host
+        const flash = b.createModule(.{ .root_source_file = b.path("zig/src/xpu/qwen4exp_runner.zig"), .target = target, .optimize = optimize, .link_libc = true });
+        q4Imports(b, target, optimize, ocloc, device, embedded_q4, ze_mod, core, 48, flash, "flash");
+        engines.addImport("xpu_flash", flash);
         const gemma4 = b.createModule(.{ .root_source_file = b.path("zig/src/families/gemma4/xpu_engine.zig"), .target = target, .optimize = optimize, .link_libc = true });
         gemma4.addImport("xpu_gemma4_kernels", embedded_g4);
         gemma4.addImport("core", core);
@@ -576,4 +543,40 @@ pub fn hostTests(b: *std.Build, step: *std.Build.Step) void {
     const q4_tests = b.addRunArtifact(b.addTest(.{ .root_module = q4_host }));
     b.step("test-qwen4exp-host", "qwen4_exp L0: config gate, n-gram ids, PLE spans, inventory, HC and TP allreduce, without devices").dependOn(&q4_tests.step);
     step.dependOn(&q4_tests.step);
+}
+
+/// qwen4_exp's device images and host modules, for the diagnostic binary and the serving runner alike:
+/// the qwen4exp kernels, ze, core, the fixture depth, the MoE routing glue (fn_route.cl), the CSF plane,
+/// the 272-B tile packer and the NVFP4 expert kernel (fn_expert.cl, 8-row DPAS tile).
+fn q4Imports(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, ocloc: []const u8, device: []const u8, embedded_q4: *std.Build.Module, ze_mod: *std.Build.Module, core: *std.Build.Module, nly: usize, m: *std.Build.Module, tag: []const u8) void {
+    m.addImport("xpu_qwen4_kernels", embedded_q4);
+    m.addImport("ze", ze_mod);
+    m.addImport("core", core);
+    const opts = b.addOptions();
+    opts.addOption(usize, "nly", nly);
+    m.addOptions("q4_build", opts);
+    const files_moe = b.addWriteFiles();
+    const c2 = b.addSystemCommand(&.{ ocloc, "compile", "-file" });
+    c2.addFileArg(b.path("zig/kernels/xpu/fn_route.cl"));
+    c2.addArgs(&.{ "-device", device, "-options", "-cl-std=CL3.0 -cl-intel-256-GRF-per-thread", "-output_no_suffix", "-output", "fn_route", "-out_dir" });
+    c2.setCwd(b.path("."));
+    const dir2 = c2.addOutputDirectoryArg(b.fmt("ocloc-fn_route-{s}", .{tag}));
+    _ = files_moe.addCopyFile(dir2.path(b, "fn_route.bin"), "fn_route.bin");
+    m.addImport("fn_route_kernels", b.createModule(.{ .root_source_file = files_moe.add("xpu_fn_route_kernels.zig",
+        \\pub const route align(8) = @embedFile("fn_route.bin").*;
+    ), .target = target }));
+    const fn_csf = b.createModule(.{ .root_source_file = b.path("zig/src/xpu/fn_csf.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "core", .module = core }} });
+    const fn_tile = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/nvfp4_tile.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "csf", .module = fn_csf }} });
+    m.addImport("csf", fn_csf);
+    m.addImport("nvfp4_tile", fn_tile);
+    const files_x = b.addWriteFiles();
+    const c3 = b.addSystemCommand(&.{ ocloc, "compile", "-file" });
+    c3.addFileArg(b.path("zig/kernels/xpu/fn_expert.cl"));
+    c3.addArgs(&.{ "-device", device, "-options", "-cl-std=CL3.0 -cl-intel-256-GRF-per-thread -DPASSROWS=8", "-output_no_suffix", "-output", "fn_expert8", "-out_dir" });
+    c3.setCwd(b.path("."));
+    const dir3 = c3.addOutputDirectoryArg(b.fmt("ocloc-fn_expert8-{s}", .{tag}));
+    _ = files_x.addCopyFile(dir3.path(b, "fn_expert8.bin"), "fn_expert8.bin");
+    m.addImport("fn_moe_kernels", b.createModule(.{ .root_source_file = files_x.add("xpu_fn_moe_kernels.zig",
+        \\pub const expert8 align(8) = @embedFile("fn_expert8.bin").*;
+    ), .target = target }));
 }
