@@ -577,6 +577,10 @@ pub fn main() !u8 {
     if (std.mem.eql(u8, mode, "shard")) {
         try shard.run();
     }
+    if (std.mem.eql(u8, mode, "bw")) {
+        try bwProbe();
+        return 0;
+    }
     if (std.mem.eql(u8, mode, "gen")) {
         try l1.runGen();
         return 0;
@@ -595,4 +599,56 @@ pub fn main() !u8 {
     }
     std.debug.print("mode {s} is not built yet\n", .{mode});
     return 2;
+}
+
+
+/// Q4_MODE=bw: card 0's read bandwidth on the GDN in_proj's MXFP8 shape (16480 x 2560 bytes) through the
+/// GEMV's access pattern (bw_rows), four rows in flight (bw_rows4), and a flat 64-B-a-lane stream.
+fn bwProbe() !void {
+    var d = try dv.Dev.open();
+    const img_ = @import("xpu_qwen4_kernels");
+    const m = try d.module(img_.hc[0..]);
+    const N: usize = 16480 * 36;
+    const K: usize = 2560;
+    const bytes = N * K;
+    const w = try d.alloc(bytes);
+    const out = try d.alloc(N * 4);
+    const kr = try d.kernel(m, "bw_rows", 256);
+    const kr4 = try d.kernel(m, "bw_rows4", 256);
+    const kf = try d.kernel(m, "bw_flat", 256);
+    const sc = try d.alloc(N * (K / 32));
+    {
+        const ones = try std.heap.page_allocator.alloc(u8, N * (K / 32));
+        defer std.heap.page_allocator.free(ones);
+        @memset(ones, 127);
+        try d.copyIn(sc, ones);
+    }
+    const x = try d.alloc(8 * K * 2);
+    const y = try d.alloc(8 * N * 4);
+    const N1: usize = 16480; // one GDN in_proj, as a decode step launches it
+    for (0..3) |pass| {
+        inline for (.{ "gemv_mx 1 row, all 36 layers' rows in one launch", "gemv_mx 1 row, one layer's in_proj (16480x2560)" }, 0..) |name, v| {
+            const n = if (v == 0) N else N1;
+            try d.sync();
+            const t0 = l1.nowNs();
+            try dv.gemmMx(&d, x, .{ .v = w, .s = sc }, y, 1, n, K, 0, n, false);
+            try d.sync();
+            const dt = @as(f64, @floatFromInt(l1.nowNs() - t0)) / 1e9;
+            if (pass > 0) std.debug.print("bw {s}: {d:.3} ms = {d:.0} GB/s\n", .{ name, dt * 1e3, @as(f64, @floatFromInt(n * K)) / dt / 1e9 });
+        }
+    }
+    for (0..3) |pass| {
+        inline for (.{ "rows", "rows4", "flat" }, 0..) |name, v| {
+            try d.sync();
+            const t0 = l1.nowNs();
+            switch (v) {
+                0 => try d.launch(kr, .{ .x = @intCast((N + 15) / 16) }, .{ w, out, @as(i32, @intCast(N)), @as(i32, @intCast(K)) }),
+                1 => try d.launch(kr4, .{ .x = @intCast((N / 4 + 15) / 16) }, .{ w, out, @as(i32, @intCast(N)), @as(i32, @intCast(K)) }),
+                else => try d.launch(kf, .{ .x = 4096 }, .{ w, out, @as(i64, @intCast(bytes)) }),
+            }
+            try d.sync();
+            const dt = @as(f64, @floatFromInt(l1.nowNs() - t0)) / 1e9;
+            if (pass > 0) std.debug.print("bw {s}: {d:.1} GB in {d:.2} ms = {d:.0} GB/s\n", .{ name, @as(f64, @floatFromInt(bytes)) / 1e9, dt * 1e3, @as(f64, @floatFromInt(bytes)) / dt / 1e9 });
+        }
+    }
 }

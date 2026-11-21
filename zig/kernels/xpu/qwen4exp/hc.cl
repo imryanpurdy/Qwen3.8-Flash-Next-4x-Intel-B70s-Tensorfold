@@ -548,3 +548,191 @@ static inline int8 mx_b_f16(local const float *lut, global const uchar *w, float
   }
 Q4_GEMM_MX(bf16, intel_sub_group_bf16_bf16_matrix_mad_k16, mx_b_bf16)
 Q4_GEMM_MX(f16, intel_sub_group_f16_f16_matrix_mad_k16, mx_b_f16)
+
+// ---- bandwidth probes (Q4_MODE=bw): the MXFP8 GEMV's read pattern without its math. bw_rows: a
+// sub-group a K-byte row, 16 B a lane a step (gemv_mx_*); bw_rows4: four rows a sub-group, their four
+// 16-B loads issued before any is used; bw_flat: 64 B a lane a step over the whole buffer.
+KERNEL(256) void bw_rows(global const uchar *W, global uint *OUT, int N, int K) {
+  const int lane = get_sub_group_local_id(), n = get_group_id(0) * 16 + get_sub_group_id();
+  if (n >= N) return;
+  uint acc = 0;
+  for (int k0 = lane * 16; k0 < K; k0 += 256) {
+    const uint4 v = as_uint4(vload16(0, W + (long)n * K + k0));
+    acc ^= v.x ^ v.y ^ v.z ^ v.w;
+  }
+  acc = sub_group_reduce_add(acc);
+  if (lane == 0) OUT[n] = acc;
+}
+KERNEL(256) void bw_rows4(global const uchar *W, global uint *OUT, int N, int K) {
+  const int lane = get_sub_group_local_id(), n0 = (get_group_id(0) * 16 + get_sub_group_id()) * 4;
+  if (n0 >= N) return;
+  uint acc = 0;
+  for (int k0 = lane * 16; k0 < K; k0 += 256) {
+    uint4 v[4];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) v[r] = as_uint4(vload16(0, W + (long)(n0 + r) * K + k0));
+#pragma unroll
+    for (int r = 0; r < 4; ++r) acc ^= v[r].x ^ v[r].y ^ v[r].z ^ v[r].w;
+  }
+  acc = sub_group_reduce_add(acc);
+  if (lane == 0) OUT[n0 / 4] = acc;
+}
+KERNEL(256) void bw_flat(global const uchar *W, global uint *OUT, long bytes) {
+  const long g = get_global_id(0), stride = get_global_size(0) * 64;
+  uint acc = 0;
+  for (long i = g * 64; i + 64 <= bytes; i += stride) {
+    const uint16 v = vload16(0, (global const uint *)(W + i));
+    acc ^= v.s0 ^ v.s5 ^ v.sa ^ v.sf ^ v.s3;
+  }
+  if (acc == 0x12345678u) OUT[0] = acc;
+}
+
+// gemv_mx_c4_*: four output columns a sub-group (M <= 2): the activation row is read once for four weight
+// rows and four 16-B weight loads are in flight a step. Each column's lane sums keep gemv_mx_*'s order,
+// so the outputs are the same bits.
+#define Q4_GEMV_MX4(SFX, XCVT)                                                                   \
+  KERNEL(256) void gemv_mx_c4_##SFX(global const ushort *X, int ald, global const uchar *W, global const uchar *S, \
+                                    global void *Y, int M, int N, int K, int out_mode, int yld) { \
+    const int lane = get_sub_group_local_id();                                                  \
+    const int n0 = (get_group_id(0) * 16 + get_sub_group_id()) * 4;                             \
+    if (n0 >= N) return;                                                                        \
+    float4 acc[2][4];                                                                           \
+    _Pragma("unroll") for (int m = 0; m < 2; ++m) _Pragma("unroll") for (int c = 0; c < 4; ++c) acc[m][c] = (float4)(0.0f); \
+    for (int k0 = lane * 16; k0 < K; k0 += 256) {                                               \
+      uchar16 wb[4];                                                                            \
+      float sc[4];                                                                              \
+      _Pragma("unroll") for (int c = 0; c < 4; ++c) {                                           \
+        const int n = min(n0 + c, N - 1);                                                       \
+        wb[c] = vload16(0, W + (long)n * K + k0);                                               \
+        sc[c] = mx_scale(S[(long)n * (K / 32) + (k0 >> 5)]);                                     \
+      }                                                                                         \
+      _Pragma("unroll") for (int m = 0; m < 2; ++m) {                                           \
+        if (m < M) {                                                                            \
+          const float16 xf = XCVT(vload16(0, X + (long)m * ald + k0));                          \
+          _Pragma("unroll") for (int c = 0; c < 4; ++c) {                                       \
+            const float16 p = xf * mx16(0, wb[c], sc[c]);                                       \
+            acc[m][c] += (p.s0123 + p.s4567) + (p.s89ab + p.scdef);                             \
+          }                                                                                     \
+        }                                                                                       \
+      }                                                                                         \
+    }                                                                                           \
+    _Pragma("unroll") for (int m = 0; m < 2; ++m) {                                             \
+      if (m >= M) break;                                                                        \
+      _Pragma("unroll") for (int c = 0; c < 4; ++c) {                                           \
+        const float s = sub_group_reduce_add((acc[m][c].x + acc[m][c].y) + (acc[m][c].z + acc[m][c].w)); \
+        if (lane != 0 || n0 + c >= N) continue;                                                 \
+        const long at = (long)m * yld + n0 + c;                                                 \
+        if (out_mode == 0) ((global float *)Y)[at] = s;                                         \
+        else if (out_mode == 1) ((global ushort *)Y)[at] = f2bf(s);                             \
+        else if (out_mode == 2) ((global half *)Y)[at] = convert_half_rte(s);                   \
+        else ((global float *)Y)[at] = rbf(s);                                                  \
+      }                                                                                         \
+    }                                                                                           \
+  }
+Q4_GEMV_MX4(bf16, Q4V_BF)
+Q4_GEMV_MX4(f16, Q4V_F16)
+
+// gemv_mx_c8_*: one row (M == 1), eight output columns a sub-group: eight weight loads in flight a step.
+#define Q4_GEMV_MX8(SFX, XCVT)                                                                   \
+  KERNEL(256) void gemv_mx_c8_##SFX(global const ushort *X, int ald, global const uchar *W, global const uchar *S, \
+                                    global void *Y, int M, int N, int K, int out_mode, int yld) { \
+    const int lane = get_sub_group_local_id();                                                  \
+    const int n0 = (get_group_id(0) * 16 + get_sub_group_id()) * 8;                             \
+    if (n0 >= N) return;                                                                        \
+    float4 acc[8];                                                                              \
+    _Pragma("unroll") for (int c = 0; c < 8; ++c) acc[c] = (float4)(0.0f);                      \
+    for (int k0 = lane * 16; k0 < K; k0 += 256) {                                               \
+      uchar16 wb[8];                                                                            \
+      float sc[8];                                                                              \
+      _Pragma("unroll") for (int c = 0; c < 8; ++c) {                                           \
+        const int n = min(n0 + c, N - 1);                                                       \
+        wb[c] = vload16(0, W + (long)n * K + k0);                                               \
+        sc[c] = mx_scale(S[(long)n * (K / 32) + (k0 >> 5)]);                                     \
+      }                                                                                         \
+      const float16 xf = XCVT(vload16(0, X + k0));                                              \
+      _Pragma("unroll") for (int c = 0; c < 8; ++c) {                                           \
+        const float16 p = xf * mx16(0, wb[c], sc[c]);                                           \
+        acc[c] += (p.s0123 + p.s4567) + (p.s89ab + p.scdef);                                    \
+      }                                                                                         \
+    }                                                                                           \
+    _Pragma("unroll") for (int c = 0; c < 8; ++c) {                                             \
+      const float s = sub_group_reduce_add((acc[c].x + acc[c].y) + (acc[c].z + acc[c].w));      \
+      if (lane != 0 || n0 + c >= N) continue;                                                   \
+      const long at = n0 + c;                                                                   \
+      if (out_mode == 0) ((global float *)Y)[at] = s;                                           \
+      else if (out_mode == 1) ((global ushort *)Y)[at] = f2bf(s);                               \
+      else if (out_mode == 2) ((global half *)Y)[at] = convert_half_rte(s);                     \
+      else ((global float *)Y)[at] = rbf(s);                                                    \
+    }                                                                                           \
+  }
+Q4_GEMV_MX8(bf16, Q4V_BF)
+Q4_GEMV_MX8(f16, Q4V_F16)
+
+// ---- the decode readout (one row): hc_down's and hc_upmix's sums in their own order, with wide loads.
+// hc_down_v: a sub-group a (row, down row, stream slice). Lane L of hc_down's sub-group w summed the
+// elements L + 16w + 256j over j; a block read of 256 at 256j hands lane L exactly those 16 (one a w),
+// so acc[w] is that thread's sum, the reduce is that sub-group's, and the w sum is hc_down's red[] sum.
+KERNEL(256) void hc_down_v(global const ushort *NORMED, global const ushort *W, global float *PART, int NDN, int rows) {
+  const int g = get_group_id(0) * 16 + get_sub_group_id();
+  if (g >= rows * NDN * Q4_HC_S) return;
+  const int r = g / (NDN * Q4_HC_S), j = (g / Q4_HC_S) % NDN, sl = g % Q4_HC_S;
+  const global ushort *x = NORMED + (long)r * Q4_HC_WIDE + (long)sl * Q4_HC_D;
+  const global ushort *w = W + (long)j * Q4_HC_WIDE + (long)sl * Q4_HC_D;
+  float acc[16];
+#pragma unroll
+  for (int u = 0; u < 16; ++u) acc[u] = 0.0f;
+  for (int k0 = 0; k0 < Q4_HC_D; k0 += 256) {
+    const ushort16 xv = intel_sub_group_block_read_us16((global ushort *)(x + k0));
+    const ushort16 wv = intel_sub_group_block_read_us16((global ushort *)(w + k0));
+    const float16 p = Q4V_BF(xv) * Q4V_BF(wv);
+    acc[0] += p.s0; acc[1] += p.s1; acc[2] += p.s2; acc[3] += p.s3;
+    acc[4] += p.s4; acc[5] += p.s5; acc[6] += p.s6; acc[7] += p.s7;
+    acc[8] += p.s8; acc[9] += p.s9; acc[10] += p.sa; acc[11] += p.sb;
+    acc[12] += p.sc; acc[13] += p.sd; acc[14] += p.se; acc[15] += p.sf;
+  }
+  float t = 0.0f;
+#pragma unroll
+  for (int u = 0; u < 16; ++u) t += sub_group_reduce_add(acc[u]);
+  if (get_sub_group_local_id() == 0) PART[((long)sl * rows + r) * NDN + j] = t;
+}
+
+// hc_up_v: G[c] = ACT . UP[c] for one row, a work-item a column, q in hc_upmix's order (0..319), the
+// row read 16 at a time. hc_mix_dense then gates and mixes as hc_upmix did.
+KERNEL(256) void hc_up_v(global const ushort *ACT, global const ushort *W, global float *G) {
+  const int c = get_global_id(0);
+  if (c >= Q4_HC_WIDE) return;
+  const global ushort *wr = W + (long)c * Q4_HC_LOW;
+  float acc = 0.0f;
+  for (int q0 = 0; q0 < Q4_HC_LOW; q0 += 16) {
+    const float16 p = Q4V_BF(vload16(0, wr + q0)) * Q4V_BF(vload16(0, ACT + q0));
+    acc += p.s0; acc += p.s1; acc += p.s2; acc += p.s3; acc += p.s4; acc += p.s5; acc += p.s6; acc += p.s7;
+    acc += p.s8; acc += p.s9; acc += p.sa; acc += p.sb; acc += p.sc; acc += p.sd; acc += p.se; acc += p.sf;
+  }
+  G[c] = acc;
+}
+
+// Y[n] = X . W[n] for one bf16 row, eight bf16 weight rows a sub-group.
+KERNEL(256) void gemv_bf16_c8(global const ushort *X, global const ushort *W, global float *Y, int N, int K) {
+  const int lane = get_sub_group_local_id();
+  const int n0 = (get_group_id(0) * 16 + get_sub_group_id()) * 8;
+  if (n0 >= N) return;
+  float4 acc[8];
+#pragma unroll
+  for (int c = 0; c < 8; ++c) acc[c] = (float4)(0.0f);
+  for (int k0 = lane * 16; k0 < K; k0 += 256) {
+    ushort16 wb[8];
+#pragma unroll
+    for (int c = 0; c < 8; ++c) wb[c] = vload16(0, W + (long)min(n0 + c, N - 1) * K + k0);
+    const float16 xf = Q4V_BF(vload16(0, X + k0));
+#pragma unroll
+    for (int c = 0; c < 8; ++c) {
+      const float16 p = xf * Q4V_BF(wb[c]);
+      acc[c] += (p.s0123 + p.s4567) + (p.s89ab + p.scdef);
+    }
+  }
+#pragma unroll
+  for (int c = 0; c < 8; ++c) {
+    const float s = sub_group_reduce_add((acc[c].x + acc[c].y) + (acc[c].z + acc[c].w));
+    if (lane == 0 && n0 + c < N) Y[n0 + c] = s;
+  }
+}

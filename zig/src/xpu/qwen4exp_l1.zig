@@ -4056,7 +4056,7 @@ fn forward(g: *Gen, ids: []const i32, rows: usize, pos0: usize, caps: ?*[NLY]Moe
     } else try headSharded(&g.tp.devs, &g.vs, g.a.mixed, g.log_dev, rows);
     if (prof) try d.sync();
     prof_head = nowNs() - th0;
-    if (hdp) |pre| try dumpStage(d, pre, NLY, "logits", g.log_dev, rows * VOCAB, 4);
+    if (hdp) |pre| try dumpStage(d, pre, NLY, "logits", g.log_dev, (want_rows orelse rows) * VOCAB, 4); // the rows the head wrote
     if (std.c.getenv("Q4_HEAD_FULL") != null) {
         // the same GEMM against one card's full head: isolates the shard offsets from the plane
         const lm = try g.c.bf16("lm_head.weight");
@@ -4348,6 +4348,7 @@ pub fn runGen() !void {
             at = end;
         }
         defer gpa.free(pl);
+        if (std.c.getenv("Q4_LOGITS_OUT")) |o| dumpFile(std.mem.span(o), std.mem.sliceAsBytes(pl)); // the prompt's last row
         var out = std.ArrayList(u32).empty;
         defer out.deinit(gpa);
         try out.appendSlice(gpa, pids);

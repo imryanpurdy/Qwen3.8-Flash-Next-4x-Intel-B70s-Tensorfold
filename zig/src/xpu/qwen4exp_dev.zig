@@ -33,6 +33,9 @@ pub const Kernels = struct {
     hc_reduce_act: ze.H = null,
     hc_upmix: ze.H = null,
     hc_act_dense: ze.H = null,
+    hc_down_v: ze.H = null,
+    gemv_bf16_c8: ze.H = null,
+    hc_up_v: ze.H = null,
     hc_mix_dense: ze.H = null,
     embed_streams: ze.H = null,
     gemv: ze.H = null,
@@ -43,6 +46,10 @@ pub const Kernels = struct {
     gemv_f16: ze.H = null,
     gemv_mx_bf16: ze.H = null,
     gemv_mx_f16: ze.H = null,
+    gemv_mx_c4_bf16: ze.H = null,
+    gemv_mx_c4_f16: ze.H = null,
+    gemv_mx_c8_bf16: ze.H = null,
+    gemv_mx_c8_f16: ze.H = null,
     gemm_mx_bf16: ze.H = null,
     gemm_mx_f16: ze.H = null,
     gemm_f16: ze.H = null,
@@ -104,6 +111,9 @@ pub const Dev = struct {
             .hc_reduce_act = try d.kern(mhc, "hc_reduce_act", 512),
             .hc_upmix = try d.kern(mhc, "hc_upmix", 32),
             .hc_act_dense = try d.kern(mhc, "hc_act_dense", 256),
+            .hc_down_v = try d.kern(mhc, "hc_down_v", 256),
+            .gemv_bf16_c8 = try d.kern(mhc, "gemv_bf16_c8", 256),
+            .hc_up_v = try d.kern(mhc, "hc_up_v", 256),
             .hc_mix_dense = try d.kern(mhc, "hc_mix_dense", 256),
             .embed_streams = try d.kern(mhc, "embed_streams", 256),
             .gemv = try d.kern(mhc, "gemv", 256),
@@ -114,6 +124,10 @@ pub const Dev = struct {
             .gemv_f16 = try d.kern(mhc, "gemv_f16", 256),
             .gemv_mx_bf16 = try d.kern(mhc, "gemv_mx_bf16", 256),
             .gemv_mx_f16 = try d.kern(mhc, "gemv_mx_f16", 256),
+            .gemv_mx_c4_bf16 = try d.kern(mhc, "gemv_mx_c4_bf16", 256),
+            .gemv_mx_c4_f16 = try d.kern(mhc, "gemv_mx_c4_f16", 256),
+            .gemv_mx_c8_bf16 = try d.kern(mhc, "gemv_mx_c8_bf16", 256),
+            .gemv_mx_c8_f16 = try d.kern(mhc, "gemv_mx_c8_f16", 256),
             .gemm_mx_bf16 = try d.kern(mhc, "gemm_mx_bf16", 128),
             .gemm_mx_f16 = try d.kern(mhc, "gemm_mx_f16", 128),
             .gemm_f16 = try d.kern(mhc, "gemm_f16", 128),
@@ -276,6 +290,17 @@ const hc_dense_rows = 16;
 
 pub fn hcReadout(d: *Dev, a: HcA, w: HcW, rows: usize, has_inj: bool) !void {
     if (rows > hc_dense_rows and w.injp != null) return hcReadoutDense(d, a, w, rows, has_inj);
+    if (rows == 1 and std.c.getenv("Q4_HC_OLD") == null) {
+        // one decode row: hc_down's and hc_upmix's sums in the same order with wide loads (same bits), then the mix
+        const nsg: u32 = @intCast(rows * NDN * S);
+        try d.launch(d.k.hc_down_v, .{ .x = (nsg + 15) / 16 }, .{ a.normed, w.down, a.part, @as(i32, NDN), @as(i32, @intCast(rows)) });
+        try d.launch(d.k.hc_reduce_act, .{ .x = @intCast(rows) }, .{
+            a.part, a.act, a.xs, a.inj, @as(i32, @intFromBool(has_inj)), @as(i32, @intCast(rows)),
+        });
+        try d.launch(d.k.hc_up_v, .{ .x = @intCast(WIDE / 256) }, .{ a.act, w.up, a.g });
+        try d.launch(d.k.hc_mix_dense, .{ .x = @intCast(rows), .y = D / 256 }, .{ a.g, a.normed, a.mixed });
+        return;
+    }
     try d.launch(d.k.hc_down, .{ .x = @intCast(rows), .y = NDN, .z = S }, .{ a.normed, w.down, a.part, @as(i32, NDN) });
     try d.launch(d.k.hc_reduce_act, .{ .x = @intCast(rows) }, .{
         a.part, a.act, a.xs, a.inj, @as(i32, @intFromBool(has_inj)), @as(i32, @intCast(rows)),
@@ -336,7 +361,12 @@ pub const MxW = struct { v: *anyopaque, s: *anyopaque };
 pub fn gemmMx(d: *Dev, x: *anyopaque, w: MxW, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize, x_f16: bool) !void {
     const args = .{ x, @as(i32, @intCast(k)), w.v, w.s, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)) };
     if (rows <= gemv_rows and k % 16 == 0 and std.c.getenv("Q4_NO_GEMV") == null)
-        return d.launch(if (x_f16) d.k.gemv_mx_f16 else d.k.gemv_mx_bf16, .{ .x = @intCast((n + 15) / 16) }, args);
+        return if (rows == 1 and std.c.getenv("Q4_MX_C8") == null) // Q4_MX_C8=0 (set): the 4-column kernel
+            d.launch(if (x_f16) d.k.gemv_mx_c8_f16 else d.k.gemv_mx_c8_bf16, .{ .x = @intCast((n + 127) / 128) }, args)
+        else if (rows <= 2 and std.c.getenv("Q4_MX_C1") == null)
+            d.launch(if (x_f16) d.k.gemv_mx_c4_f16 else d.k.gemv_mx_c4_bf16, .{ .x = @intCast((n + 63) / 64) }, args)
+        else
+            d.launch(if (x_f16) d.k.gemv_mx_f16 else d.k.gemv_mx_bf16, .{ .x = @intCast((n + 15) / 16) }, args);
     try d.launch(if (x_f16) d.k.gemm_mx_f16 else d.k.gemm_mx_bf16, .{ .x = @intCast((n + 63) / 64), .y = @intCast((rows + 63) / 64) }, args);
 }
 
