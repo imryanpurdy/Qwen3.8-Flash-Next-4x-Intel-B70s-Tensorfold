@@ -728,7 +728,47 @@ const Layer = struct {
     d_gq: ?*anyopaque = null, // its q_layernorm / k_layernorm gammas as stored, f32 [128] (qsa.cl adds 1)
     d_gk: ?*anyopaque = null,
     d_kn: *anyopaque,
+    // The dense projections as the checkpoint stores them (MXFP8), for the serving path (gemmMx).
+    m_wq: ?dv.MxW = null, // GDN in_proj: qkv | z | a | b, [GDN_W][D]
+    m_wout: ?dv.MxW = null, // GDN out_proj [D][VD]
+    m_aq: ?dv.MxW = null, // attention q|gate [AQW][D], k, v [512][D], o [D][OD]
+    m_ak: ?dv.MxW = null,
+    m_av: ?dv.MxW = null,
+    m_awo: ?dv.MxW = null,
+    m_iqk: ?dv.MxW = null, // the indexer's projection [640][D]
+    m_shg: dv.MxW = undefined, // the shared expert: gate, up [MOE][HID], down [HID][MOE]
+    m_shu: dv.MxW = undefined,
+    m_shd: dv.MxW = undefined,
 };
+
+/// The server (qwen4exp_runner) sets this: the widened bf16/fp16 dense planes the fixtures read stay
+/// on the host, only the MXFP8 planes go to the card (2.8 GB less on card 0, half the decode bytes).
+pub var lean = false;
+
+fn uploadMx(c: *ck.Ck, d: *dv.Dev, name: []const u8, n: usize, k: usize) !dv.MxW {
+    const m = try c.mxRaw(name, n, k);
+    defer c.gpa.free(m.v);
+    defer c.gpa.free(m.s);
+    return .{ .v = try d.upload(m.v), .s = try d.upload(m.s) };
+}
+
+/// The GDN in_proj stack (qkv | z | a | b) in MXFP8, the row order of the widened l.wq.
+fn uploadMxGdnIn(c: *ck.Ck, d: *dv.Dev, layer: usize) !dv.MxW {
+    const v = try gpa.alloc(u8, GDN_W * D);
+    defer gpa.free(v);
+    const sc = try gpa.alloc(u8, GDN_W * (D / 32));
+    defer gpa.free(sc);
+    var row: usize = 0;
+    inline for (.{ .{ "linear_attn.in_proj_qkv.weight", NCONV }, .{ "linear_attn.in_proj_z.weight", VD }, .{ "linear_attn.in_proj_a.weight", GV }, .{ "linear_attn.in_proj_b.weight", GV } }) |t| {
+        const m = try c.mxRaw(try nm(t[0], layer), t[1], D);
+        defer c.gpa.free(m.v);
+        defer c.gpa.free(m.s);
+        @memcpy(v[row * D ..][0 .. t[1] * D], m.v);
+        @memcpy(sc[row * (D / 32) ..][0 .. t[1] * (D / 32)], m.s);
+        row += t[1];
+    }
+    return .{ .v = try d.upload(v), .s = try d.upload(sc) };
+}
 
 fn loadLayer(c: *ck.Ck, d: *dv.Dev, layer: usize, with_experts: bool) !Layer {
     const attn = isAttnLayer(layer);
@@ -865,8 +905,10 @@ fn loadLayer(c: *ck.Ck, d: *dv.Dev, layer: usize, with_experts: bool) !Layer {
             .dt = try d.upload(std.mem.sliceAsBytes(l.dt)),
             .gnorm = try d.upload(std.mem.sliceAsBytes(l.gn)),
         };
-        l.d_wq = try d.upload(std.mem.sliceAsBytes(l.wq));
-        l.d_wout = try d.upload(std.mem.sliceAsBytes(l.wout));
+        l.m_wq = try uploadMxGdnIn(c, d, layer);
+        l.m_wout = try uploadMx(c, d, try nm("linear_attn.out_proj.weight", layer), D, VD);
+        if (!lean) l.d_wq = try d.upload(std.mem.sliceAsBytes(l.wq));
+        if (!lean) l.d_wout = try d.upload(std.mem.sliceAsBytes(l.wout));
         for (l.wout, 0..) |v, i| l.wout16[i] = ck.f32ToF16(ck.bf16ToF32(v));
         {
             var mx: f32 = 0;
@@ -881,17 +923,26 @@ fn loadLayer(c: *ck.Ck, d: *dv.Dev, layer: usize, with_experts: bool) !Layer {
             }
             std.debug.print("wout16: max {e:.4} inf/nan {d}\n", .{ mx, bad });
         }
-        l.d_wout16 = try d.upload(std.mem.sliceAsBytes(l.wout16));
+        if (!lean) l.d_wout16 = try d.upload(std.mem.sliceAsBytes(l.wout16));
     } else {
-        l.d_aq = try d.upload(std.mem.sliceAsBytes(l.aq));
-        l.d_ak = try d.upload(std.mem.sliceAsBytes(l.ak));
-        l.d_av = try d.upload(std.mem.sliceAsBytes(l.av));
-        l.d_awo16 = try d.upload(std.mem.sliceAsBytes(l.awo16));
+        l.m_aq = try uploadMx(c, d, try nm("self_attn.q_proj.weight", layer), AQW, D);
+        l.m_ak = try uploadMx(c, d, try nm("self_attn.k_proj.weight", layer), 512, D);
+        l.m_av = try uploadMx(c, d, try nm("self_attn.v_proj.weight", layer), 512, D);
+        l.m_awo = try uploadMx(c, d, try nm("self_attn.o_proj.weight", layer), D, OD);
+        l.m_iqk = try uploadMx(c, d, try nm("self_attn.indexer.index_qk_proj.weight", layer), 640, D);
+        if (!lean) {
+            l.d_aq = try d.upload(std.mem.sliceAsBytes(l.aq));
+            l.d_ak = try d.upload(std.mem.sliceAsBytes(l.ak));
+            l.d_av = try d.upload(std.mem.sliceAsBytes(l.av));
+            l.d_awo16 = try d.upload(std.mem.sliceAsBytes(l.awo16));
+        }
         l.d_qn = try d.upload(std.mem.sliceAsBytes(l.qn));
         {
-            const iqk = try c.mxBf16(gpa, try nm("self_attn.indexer.index_qk_proj.weight", layer), 640, D);
-            defer gpa.free(iqk);
-            l.d_iqk = try d.upload(std.mem.sliceAsBytes(iqk));
+            if (!lean) {
+                const iqk = try c.mxBf16(gpa, try nm("self_attn.indexer.index_qk_proj.weight", layer), 640, D);
+                defer gpa.free(iqk);
+                l.d_iqk = try d.upload(std.mem.sliceAsBytes(iqk));
+            }
             var g32: [2][128]f32 = undefined;
             inline for (.{ "self_attn.indexer.q_layernorm.weight", "self_attn.indexer.k_layernorm.weight" }, 0..) |n, k| {
                 const gb = try c.bf16(try nm(n, layer));
@@ -920,9 +971,14 @@ fn loadLayer(c: *ck.Ck, d: *dv.Dev, layer: usize, with_experts: bool) !Layer {
     l.d_gate = try d.upload(std.mem.sliceAsBytes(l.gate16));
     l.d_gu = if (with_experts) try d.upload(std.mem.sliceAsBytes(l.gu)) else @as(*anyopaque, undefined);
     l.d_dn = if (with_experts) try d.upload(std.mem.sliceAsBytes(l.dn)) else @as(*anyopaque, undefined);
-    l.d_shg = try d.upload(std.mem.sliceAsBytes(l.shg));
-    l.d_shu = try d.upload(std.mem.sliceAsBytes(l.shu));
-    l.d_shd = try d.upload(std.mem.sliceAsBytes(l.shd));
+    l.m_shg = try uploadMx(c, d, try nm("mlp.shared_expert.gate_proj.weight", layer), MOE, HID);
+    l.m_shu = try uploadMx(c, d, try nm("mlp.shared_expert.up_proj.weight", layer), MOE, HID);
+    l.m_shd = try uploadMx(c, d, try nm("mlp.shared_expert.down_proj.weight", layer), HID, MOE);
+    if (!lean) {
+        l.d_shg = try d.upload(std.mem.sliceAsBytes(l.shg));
+        l.d_shu = try d.upload(std.mem.sliceAsBytes(l.shu));
+        l.d_shd = try d.upload(std.mem.sliceAsBytes(l.shd));
+    }
     return l;
 }
 
@@ -3077,11 +3133,11 @@ fn round512e(tp: *TP512, dr: *const DevRound, layer: usize, l: *const Layer, mb:
             try ze.check(d.g.api.zeCommandListAppendSignalEvent(d.list, dr.evr[layer][rk]));
         }
     }
-    try dv.gemmBf16(d0, mixed, l.d_shg, dr.shg, rows, MOE, HID, 0, MOE);
-    try dv.gemmBf16(d0, mixed, l.d_shu, dr.shu, rows, MOE, HID, 0, MOE);
+    try dv.gemmMx(d0, mixed, l.m_shg, dr.shg, rows, MOE, HID, 0, MOE, false);
+    try dv.gemmMx(d0, mixed, l.m_shu, dr.shu, rows, MOE, HID, 0, MOE, false);
     const ns: u32 = @intCast(rows * MOE);
     try d0.launch(dr.swi, .{ .x = (ns + 127) / 128 }, .{ dr.shg, dr.shu, dr.shact, ns });
-    try dv.gemmBf16(d0, dr.shact, l.d_shd, dr.sh, rows, HID, MOE, 0, HID);
+    try dv.gemmMx(d0, dr.shact, l.m_shd, dr.sh, rows, HID, MOE, 0, HID, false);
     var waits = [3]ze.H{ dr.evr[layer][1], dr.evr[layer][2], dr.evr[layer][3] };
     try ze.check(d0.g.api.zeCommandListAppendWaitOnEvents(d0.list, 3, &waits));
     try d0.launch(dr.final, .{ .x = @intCast(rows) }, .{ dr.part[0], dr.recv[0], dr.recv[1], dr.recv[2], dr.sh, mb.wts, br, @as(u32, HID), @as(u32, SLOTS), @as(u32, TOPK) });
@@ -3177,11 +3233,11 @@ fn round512d(tp: *TP512, dr: *const DevRound, layer: usize, l: *const Layer, mb:
 
     Lap.lap(rp, &tq, "plan+enqueue 4 ranks");
     // the shared expert on rank 0, while the other ranks work
-    try dv.gemmBf16(d0, mixed, l.d_shg, dr.shg, rows, MOE, HID, 0, MOE);
-    try dv.gemmBf16(d0, mixed, l.d_shu, dr.shu, rows, MOE, HID, 0, MOE);
+    try dv.gemmMx(d0, mixed, l.m_shg, dr.shg, rows, MOE, HID, 0, MOE, false);
+    try dv.gemmMx(d0, mixed, l.m_shu, dr.shu, rows, MOE, HID, 0, MOE, false);
     const ns: u32 = @intCast(rows * MOE);
     try d0.launch(dr.swi, .{ .x = (ns + 127) / 128 }, .{ dr.shg, dr.shu, dr.shact, ns });
-    try dv.gemmBf16(d0, dr.shact, l.d_shd, dr.sh, rows, HID, MOE, 0, HID);
+    try dv.gemmMx(d0, dr.shact, l.m_shd, dr.sh, rows, HID, MOE, 0, HID, false);
 
     Lap.lap(rp, &tq, "shared enqueue");
     for (1..4) |rk| try tp.devs[rk].sync();
@@ -3255,7 +3311,7 @@ fn headSharded(devs: *[4]dv.Dev, vs: *const VocabShard, mixed: *anyopaque, log_d
 /// control: a fresh sequence zeroes s0 and the 3-row conv history once, every later step carries
 /// them. devGdn zeroes unconditionally because the fixture shares one GdnA across all 48 layers.
 fn devGdnEx(d: *dv.Dev, a: dv.GdnA, pout: *anyopaque, mix: *anyopaque, l: *const Layer, br: *anyopaque, rows: usize, reset: bool) !void {
-    try dv.gemmBf16(d, mix, l.d_wq, pout, rows, GDN_W, D, 2, GDN_IN);
+    try dv.gemmMx(d, mix, l.m_wq.?, pout, rows, GDN_W, D, 2, GDN_IN, false);
     if (g_dump_pre) |pre| try dumpStage(d, pre, g_dump_li, "gdnPpost", pout, rows * GDN_IN, 2);
     var g2 = a;
     g2.p = pout;
@@ -3270,14 +3326,14 @@ fn devGdnEx(d: *dv.Dev, a: dv.GdnA, pout: *anyopaque, mix: *anyopaque, l: *const
         try d.copyIn(a.cin, zc);
     }
     try dv.gdnRun(d, g2, l.dw, rows);
-    try dv.gemmF16(d, a.h, l.d_wout16, br, rows, D, VD, 3, D);
+    try dv.gemmMx(d, a.h, l.m_wout.?, br, rows, D, VD, 3, D, true);
 }
 
 /// One row (or a short window) through the GDN step kernel: the chunked prompt path tiles rows in
 /// CK=64 blocks and launches zero workgroups below that, so the decode path is gdn_pre (conv window
 /// + the q/k norms + the gates, which handles T < 3 by shifting the history) then gdn_step.
 fn devGdnStep(d: *dv.Dev, kstep: ze.H, a: dv.GdnA, pout: *anyopaque, mix: *anyopaque, l: *const Layer, br: *anyopaque, rows: usize) !void {
-    try dv.gemmBf16(d, mix, l.d_wq, pout, rows, GDN_W, D, 2, GDN_IN);
+    try dv.gemmMx(d, mix, l.m_wq.?, pout, rows, GDN_W, D, 2, GDN_IN, false);
     if (g_dump_pre) |pre| try dumpStage(d, pre, g_dump_li, "gdnPpost", pout, rows * GDN_IN, 2);
     var g2 = a;
     g2.p = pout;
@@ -3298,15 +3354,15 @@ fn devGdnStep(d: *dv.Dev, kstep: ze.H, a: dv.GdnA, pout: *anyopaque, mix: *anyop
         g2.y, g2.p, l.dw.gnorm, g2.h, g2.ahi, g2.alo, dv.EPS, @as(i32, 64), @as(i32, 0),
         @as(?*anyopaque, null), @as(?*anyopaque, null), @as(i32, 0),
     });
-    try dv.gemmF16(d, a.h, l.d_wout16, br, rows, D, VD, 3, D);
+    try dv.gemmMx(d, a.h, l.m_wout.?, br, rows, D, VD, 3, D, true);
 }
 
 fn devAttnEx(d: *dv.Dev, aa: dv.AttnA, mix: *anyopaque, l: *const Layer, br: *anyopaque, rows: usize, mt: *anyopaque, pos0: usize, qs: ?*const Qsa, li: usize) !void {
     // the indexer first (it reads the same mixed rows); sparse: attention walks its selections
-    const sparse = if (qs) |q| (if (l.d_iqk != null) try q.run(d, li, l, mix, aa.invf, rows, pos0) else false) else false;
-    try dv.gemmBf16(d, mix, l.d_aq, aa.p, rows, AQW, D, 2, ATT_IN);
-    try dv.gemmBf16(d, mix, l.d_ak, dv.off(aa.p, AQW * 2), rows, 512, D, 2, ATT_IN);
-    try dv.gemmBf16(d, mix, l.d_av, dv.off(aa.p, (AQW + 512) * 2), rows, 512, D, 2, ATT_IN);
+    const sparse = if (qs) |q| (if (l.m_iqk != null) try q.run(d, li, l, mix, aa.invf, rows, pos0) else false) else false;
+    try dv.gemmMx(d, mix, l.m_aq.?, aa.p, rows, AQW, D, 2, ATT_IN, false);
+    try dv.gemmMx(d, mix, l.m_ak.?, dv.off(aa.p, AQW * 2), rows, 512, D, 2, ATT_IN, false);
+    try dv.gemmMx(d, mix, l.m_av.?, dv.off(aa.p, (AQW + 512) * 2), rows, 512, D, 2, ATT_IN, false);
     var a = aa;
     a.qn = l.d_qn; // uploaded once at load (the folded 1 + w gammas)
     a.kn = l.d_kn;
@@ -3326,7 +3382,7 @@ fn devAttnEx(d: *dv.Dev, aa: dv.AttnA, mix: *anyopaque, l: *const Layer, br: *an
         try dv.attnDecodeQsa(d, sub, n, ns_attn, dv.off(mt, r0 * 8 * 8), qr);
     }
     try dv.attnGate(d, a, rows);
-    try dv.gemmF16(d, a.h, l.d_awo16, br, rows, D, OD, 3, D);
+    try dv.gemmMx(d, a.h, l.m_awo.?, br, rows, D, OD, 3, D, true);
 }
 
 // ---------------------------------------------------------------- the production-path model
@@ -3381,7 +3437,7 @@ pub const Qsa = struct {
     /// the cache, the blocks this chunk completes pooled, and (when any row has more than TOP complete
     /// blocks) scores and selections. Returns whether attention reads the selections.
     fn run(q: *const Qsa, d: *dv.Dev, li: usize, l: *const Layer, mix: *anyopaque, invf: *anyopaque, rows: usize, pos0: usize) !bool {
-        try dv.gemmBf16(d, mix, l.d_iqk.?, q.ip, rows, 640, D, 1, 640);
+        try dv.gemmMx(d, mix, l.m_iqk.?, q.ip, rows, 640, D, 1, 640, false);
         const p0: i32 = @intCast(pos0);
         try d.launch(q.k_iq, .{ .x = @intCast(rows * 4) }, .{ q.ip, l.d_gq.?, invf, q.iq, p0 });
         try d.launch(q.k_ikc, .{ .x = @intCast((rows * 128 + 255) / 256) }, .{ q.ip, dv.off(q.ikc[li].?, pos0 * 128 * 2), @as(i32, @intCast(rows)) });

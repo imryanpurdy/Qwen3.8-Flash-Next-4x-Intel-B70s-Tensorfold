@@ -146,6 +146,7 @@ pub const Runner = struct {
         if (tp_arg != 4) return error.FlashNeedsTp4;
         const gpa = std.heap.c_allocator;
         l1.setContext(context);
+        l1.lean = true;
         l1.ple_mode = if (ple_stream) .stream else .resident;
         const c = try gpa.create(ck.Ck);
         errdefer gpa.destroy(c);

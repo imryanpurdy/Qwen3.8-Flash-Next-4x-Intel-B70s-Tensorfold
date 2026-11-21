@@ -41,6 +41,10 @@ pub const Kernels = struct {
     gemm_bf16: ze.H = null,
     gemv_bf16: ze.H = null,
     gemv_f16: ze.H = null,
+    gemv_mx_bf16: ze.H = null,
+    gemv_mx_f16: ze.H = null,
+    gemm_mx_bf16: ze.H = null,
+    gemm_mx_f16: ze.H = null,
     gemm_f16: ze.H = null,
     swiglu: ze.H = null,
     moe_combine: ze.H = null,
@@ -108,6 +112,10 @@ pub const Dev = struct {
             .gemm_bf16 = try d.kern(mhc, "gemm_bf16", 128),
             .gemv_bf16 = try d.kern(mhc, "gemv_bf16", 256),
             .gemv_f16 = try d.kern(mhc, "gemv_f16", 256),
+            .gemv_mx_bf16 = try d.kern(mhc, "gemv_mx_bf16", 256),
+            .gemv_mx_f16 = try d.kern(mhc, "gemv_mx_f16", 256),
+            .gemm_mx_bf16 = try d.kern(mhc, "gemm_mx_bf16", 128),
+            .gemm_mx_f16 = try d.kern(mhc, "gemm_mx_f16", 128),
             .gemm_f16 = try d.kern(mhc, "gemm_f16", 128),
             .swiglu = try d.kern(mhc, "swiglu", 256),
             .moe_combine = try d.kern(mhc, "moe_combine", 256),
@@ -313,11 +321,23 @@ pub fn gemm32(d: *Dev, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usize,
 const gemv_rows = 8;
 
 pub fn gemmBf16(d: *Dev, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize) !void {
-    if (rows <= gemv_rows and k % 256 == 0 and std.c.getenv("Q4_NO_GEMV") == null)
+    if (rows <= gemv_rows and k % 16 == 0 and std.c.getenv("Q4_NO_GEMV") == null)
         return d.launch(d.k.gemv_bf16, .{ .x = @intCast((n + 15) / 16) }, .{
             x, @as(i32, @intCast(k)), w, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)),
         });
     try gemmTiled(d, d.k.gemm_bf16, x, w, y, rows, n, k, out_mode, yld);
+}
+
+/// An MXFP8 weight plane as the checkpoint stores it: F8_E4M3 values [n][k] and e8m0 exponents [n][k/32].
+pub const MxW = struct { v: *anyopaque, s: *anyopaque };
+
+/// Y = X . W^T over an MXFP8 plane, X bf16 (`x_f16` false) or fp16: the same products and k order as
+/// gemmBf16/gemmF16 over the widened plane (e4m3 x 2^e is exact in both), at half the bytes read.
+pub fn gemmMx(d: *Dev, x: *anyopaque, w: MxW, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize, x_f16: bool) !void {
+    const args = .{ x, @as(i32, @intCast(k)), w.v, w.s, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)) };
+    if (rows <= gemv_rows and k % 16 == 0 and std.c.getenv("Q4_NO_GEMV") == null)
+        return d.launch(if (x_f16) d.k.gemv_mx_f16 else d.k.gemv_mx_bf16, .{ .x = @intCast((n + 15) / 16) }, args);
+    try d.launch(if (x_f16) d.k.gemm_mx_f16 else d.k.gemm_mx_bf16, .{ .x = @intCast((n + 63) / 64), .y = @intCast((rows + 63) / 64) }, args);
 }
 
 /// gemm_* holds 64 rows a work-group (8 sub-groups x 8 rows); grid y walks the 64-row blocks of M.
@@ -328,7 +348,7 @@ fn gemmTiled(d: *Dev, kern: ze.H, x: *anyopaque, w: *anyopaque, y: *anyopaque, r
 }
 
 pub fn gemmF16(d: *Dev, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize) !void {
-    if (rows <= gemv_rows and k % 256 == 0 and std.c.getenv("Q4_NO_GEMV") == null)
+    if (rows <= gemv_rows and k % 16 == 0 and std.c.getenv("Q4_NO_GEMV") == null)
         return d.launch(d.k.gemv_f16, .{ .x = @intCast((n + 15) / 16) }, .{
             x, @as(i32, @intCast(k)), w, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)),
         });

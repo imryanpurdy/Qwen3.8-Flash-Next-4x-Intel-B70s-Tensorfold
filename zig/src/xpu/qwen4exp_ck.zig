@@ -187,6 +187,20 @@ pub const Ck = struct {
         return out;
     }
 
+    /// MXFP8 as stored: the F8_E4M3 values [n * k] and the e8m0 exponents [n * k / 32], both raw.
+    pub fn mxRaw(ck: *Ck, name: []const u8, n: usize, k: usize) !struct { v: []u8, s: []u8 } {
+        const w = try ck.raw(name);
+        errdefer ck.gpa.free(w);
+        const sname = try std.fmt.allocPrint(ck.gpa, "{s}_scale", .{name});
+        defer ck.gpa.free(sname);
+        const s = try ck.raw(sname);
+        if (w.len != n * k or s.len != n * (k / 32)) {
+            ck.gpa.free(s);
+            return error.BadShape;
+        }
+        return .{ .v = w, .s = s };
+    }
+
     /// NVFP4 with CSF scale planes: U8 codes [n, k/2], the e4m3 scales [n, k/16] under a
     /// byte-window4 fixed stream plus u24/u8 exceptions, and one global f32, widened to bf16 [n, k].
     pub fn nvBf16(ck: *Ck, gpa: std.mem.Allocator, name: []const u8, n: usize, k: usize) ![]u16 {

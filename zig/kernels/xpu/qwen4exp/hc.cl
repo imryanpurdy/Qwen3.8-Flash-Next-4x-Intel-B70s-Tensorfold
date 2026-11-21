@@ -431,3 +431,120 @@ KERNEL(256) void hc_mix_dense(global const float *G, global const ushort *NORMED
   }
   MIXED[(long)r * Q4_HC_D + d] = f2bf(rbf(total / (float)Q4_HC_S));
 }
+
+// ---- MXFP8 weights as stored (F8_E4M3 values, one e8m0 exponent a 32 inputs): the dense projections
+// without the bf16/fp16 widening. e4m3 x 2^(s-127) has at most 4 significant bits, so it is exact in
+// bf16, fp16 and f32: these kernels form the same products as gemv_*/gemm_* over the widened planes
+// (same lanes, same k order), at half the bytes. W u8 [N][K], S u8 [N][K/32]; K a multiple of 32.
+static inline float e4m3_value(uint b) {
+  const float s = (b & 0x80u) ? -1.0f : 1.0f;
+  const uint e = (b >> 3) & 15u, m = b & 7u;
+  if (e == 15u && m == 7u) return NAN;
+  if (e == 0u) return s * (float)m * 0.001953125f; // m/8 x 2^-6
+  return s * ldexp(1.0f + (float)m * 0.125f, (int)e - 7);
+}
+static inline void mx_lut(local float *lut) { (void)lut; }
+// e4m3 bits re-laid as fp16 bits (sign to bit 15, exponent+mantissa shifted by 7) is the value x 2^-8
+// for normals and subnormals alike (bias 15 vs 7); the scale takes the 2^8 back. Exact, no table. (The
+// checkpoint holds no e4m3 NaN, which this would read as 480 x 2^-8.)
+static inline float16 mx16(local const float *lut, uchar16 b, float sc) {
+  const ushort16 u = convert_ushort16(b);
+  const ushort16 h = ((u & (ushort)0x80) << 8) | ((u & (ushort)0x7F) << 7);
+  return convert_float16(as_half16(h)) * (sc * 256.0f);
+}
+static inline float mx_scale(uchar s) { return as_float((uint)s << 23); }
+
+#define Q4_GEMV_MX(SFX, XCVT)                                                                    \
+  KERNEL(256) void gemv_mx_##SFX(global const ushort *X, int ald, global const uchar *W, global const uchar *S, \
+                                 global void *Y, int M, int N, int K, int out_mode, int yld) {     \
+    local float lut[256];                                                                       \
+    mx_lut(lut);                                                                                \
+    const int lane = get_sub_group_local_id();                                                  \
+    const int n = get_group_id(0) * 16 + get_sub_group_id();                                    \
+    if (n >= N) return;                                                                         \
+    float4 acc[8];                                                                              \
+    _Pragma("unroll") for (int m = 0; m < 8; ++m) acc[m] = (float4)(0.0f);                      \
+    global const uchar *wr = W + (long)n * K;                                                   \
+    global const uchar *sr = S + (long)n * (K / 32);                                            \
+    for (int k0 = lane * 16; k0 < K; k0 += 256) {                                               \
+      const float16 wf = mx16(lut, vload16(0, wr + k0), mx_scale(sr[k0 >> 5]));                 \
+      _Pragma("unroll") for (int m = 0; m < 8; ++m) {                                           \
+        if (m < M) {                                                                            \
+          const float16 p = XCVT(vload16(0, X + (long)m * ald + k0)) * wf;                      \
+          acc[m] += (p.s0123 + p.s4567) + (p.s89ab + p.scdef);                                  \
+        }                                                                                       \
+      }                                                                                         \
+    }                                                                                           \
+    _Pragma("unroll") for (int m = 0; m < 8; ++m) {                                             \
+      if (m >= M) break;                                                                        \
+      const float s = sub_group_reduce_add((acc[m].x + acc[m].y) + (acc[m].z + acc[m].w));      \
+      if (lane != 0) continue;                                                                  \
+      const long at = (long)m * yld + n;                                                        \
+      if (out_mode == 0) ((global float *)Y)[at] = s;                                           \
+      else if (out_mode == 1) ((global ushort *)Y)[at] = f2bf(s);                               \
+      else if (out_mode == 2) ((global half *)Y)[at] = convert_half_rte(s);                     \
+      else ((global float *)Y)[at] = rbf(s);                                                    \
+    }                                                                                           \
+  }
+Q4_GEMV_MX(bf16, Q4V_BF)
+Q4_GEMV_MX(f16, Q4V_F16)
+
+// The prompt-chunk GEMM over MXFP8: gemm_*'s tile and k order, the B operand decoded in registers.
+static inline int8 mx_b_bf16(local const float *lut, global const uchar *w, float sc) {
+  const float16 f = mx16(lut, vload16(0, w), 1.0f) * sc;
+  ushort16 u;
+  u.s0 = f2bf(f.s0); u.s1 = f2bf(f.s1); u.s2 = f2bf(f.s2); u.s3 = f2bf(f.s3);
+  u.s4 = f2bf(f.s4); u.s5 = f2bf(f.s5); u.s6 = f2bf(f.s6); u.s7 = f2bf(f.s7);
+  u.s8 = f2bf(f.s8); u.s9 = f2bf(f.s9); u.sa = f2bf(f.sa); u.sb = f2bf(f.sb);
+  u.sc = f2bf(f.sc); u.sd = f2bf(f.sd); u.se = f2bf(f.se); u.sf = f2bf(f.sf);
+  return as_int8(u);
+}
+static inline int8 mx_b_f16(local const float *lut, global const uchar *w, float sc) {
+  return as_int8(convert_half16_rte(mx16(lut, vload16(0, w), 1.0f) * sc));
+}
+
+#define Q4_GEMM_MX(SFX, MAD, BCVT)                                                               \
+  KERNEL(128) void gemm_mx_##SFX(global const ushort *X, int ald, global const uchar *W, global const uchar *S, \
+                                 global void *Y, int M, int N, int K, int out_mode, int yld) {     \
+    local float lut[256];                                                                       \
+    mx_lut(lut);                                                                                \
+    const int sg = get_sub_group_id();                                                          \
+    const int lane = get_sub_group_local_id();                                                  \
+    const int m0 = get_group_id(1) * 64 + sg * 8;                                               \
+    const int n0 = get_group_id(0) * (Q4G_NCOL * 16);                                           \
+    float8 acc[Q4G_NCOL];                                                                       \
+    _Pragma("unroll") for (int j = 0; j < Q4G_NCOL; ++j) acc[j] = (float8)(0.0f);               \
+    short8 a0, a1;                                                                              \
+    if (K >= 16) { Q4G_READ_A(a0, 0); a1 = a0; }                                                \
+    for (int k0 = 0; k0 + 16 <= K; k0 += 16) {                                                  \
+      if (k0 + 32 <= K) Q4G_READ_A(a1, k0 + 16);                                                \
+      _Pragma("unroll") for (int j = 0; j < Q4G_NCOL; ++j) {                                    \
+        const int col = min(n0 + j * 16 + lane, N - 1);                                         \
+        const int8 b = BCVT(lut, W + (long)col * K + k0, mx_scale(S[(long)col * (K / 32) + (k0 >> 5)])); \
+        acc[j] = MAD(a0, b, acc[j]);                                                            \
+      }                                                                                         \
+      a0 = a1;                                                                                  \
+    }                                                                                           \
+    _Pragma("unroll") for (int j = 0; j < Q4G_NCOL; ++j) {                                      \
+      const int col = n0 + j * 16;                                                              \
+      if (col >= N) continue;                                                                   \
+      if (out_mode == 0) {                                                                      \
+        uint8 h = as_uint8(acc[j]);                                                             \
+        intel_sub_group_2d_block_write_32b_8r16x1c(Y, yld * 4, M, yld * 4, (int2)(col, m0), (private uint *)&h); \
+      } else if (out_mode == 1) {                                                               \
+        ushort8 h = (ushort8)(f2bf(acc[j][0]), f2bf(acc[j][1]), f2bf(acc[j][2]), f2bf(acc[j][3]), \
+                              f2bf(acc[j][4]), f2bf(acc[j][5]), f2bf(acc[j][6]), f2bf(acc[j][7])); \
+        intel_sub_group_2d_block_write_16b_8r16x1c(Y, yld * 2, M, yld * 2, (int2)(col, m0), (private ushort *)&h); \
+      } else if (out_mode == 2) {                                                               \
+        half8 h = convert_half8_rte(acc[j]);                                                    \
+        intel_sub_group_2d_block_write_16b_8r16x1c(Y, yld * 2, M, yld * 2, (int2)(col, m0), (private ushort *)&h); \
+      } else {                                                                                  \
+        float8 h;                                                                               \
+        for (int r = 0; r < 8; ++r) h[r] = as_float((uint)f2bf(acc[j][r]) << 16);               \
+        uint8 u = as_uint8(h);                                                                  \
+        intel_sub_group_2d_block_write_32b_8r16x1c(Y, yld * 4, M, yld * 4, (int2)(col, m0), (private uint *)&u); \
+      }                                                                                         \
+    }                                                                                           \
+  }
+Q4_GEMM_MX(bf16, intel_sub_group_bf16_bf16_matrix_mad_k16, mx_b_bf16)
+Q4_GEMM_MX(f16, intel_sub_group_f16_f16_matrix_mad_k16, mx_b_f16)
