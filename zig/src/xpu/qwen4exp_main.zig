@@ -1,0 +1,598 @@
+//! qwen4_exp's S3/S4 device rungs: the hyper-connection parity, the attention shape sibling, and the
+//! 2-layer logits fixture. One executable, a mode from Q4_MODE: `hc`, `attn`, `l1`.
+const std = @import("std");
+const ze = @import("ze");
+const dv = @import("qwen4exp_dev.zig");
+const ck = @import("qwen4exp_ck.zig");
+const l1 = @import("qwen4exp_l1.zig");
+const probe = @import("qwen4exp_probe.zig");
+const l2plan = @import("qwen4exp_l2plan.zig");
+const shard = @import("qwen4exp_shard.zig");
+const packm = @import("qwen4exp_pack.zig");
+const full = @import("qwen4exp_full.zig");
+
+const gpa = std.heap.page_allocator;
+const PREFIX = "model.language_model.";
+const VOCAB: usize = 248320;
+const T: usize = 64;
+
+comptime {
+    if (dv.ATT_IN != 13312 or dv.OD != 6144 or dv.AQ != 24 or dv.AKV != 2 or dv.QPARTS != 2) @compileError("qwen4 attention geometry");
+    if (dv.WIDE != 10240 or dv.NDN != 324 or dv.LOW != 320) @compileError("qwen4 HC geometry");
+}
+
+// ---------------------------------------------------------------- rounding, as the kernels do it
+
+pub fn bfr(v: f32) f32 {
+    return ck.bf16ToF32(ck.toBf16(v));
+}
+pub fn h16(v: f32) f32 {
+    return ck.f16ToF32(ck.f32ToF16(v));
+}
+pub fn bfd(v: f64) f64 {
+    return @floatCast(bfr(@floatCast(v)));
+}
+pub fn sigd(x: f64) f64 {
+    return 1.0 / (1.0 + @exp(-x));
+}
+pub fn silud(x: f64) f64 {
+    return x / (1.0 + @exp(-x));
+}
+
+/// x . w in f64, w a bf16 row.
+pub fn dotBf(x: []const f32, w: []const u16) f64 {
+    var acc: @Vector(8, f64) = @splat(0);
+    var i: usize = 0;
+    while (i + 8 <= x.len) : (i += 8) {
+        const xv: @Vector(8, f32) = x[i..][0..8].*;
+        var wv: @Vector(8, f64) = undefined;
+        inline for (0..8) |j| wv[j] = @floatCast(ck.bf16ToF32(w[i + j]));
+        acc += @as(@Vector(8, f64), @floatCast(xv)) * wv;
+    }
+    var s: f64 = @reduce(.Add, acc);
+    while (i < x.len) : (i += 1) s += @as(f64, x[i]) * @as(f64, ck.bf16ToF32(w[i]));
+    return s;
+}
+
+/// x . w in f64, w an fp16 row.
+pub fn dotH(x: []const f32, w: []const u16) f64 {
+    var acc: @Vector(8, f64) = @splat(0);
+    var i: usize = 0;
+    while (i + 8 <= x.len) : (i += 8) {
+        const xv: @Vector(8, f32) = x[i..][0..8].*;
+        var wv: @Vector(8, f64) = undefined;
+        inline for (0..8) |j| wv[j] = @floatCast(ck.f16ToF32(w[i + j]));
+        acc += @as(@Vector(8, f64), @floatCast(xv)) * wv;
+    }
+    var s: f64 = @reduce(.Add, acc);
+    while (i < x.len) : (i += 1) s += @as(f64, x[i]) * @as(f64, ck.f16ToF32(w[i]));
+    return s;
+}
+
+// ---------------------------------------------------------------- comparison
+
+pub const Stat = struct { max_abs: f64 = 0, sq_err: f64 = 0, sq_ref: f64 = 0, n: usize = 0, diff: usize = 0, max_ulp: i64 = 0 };
+
+pub fn statAdd(s: *Stat, got: f32, want: f64) void {
+    const d = @as(f64, got) - want;
+    s.max_abs = @max(s.max_abs, @abs(d));
+    s.sq_err += d * d;
+    s.sq_ref += want * want;
+    s.n += 1;
+}
+
+/// A bf16-stored buffer against the fp64 reference: also the count of differing encodings and the ulp gap.
+pub fn statBf(s: *Stat, got: u16, want: f64) void {
+    statAdd(s, ck.bf16ToF32(got), want);
+    const w = ck.toBf16(@floatCast(want));
+    if (w != got) {
+        s.diff += 1;
+        const a: i32 = @intCast(got);
+        const b: i32 = @intCast(w);
+        const u: i64 = @abs(a - b);
+        s.max_ulp = @max(s.max_ulp, u);
+    }
+}
+
+pub fn report(label: []const u8, s: Stat) void {
+    const rms_ref = std.math.sqrt(s.sq_ref / @as(f64, @floatFromInt(@max(s.n, 1))));
+    const rms_err = std.math.sqrt(s.sq_err / @as(f64, @floatFromInt(@max(s.n, 1))));
+    const rel = if (rms_ref > 0) s.max_abs / rms_ref else s.max_abs;
+    std.debug.print("{s:<24} n {d:>7}  max-abs {e:.4}  rms(err) {e:.3}  rms(ref) {e:.4}  max/rms {e:.4}  {d} differ, max {d} ulp\n", .{ label, s.n, s.max_abs, rms_err, rms_ref, rel, s.diff, s.max_ulp });
+}
+
+// ---------------------------------------------------------------- checkpoint names and slices
+
+pub fn nm(layer: usize, comptime suffix: []const u8) ![]u8 {
+    return std.fmt.allocPrint(gpa, "{s}layers.{d}.{s}", .{ PREFIX, layer, suffix });
+}
+
+pub fn nmTop(comptime suffix: []const u8) ![]u8 {
+    return std.fmt.allocPrint(gpa, "{s}{s}", .{ PREFIX, suffix });
+}
+
+pub const HcWts = struct {
+    down: []u16, // [320][10240]
+    up: []u16, // [10240][320]
+    inject: []u16, // [4][10240] (zero when the group has none)
+    norm: []f32, // [10240]
+};
+
+pub fn loadHc(c: *ck.Ck, name: []const u8, inject: bool) !HcWts {
+    const d = try std.fmt.allocPrint(gpa, "{s}.input_mix_weight_down.weight", .{name});
+    const u = try std.fmt.allocPrint(gpa, "{s}.input_mix_weight_up.weight", .{name});
+    const nname = try std.fmt.allocPrint(gpa, "{s}.hc_norm.weight", .{name});
+    const w: HcWts = .{
+        .down = try c.bf16(d),
+        .up = try c.bf16(u),
+        .inject = try gpa.alloc(u16, 4 * dv.WIDE),
+        .norm = try c.f32s(nname),
+    };
+    if (w.down.len != dv.LOW * dv.WIDE or w.up.len != dv.WIDE * dv.LOW or w.norm.len != dv.WIDE) return error.BadShape;
+    // gamma deviation -> true gamma (1 + w), same fold as qwen4exp_l1.loadHc.
+    for (w.norm) |*v| v.* += 1.0;
+    if (inject) {
+        const iname = try std.fmt.allocPrint(gpa, "{s}.block_inject_weight.weight", .{name});
+        @memcpy(w.inject, try c.bf16(iname));
+    } else @memset(w.inject, 0);
+    return w;
+}
+
+fn hcStack(w: HcWts) ![]u16 {
+    const out = try gpa.alloc(u16, dv.NDN * dv.WIDE);
+    @memcpy(out[0 .. dv.LOW * dv.WIDE], w.down);
+    @memcpy(out[dv.LOW * dv.WIDE ..], w.inject);
+    return out;
+}
+
+pub fn uploadHc(d: *dv.Dev, w: HcWts) !dv.HcW {
+    const stacked = try hcStack(w);
+    defer gpa.free(stacked);
+    return .{
+        .down = try d.upload(std.mem.sliceAsBytes(stacked)),
+        .up = try d.upload(std.mem.sliceAsBytes(w.up)),
+        .norm = try d.upload(std.mem.sliceAsBytes(w.norm)),
+    };
+}
+
+// ---------------------------------------------------------------- readbacks
+
+/// Device f32 [n] to host f32.
+pub fn readF32(d: *dv.Dev, p: *anyopaque, n: usize) ![]f32 {
+    const out = try gpa.alloc(f32, n);
+    try d.read(p, std.mem.sliceAsBytes(out));
+    return out;
+}
+
+/// Device bf16 [n] to host u16 (the parity compares at the stored encoding too).
+pub fn readBf16Raw(d: *dv.Dev, p: *anyopaque, n: usize) ![]u16 {
+    const out = try gpa.alloc(u16, n);
+    try d.read(p, std.mem.sliceAsBytes(out));
+    return out;
+}
+
+/// Device bf16 [n] to host f32 (the parity references read f32).
+pub fn readBf16(d: *dv.Dev, p: *anyopaque, n: usize) ![]f32 {
+    const tmp = try readBf16Raw(d, p, n);
+    defer gpa.free(tmp);
+    const out = try gpa.alloc(f32, n);
+    for (tmp, 0..) |v, i| out[i] = ck.bf16ToF32(v);
+    return out;
+}
+
+// ---------------------------------------------------------------- mode `hc`
+
+var branch_buf: [T * dv.D]f32 = undefined;
+pub fn syntheticBranch() []f32 {
+    var state: u32 = 0x9e3779b9;
+    for (&branch_buf) |*v| {
+        state = state *% 1664525 +% 1013904223;
+        v.* = @as(f32, @floatFromInt((state >> 8) & 0xFFFF)) / 32768.0 - 1.0;
+    }
+    return &branch_buf;
+}
+
+fn runHc() !void {
+    var c = try ck.Ck.open(gpa, "/data/hf/Qwen3.8-Flash-Next-FP4-Local");
+    defer c.deinit();
+    var d = try dv.Dev.open();
+    defer d.deinit();
+
+    const wts = try loadHc(&c, try nm(0, "attn_hyper_connection"), true);
+    const w = try uploadHc(&d, wts);
+
+    // the four streams of a fresh sequence: the same 64 token rows replicated
+    var ids: [T]i32 = undefined;
+    for (0..T) |i| ids[i] = @intCast((i * 7919 + 13) % VOCAB);
+    const h = try gpa.alloc(u16, T * dv.WIDE);
+    for (0..T) |r| {
+        const row = try c.bf16Rows(try nmTop("embed_tokens.weight"), @intCast(ids[r]), 1);
+        defer gpa.free(row);
+        for (0..dv.S) |s| @memcpy(h[(r * dv.S + s) * dv.D ..][0..dv.D], row[0..dv.D]);
+    }
+
+    const a = try dv.hcAlloc(&d, T);
+    try d.copyIn(a.h, std.mem.sliceAsBytes(h));
+    try d.copyIn(a.branch, std.mem.sliceAsBytes(syntheticBranch()));
+
+    try dv.hcInit(&d, a, w, T);
+    try dv.hcReadout(&d, a, w, T, true);
+
+    // read every buffer back at its stored encoding
+    const normed0u = try readBf16Raw(&d, a.normed, T * dv.WIDE);
+    const normed0 = try gpa.alloc(f32, T * dv.WIDE);
+    for (normed0u, 0..) |v, i| normed0[i] = ck.bf16ToF32(v);
+    const part = try readF32(&d, a.part, dv.S * T * dv.NDN);
+    const act = try readBf16Raw(&d, a.act, T * dv.LOW);
+    const actf = try gpa.alloc(f32, T * dv.LOW);
+    for (act, 0..) |v, i| actf[i] = ck.bf16ToF32(v);
+    const inj = try readBf16Raw(&d, a.inj, T * dv.S);
+    const xs = try readF32(&d, a.xs, T * dv.XS);
+    const mixed = try readBf16Raw(&d, a.mixed, T * dv.D);
+    const pss = try readF32(&d, a.pss, T * dv.NC * dv.S);
+    const rinv = try readF32(&d, a.rinv, T * dv.S);
+
+    // f64 reference of the same kernels
+    var hf = try gpa.alloc(f32, T * dv.WIDE);
+    for (h, 0..) |v, i| hf[i] = ck.bf16ToF32(v);
+    const ref_normed = try gpa.alloc(f64, T * dv.WIDE);
+    const ref_part = try gpa.alloc(f64, T * dv.NDN);
+    const ref_pslice = try gpa.alloc(f64, dv.S * T * dv.NDN);
+    const ref_act = try gpa.alloc(f64, T * dv.LOW);
+    const ref_inj = try gpa.alloc(f64, T * dv.S);
+    const ref_xs = try gpa.alloc(f64, T * dv.XS);
+    const ref_mixed = try gpa.alloc(f64, T * dv.D);
+    const ref_pss = try gpa.alloc(f64, T * dv.NC * dv.S);
+    const ref_normed_rinv = try gpa.alloc(f64, T * dv.WIDE);
+
+    for (0..T) |r| {
+        for (0..dv.S) |s| {
+            var ss: f64 = 0;
+            for (0..dv.NC) |ci| {
+                var sl: f64 = 0;
+                for (0..256) |k| {
+                    const v = @as(f64, hf[(r * dv.S + s) * dv.D + ci * 256 + k]);
+                    sl += v * v;
+                }
+                ref_pss[(r * dv.NC + ci) * dv.S + s] = sl;
+                ss += sl;
+            }
+            const rinv64 = 1.0 / std.math.sqrt(ss / @as(f64, dv.D) + @as(f64, dv.EPS));
+            for (0..dv.D) |dd| {
+                const i = (r * dv.S + s) * dv.D + dd;
+                ref_normed[i] = bfd((@as(f64, hf[i]) * rinv64) * @as(f64, wts.norm[s * dv.D + dd]));
+                ref_normed_rinv[i] = bfd((@as(f64, hf[i]) * @as(f64, rinv[r * dv.S + s])) * @as(f64, wts.norm[s * dv.D + dd]));
+            }
+        }
+        for (0..dv.NDN) |j| {
+            const row = if (j < dv.LOW) wts.down[j * dv.WIDE ..] else wts.inject[(j - dv.LOW) * dv.WIDE ..];
+            ref_part[r * dv.NDN + j] = dotBf(normed0[r * dv.WIDE ..][0..dv.WIDE], row);
+            for (0..dv.S) |sl| ref_pslice[(sl * T + r) * dv.NDN + j] =
+                dotBf(normed0[r * dv.WIDE + sl * dv.D ..][0..dv.D], row[sl * dv.D ..][0..dv.D]);
+        }
+        for (0..dv.LOW) |j| {
+            var tot: f64 = 0;
+            for (0..dv.S) |sl| tot += @as(f64, part[(sl * T + r) * dv.NDN + j]);
+            const v = bfd(bfd(tot) / dv.S);
+            ref_act[r * dv.LOW + j] = bfd(silud(v));
+        }
+        for (0..dv.S) |j| {
+            var tot: f64 = 0;
+            for (0..dv.S) |sl| tot += @as(f64, part[(sl * T + r) * dv.NDN + dv.LOW + j]);
+            const v = bfd(bfd(tot) / dv.S);
+            ref_inj[r * dv.S + j] = bfd(2.0 * bfd(sigd(v)));
+        }
+        for (0..dv.XS) |g| {
+            var ss: f64 = 0;
+            for (0..32) |k| {
+                const a2 = @as(f64, ck.bf16ToF32(act[r * dv.LOW + g * 32 + k]));
+                ss += a2 * a2;
+            }
+            ref_xs[r * dv.XS + g] = ss;
+        }
+        for (0..dv.D) |dd| {
+            var tot: f64 = 0;
+            for (0..dv.S) |s| {
+                const acc = dotBf(actf[r * dv.LOW ..][0..dv.LOW], wts.up[(s * dv.D + dd) * dv.LOW ..][0..dv.LOW]);
+                const gated = bfd(sigd(bfd(acc)));
+                tot += bfd(gated * @as(f64, normed0[(r * dv.S + s) * dv.D + dd]));
+            }
+            ref_mixed[r * dv.D + dd] = bfd(tot / dv.S);
+        }
+    }
+
+    var s1: Stat = .{};
+    for (0..T * dv.WIDE) |i| statBf(&s1, normed0u[i], ref_normed[i]);
+    report("hc_norm (init)", s1);
+    var s1b: Stat = .{};
+    for (0..T * dv.WIDE) |i| statBf(&s1b, normed0u[i], ref_normed_rinv[i]);
+    report("hc_norm (dev rinv)", s1b);
+    var s2: Stat = .{};
+    for (0..dv.S * T * dv.NDN) |i| statAdd(&s2, part[i], ref_pslice[i]);
+    report("hc_down (4 slices)", s2);
+    var s2b: Stat = .{};
+    for (0..T * dv.NDN) |i| {
+        var v: f64 = 0;
+        for (0..dv.S) |sl| v += @as(f64, part[sl * T * dv.NDN + i]);
+        statAdd(&s2b, @floatCast(v), ref_part[i]);
+    }
+    report("hc_down (sum)", s2b);
+    var s3: Stat = .{};
+    for (0..T * dv.LOW) |i| statBf(&s3, act[i], ref_act[i]);
+    report("hc_reduce_act", s3);
+    var s4: Stat = .{};
+    for (0..T * dv.S) |i| statBf(&s4, inj[i], ref_inj[i]);
+    report("hc_inject", s4);
+    var s5: Stat = .{};
+    for (0..T * dv.XS) |i| statAdd(&s5, xs[i], ref_xs[i]);
+    report("hc_xs", s5);
+    var s6: Stat = .{};
+    for (0..T * dv.D) |i| statBf(&s6, mixed[i], ref_mixed[i]);
+    report("hc_upmix", s6);
+    var s7: Stat = .{};
+    for (0..T * dv.NC * dv.S) |i| statAdd(&s7, pss[i], ref_pss[i]);
+    report("hc_pss", s7);
+
+    // writeback: the branch injected, and the next group's normed rows
+    try dv.hcWriteback(&d, a, w, T);
+    const h1 = try readBf16Raw(&d, a.h, T * dv.WIDE);
+    const normed1 = try readBf16Raw(&d, a.normed, T * dv.WIDE);
+    const br = syntheticBranch();
+    const ref_h1 = try gpa.alloc(f64, T * dv.WIDE);
+    const ref_normed1 = try gpa.alloc(f64, T * dv.WIDE);
+    for (0..T) |r| {
+        for (0..dv.S) |s| {
+            var ss: f64 = 0;
+            for (0..dv.D) |dd| {
+                const i = (r * dv.S + s) * dv.D + dd;
+                ref_h1[i] = bfd(bfd(@as(f64, br[r * dv.D + dd])) * @as(f64, ck.bf16ToF32(inj[r * dv.S + s])) + @as(f64, hf[i]));
+                ss += ref_h1[i] * ref_h1[i];
+            }
+            const rinv64 = 1.0 / std.math.sqrt(ss / @as(f64, dv.D) + @as(f64, dv.EPS));
+            for (0..dv.D) |dd| {
+                const i = (r * dv.S + s) * dv.D + dd;
+                ref_normed1[i] = bfd((ref_h1[i] * rinv64) * @as(f64, wts.norm[s * dv.D + dd]));
+            }
+        }
+    }
+    var s8: Stat = .{};
+    for (0..T * dv.WIDE) |i| statBf(&s8, h1[i], ref_h1[i]);
+    report("hc_writeback H", s8);
+    var s9: Stat = .{};
+    for (0..T * dv.WIDE) |i| statBf(&s9, normed1[i], ref_normed1[i]);
+    report("hc_writeback NORM", s9);
+
+    // the two down forms: one pass over 10240 vs the four stream slices summed in order, both f32
+    var s10: Stat = .{};
+    for (0..T) |r| {
+        for (0..dv.LOW) |j| {
+            const row = wts.down[j * dv.WIDE ..];
+            var one: f32 = 0;
+            for (0..dv.WIDE) |k| one += normed0[r * dv.WIDE + k] * ck.bf16ToF32(row[k]);
+            var sl4: f32 = 0;
+            for (0..dv.S) |sl| {
+                var p: f32 = 0;
+                for (0..dv.D) |k| p += normed0[r * dv.WIDE + sl * dv.D + k] * ck.bf16ToF32(row[sl * dv.D + k]);
+                sl4 += p;
+            }
+            statAdd(&s10, one, @as(f64, sl4));
+        }
+    }
+    report("down 1pass vs slices", s10);
+}
+
+// ---------------------------------------------------------------- mode `attn`
+
+const NS: usize = 2;
+
+fn runAttn() !void {
+    var c = try ck.Ck.open(gpa, "/data/hf/Qwen3.8-Flash-Next-FP4-Local");
+    defer c.deinit();
+    var d = try dv.Dev.open();
+    defer d.deinit();
+
+    // the block input on the qwen4 shape: (q | gate) a head, then k, then v, fp16
+    const p = try gpa.alloc(u16, T * dv.ATT_IN);
+    defer gpa.free(p);
+    var state: u32 = 0x1234567;
+    for (p) |*v| {
+        state = state *% 1664525 +% 1013904223;
+        const f = @as(f32, @floatFromInt((state >> 8) & 0xFFFF)) / 32768.0 - 1.0;
+        v.* = ck.f32ToF16(f);
+    }
+
+    const qn = try c.bf16(try nm(3, "self_attn.q_norm.weight"));
+    const kn = try c.bf16(try nm(3, "self_attn.k_norm.weight"));
+    if (qn.len != 256 or kn.len != 256) return error.BadShape;
+
+    var invf: [32]f32 = undefined;
+    for (&invf, 0..) |*f, i| f.* = @floatCast(std.math.pow(f64, 1e7, -@as(f64, @floatFromInt(i)) / 32.0));
+
+    const pos = try gpa.alloc(i32, T);
+    defer gpa.free(pos);
+    for (pos, 0..) |*v, i| v.* = @intCast(i);
+    // prep only needs DEPTH: a tree row of depth t puts row t at position p0 + t
+    const tree = try gpa.alloc(i32, 17 * T);
+    defer gpa.free(tree);
+    for (0..T) |t| {
+        tree[t * 17] = @intCast(t);
+        for (0..16) |d2| tree[t * 17 + 1 + d2] = @intCast(t);
+    }
+
+    const a = try dv.attnAlloc(&d, T, T, NS);
+    try d.copyIn(a.p, std.mem.sliceAsBytes(p));
+    try d.copyIn(a.qn, std.mem.sliceAsBytes(qn));
+    try d.copyIn(a.kn, std.mem.sliceAsBytes(kn));
+    try d.copyIn(a.invf, std.mem.sliceAsBytes(&invf));
+    try d.copyIn(a.pos, std.mem.sliceAsBytes(pos));
+
+    const tree_d = try d.upload(std.mem.sliceAsBytes(tree));
+    try dv.attnPrep(&d, a, T, 0, tree_d);
+    const q = try readBf16Raw(&d, a.q, T * dv.AQ * 256);
+    const kc = try readBf16Raw(&d, a.kc, T * dv.AKV * 256);
+    const vc = try readBf16Raw(&d, a.vc, T * dv.AKV * 256);
+
+    // f64 reference of prep: per-head rms with the weight, then rope on dims j, j + 32
+    const ref_q = try gpa.alloc(f64, T * dv.AQ * 256);
+    const ref_k = try gpa.alloc(f64, T * dv.AKV * 256);
+    for (0..T) |t| {
+        for (0..dv.AQ + dv.AKV) |hh| {
+            const isq = hh < dv.AQ;
+            const src = t * dv.ATT_IN + if (isq) hh * 512 else dv.AQ * 512 + (hh - dv.AQ) * 256;
+            var ss: f64 = 0;
+            for (0..256) |i| {
+                const x = @as(f64, ck.f16ToF32(p[src + i]));
+                ss += x * x;
+            }
+            const inv = 1.0 / std.math.sqrt(ss / 256.0 + @as(f64, dv.EPS));
+            var v: [256]f64 = undefined;
+            for (0..256) |i| {
+                const x = @as(f64, ck.f16ToF32(p[src + i]));
+                v[i] = bfd((x * inv) * @as(f64, ck.bf16ToF32(if (isq) qn[i] else kn[i])));
+            }
+            for (0..32) |jj| {
+                const ang = @as(f64, @floatFromInt(t)) * @as(f64, invf[jj]);
+                const c2 = @cos(ang);
+                const s2 = @sin(ang);
+                const x1 = v[jj];
+                const x2 = v[jj + 32];
+                v[jj] = x1 * c2 - x2 * s2;
+                v[jj + 32] = x2 * c2 + x1 * s2;
+            }
+            if (isq) {
+                for (0..256) |i| ref_q[(t * dv.AQ + hh) * 256 + i] = bfd(v[i]);
+            } else {
+                for (0..256) |i| ref_k[(t * dv.AKV + hh - dv.AQ) * 256 + i] = bfd(v[i]);
+            }
+        }
+    }
+
+    var sq: Stat = .{};
+    for (0..T * dv.AQ * 256) |i| statBf(&sq, q[i], ref_q[i]);
+    report("attn_prep q", sq);
+    var sk: Stat = .{};
+    for (0..T * dv.AKV * 256) |i| statBf(&sk, kc[i], ref_k[i]);
+    report("attn_prep k", sk);
+    var sv: Stat = .{};
+    for (0..T * dv.AKV * 256) |i| {
+        const row = i / (dv.AKV * 256);
+        const hk = (i / 256) % dv.AKV;
+        statBf(&sv, vc[i], @as(f64, ck.f16ToF32(p[row * dv.ATT_IN + 12800 + hk * 256 + i % 256])));
+    }
+    report("attn_prep v", sv);
+
+    // decode: multi-stream, one row a token, so the chain is the whole 64 rows (a tree row holds 16)
+    const mt = try gpa.alloc(u64, T * 8);
+    defer gpa.free(mt);
+    @memset(mt, 0);
+    for (0..T) |t| {
+        mt[t * 8] = @intFromPtr(a.kc);
+        mt[t * 8 + 1] = @intFromPtr(a.vc);
+    }
+    const mt_d = try d.upload(std.mem.sliceAsBytes(mt));
+    try dv.attnDecode(&d, a, T, NS, mt_d);
+    const y = try readBf16Raw(&d, a.y, T * dv.AQ * 256);
+
+    const ref_y = try gpa.alloc(f64, T * dv.AQ * 256);
+    const GQA = dv.AQ / dv.AKV;
+    for (0..T) |t| {
+        for (0..dv.AQ) |hh| {
+            const hk = hh / GQA;
+            var m: f64 = -std.math.inf(f64);
+            var l: f64 = 0;
+            var o: [256]f64 = @splat(0);
+            for (0..t + 1) |jj| {
+                var d2: f64 = 0;
+                for (0..256) |i| d2 += ref_q[(t * dv.AQ + hh) * 256 + i] * ref_k[(jj * dv.AKV + hk) * 256 + i];
+                const s2 = d2 / 16.0;
+                const mn = @max(m, s2);
+                const al = @exp(m - mn);
+                const pw = @exp(s2 - mn);
+                l = l * al + pw;
+                for (0..256) |i| o[i] = o[i] * al + pw * @as(f64, ck.bf16ToF32(vc[(jj * dv.AKV + hk) * 256 + i]));
+                m = mn;
+            }
+            for (0..256) |i| ref_y[(t * dv.AQ + hh) * 256 + i] = bfd(o[i] / l);
+        }
+    }
+    var sy: Stat = .{};
+    for (0..T * dv.AQ * 256) |i| statBf(&sy, y[i], ref_y[i]);
+    report("attn decode+merge", sy);
+    var slo: Stat = .{};
+    var shi: Stat = .{};
+    for (0..T * dv.AQ * 256) |i| {
+        if (i / (dv.AQ * 256) < 32) statBf(&slo, y[i], ref_y[i]) else statBf(&shi, y[i], ref_y[i]);
+    }
+    report("  rows 0-31", slo);
+    report("  rows 32-63", shi);
+
+    // the same prep on the 27B shape, same q rows: rope and the norm must agree bit for bit
+    const p27 = try gpa.alloc(u16, T * 14336);
+    defer gpa.free(p27);
+    @memset(p27, 0);
+    for (0..T) |t| {
+        for (0..dv.AQ) |hh| @memcpy(p27[t * 14336 + hh * 512 ..][0..512], p[t * dv.ATT_IN + hh * 512 ..][0..512]);
+        for (0..4) |hk| {
+            const sh: usize = if (hk == 0) 0 else 1;
+            @memcpy(p27[t * 14336 + 12288 + hk * 256 ..][0..256], p[t * dv.ATT_IN + 12288 + sh * 256 ..][0..256]);
+            @memcpy(p27[t * 14336 + 13312 + hk * 256 ..][0..256], p[t * dv.ATT_IN + 12800 + sh * 256 ..][0..256]);
+        }
+    }
+    const q27 = try d.alloc(T * dv.AQ * 256 * 2);
+    const kc27 = try d.alloc(T * 4 * 256 * 2);
+    const vc27 = try d.alloc(T * 4 * 256 * 2);
+    const pos_d = try d.upload(std.mem.sliceAsBytes(pos));
+    const p27d = try d.upload(std.mem.sliceAsBytes(p27));
+    const invf_d = try d.upload(std.mem.sliceAsBytes(&invf));
+    const qn_d = try d.upload(std.mem.sliceAsBytes(qn));
+    const kn_d = try d.upload(std.mem.sliceAsBytes(kn));
+    try dv.attnPrep27(&d, p27d, q27, kc27, vc27, invf_d, qn_d, kn_d, pos_d, T, 0);
+    const q27h = try readBf16Raw(&d, q27, T * dv.AQ * 256);
+    var s27: Stat = .{};
+    for (0..T * dv.AQ * 256) |i| statBf(&s27, q27h[i], @as(f64, ck.bf16ToF32(q[i])));
+    report("rope 27B vs qwen4", s27);
+}
+
+pub fn main() !u8 {
+    // Zig 0.17's main() takes no argv: the mode comes from the environment.
+    const env_mode = std.c.getenv("Q4_MODE");
+    const mode: []const u8 = if (env_mode) |q| std.mem.span(q) else "hc";
+    std.debug.print("qwen4_exp S3/S4: mode {s}\n", .{mode});
+    if (std.mem.eql(u8, mode, "hc")) {
+        try runHc();
+        return 0;
+    }
+    if (std.mem.eql(u8, mode, "attn")) {
+        try runAttn();
+        return 0;
+    }
+    if (std.mem.eql(u8, mode, "l1") or std.mem.eql(u8, mode, "l1check")) {
+        try l1.run();
+        return 0;
+    }
+    if (std.mem.eql(u8, mode, "pack")) {
+        try packm.run();
+        return 0;
+    }
+    if (std.mem.eql(u8, mode, "shard")) {
+        try shard.run();
+    }
+    if (std.mem.eql(u8, mode, "gen")) {
+        try l1.runGen();
+        return 0;
+    }
+    if (std.mem.eql(u8, mode, "tp4moe")) {
+        try full.run();
+        return 0;
+    }
+    if (std.mem.eql(u8, mode, "l2plan")) {
+        try l2plan.run();
+        return 0;
+    }
+    if (std.mem.eql(u8, mode, "probe")) {
+        try probe.run();
+        return 0;
+    }
+    std.debug.print("mode {s} is not built yet\n", .{mode});
+    return 2;
+}

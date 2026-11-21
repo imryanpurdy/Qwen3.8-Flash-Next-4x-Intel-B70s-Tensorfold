@@ -12,13 +12,16 @@ const dflash2 = @import("xpu_dflash2.zig");
 const DFlash2 = dflash2.Adapter(xq.drafter, XpuLanes);
 const nem = @import("xpu_nem.zig");
 const admit = @import("xpu_admit.zig");
+const q4fam = @import("qwen4exp_family");
+const q4cfg = @import("qwen4exp_cfg");
 const Allocator = std.mem.Allocator;
 
 pub const backends: []const []const u8 = &.{"xpu"};
 pub const serves: []const []const u8 = &.{"--tp"};
 const qwen27_family: []const api.Family = if (has_qwen27) &.{.{ .model_type = "qwen3_5", .formats = &.{ "mlx-q4g64", "gptq-int4-g128" } }} else &.{};
 const gemma4_family: []const api.Family = if (nem.has_gemma4) &.{.{ .model_type = "gemma4", .formats = &.{"mlx-q4g64"} }} else &.{};
-pub const families: []const api.Family = qwen27_family ++ &[_]api.Family{ .{ .model_type = "nemotron_h", .formats = &.{"mlx-q4g64"} }, .{ .model_type = "lfm3", .formats = &.{"mlx-q4g64"} } } ++ gemma4_family;
+const q4_family: []const api.Family = if (has_qwen27) &.{.{ .model_type = q4fam.model_type, .formats = &q4fam.formats }} else &.{};
+pub const families: []const api.Family = qwen27_family ++ q4_family ++ &[_]api.Family{ .{ .model_type = "nemotron_h", .formats = &.{"mlx-q4g64"} }, .{ .model_type = "lfm3", .formats = &.{"mlx-q4g64"} } } ++ gemma4_family;
 
 pub fn chip(_: Allocator) ?[]const u8 {
     return "Intel Xe2 (Level Zero)";
@@ -219,9 +222,31 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     }
     if (comptime has_qwen27) {
         if (std.mem.eql(u8, o.model_type, "qwen3_5")) return openQwen27(a, gpa, io, o, problem);
+        if (q4fam.accepts(o.model_type)) return openQwen4(a, gpa, io, o, problem);
         const gemma = if (nem.has_gemma4) ", Gemma 4 E4B (gemma4, MLX 4/64)" else "";
-        problem.* = try std.fmt.allocPrint(a, "the XPU engine serves Qwen3.8-27B (qwen3_5, MLX affine 4/64 or symmetric GPTQ 4/128), Nemotron-H (nemotron_h, MLX 4/64){s} and LFM3 (lfm3, MLX 4/64), not {s}", .{ gemma, o.model_type });
+        problem.* = try std.fmt.allocPrint(a, "the XPU engine serves Qwen3.8-27B (qwen3_5, MLX affine 4/64 or symmetric GPTQ 4/128), Qwen3.8-Flash-Next (qwen4_exp_text, NVFP4 experts + MXFP8), Nemotron-H (nemotron_h, MLX 4/64){s} and LFM3 (lfm3, MLX 4/64), not {s}", .{ gemma, o.model_type });
     } else problem.* = try std.fmt.allocPrint(a, "this XPU build (no DPAS) serves Nemotron-H (nemotron_h, MLX 4/64) and LFM3 (lfm3, MLX 4/64), not {s}: Qwen3.8-27B and Gemma 4 E4B need DPAS (-Dxpu-dpas=true)", .{o.model_type});
+    return null;
+}
+
+/// Qwen3.8-Flash-Next's admission: the config.json and the fixture slice are checked here; the
+/// runner that loads the NVFP4 experts is stage S2's, so a load is refused with that in the words.
+fn openQwen4(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]const u8) !?api.Opened {
+    _ = gpa;
+    _ = io;
+    if (o.tp != 1 and o.tp != 2 and o.tp != 4) {
+        problem.* = try std.fmt.allocPrint(a, "the XPU engine supports --tp 1, 2 or 4 for Qwen3.8-Flash-Next, not {d}", .{o.tp});
+        return null;
+    }
+    const slice = q4cfg.Slice.init(o.layers, o.experts) catch {
+        problem.* = try std.fmt.allocPrint(a, "--layers takes 1 to {d} and --experts 1 to {d} for Qwen3.8-Flash-Next", .{ q4cfg.max_layers, q4cfg.max_experts });
+        return null;
+    };
+    q4cfg.admit(a, o.dir, slice) catch |err| {
+        problem.* = try std.fmt.allocPrint(a, "the XPU engine does not admit {s} as Qwen3.8-Flash-Next at layers {d}/{d} and experts {d}/{d}: {s}", .{ o.dir, slice.layers, q4cfg.max_layers, slice.experts, q4cfg.max_experts, @errorName(err) });
+        return null;
+    };
+    problem.* = try std.fmt.allocPrint(a, "the XPU engine admits Qwen3.8-Flash-Next (qwen4_exp_text) and checked {s} at layers {d}/{d} and experts {d}/{d}, but its runner lands in stage S2: no forward pass yet", .{ o.dir, slice.layers, q4cfg.max_layers, slice.experts, q4cfg.max_experts });
     return null;
 }
 

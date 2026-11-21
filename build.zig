@@ -209,6 +209,12 @@ pub fn build(b: *std.Build) void {
     @import("zig/build/env_defaults.zig").steps(b, draft_ids, test_step);
     if (target.result.os.tag != .macos) @import("zig/build/qwen3_cuda.zig").steps(b, target, optimize, cuda_options, test_step);
     xpu_build.hostTests(b, test_step);
+    // Flash-Next S0: the CSF scale decode and the 272-B tile packer, host only
+    const fn_csf = b.createModule(.{ .root_source_file = b.path("zig/src/core/nvfp4_csf.zig"), .target = b.graph.host, .optimize = .debug });
+    const fn_s0 = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/nvfp4_tile.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true, .imports = &.{.{ .name = "csf", .module = fn_csf }} });
+    const fn_s0_step = b.step("test-fn-moe-s0", "Flash-Next NVFP4 CSF decode and the 272-byte tile packer, without devices");
+    fn_s0_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = fn_s0 })).step);
+    test_step.dependOn(fn_s0_step);
     if (target.result.os.tag == .linux or target.result.os.tag == .windows) {
         // the engine seam's tests (lane_host.zig and its siblings), which the macOS branch runs from its own api module
         const lanes_mod = b.createModule(.{ .root_source_file = b.path("zig/src/core/lanes/lanes.zig"), .target = target, .optimize = optimize, .link_libc = true });

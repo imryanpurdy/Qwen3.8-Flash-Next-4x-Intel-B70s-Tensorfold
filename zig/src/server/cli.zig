@@ -135,6 +135,8 @@ pub const flags = [_]Flag{
     .{ .name = "--no-update-check", .kind = .store_true, .native = true },
     .{ .name = "--backend", .choices = &.{ "auto", "mlx", "cuda", "rocm" }, .native = true, .native_values = backend_values },
     .{ .name = "--tp", .choices = &.{ "1", "2", "4", "8" }, .native = served("--tp") },
+    .{ .name = "--layers", .native = served("--tp") },
+    .{ .name = "--experts", .native = served("--tp") },
     .{ .name = "--rank", .native = served("--tp") },
     .{ .name = "--master", .native = served("--tp") },
     .{ .name = "--master-port", .native = served("--tp") },
@@ -199,6 +201,8 @@ pub const Args = struct {
     prompt_cache_host_gib: ?f64 = null, // pinned host RAM demoted prompt states may hold (null: no host tier)
     ssd_experts_gib: ?f64 = null,
     ple_on_ssd: bool = false,
+    layers: ?u32 = null,
+    experts: ?u32 = null,
     fsr_trace: ?[]const u8 = null,
     decode_share: ?f64 = null, // the reply's share x: the prompt owes 1 - x and only the flag offers the chunk cap (null: env time share only)
     prompt_cache_over_cap: bool = false, // a --prompt-cache-gib past that is kept, not refused
@@ -548,6 +552,8 @@ pub fn request(a: Allocator, dir: []const u8, model_type: []const u8, args: Args
         .prompt_cache_over_cap = args.prompt_cache_over_cap,
         .ssd_experts_gib = args.ssd_experts_gib,
         .ple_on_ssd = args.ple_on_ssd,
+        .layers = args.layers,
+        .experts = args.experts,
         .fsr_trace = args.fsr_trace,
         .learn = if (args.learn) args.learn_dir orelse try api.prompt_imprint.defaultRoot(a) else if (spills(args)) try api.prompt_cache.rows.spillRoot(a) else null,
         .learn_gib = if (spills(args)) @min(args.spill_gib.?, if (args.learn) args.learn_gib else std.math.inf(f64)) else args.learn_gib,

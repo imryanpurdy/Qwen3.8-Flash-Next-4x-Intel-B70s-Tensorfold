@@ -346,7 +346,11 @@ KERNEL(256) void gated_norm(global const ushort *Y, global const half *P, global
     half8 o;
     for (int i = 0; i < 8; i++) {
       const float yn = v[i] * inv * bf2f(wn[i]);
+#ifdef Q27_GATE_SIGMOID
+      o[i] = convert_half_rte(rbf(sigmoid_f((float)zv[i]) * yn));   // qwen4_exp: output_gate_type "sigmoid"
+#else
       o[i] = convert_half_rte(rbf(silu((float)zv[i]) * yn));
+#endif
       hl[hh * 128 + i * 16 + lane] = o[i];
     }
     if (!rot) intel_sub_group_block_write_us8((global ushort *)(H + (long)t * Q27_VD + hh * 128), as_ushort8(o));

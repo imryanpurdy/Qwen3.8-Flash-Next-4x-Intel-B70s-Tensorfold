@@ -480,6 +480,10 @@ pub const Gpu = struct {
     }
 
     pub fn arg(g: *Gpu, k: H, i: u32, v: anytype) Error!void {
+        // Kernel scalars are 4 bytes. An f64 here is silently accepted by the driver, which copies
+        // the whole 8 bytes over the 4-byte slot and corrupts the next argument too; that is how a
+        // 1e-6 eps once arrived as -2.6e-19. Refuse it at compile time instead.
+        if (@TypeOf(v) == f64) @compileError("ze kernel argument is f64: kernel params are 4-byte, pass an f32");
         try check(g.api.zeKernelSetArgumentValue(k, i, @sizeOf(@TypeOf(v)), @ptrCast(&v)));
     }
 

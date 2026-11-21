@@ -1,0 +1,330 @@
+// Flash-Next NVFP4 routed-expert decode, v1: one expert item per work-group set, N16 x k32 tiles
+// of 272 B (S0's packer), fp16 DPAS m8n16k16 from zero per k16 with an fp32 scale fold.
+//
+// Block layout (nvfp4_tile.zig): [expert][cb][g] = 16 lanes x 16 code bytes (lane j = row j's 32
+// nibbles of k32 group g) then 16 lanes x 1 nibble byte (16-blocks 2g, 2g+1, low nibble first).
+// bases: [expert][n], one E4M3 base byte per output row; 0xff marks a row held verbatim in the
+// absolute sidecar (abs_rows -> ordinal into abs_bytes, cols bytes of k/16 each).
+//
+// Arithmetic order per output row: k ascending; per k16 a DPAS partial from zero, then
+// acc = fma(part, scale, acc) in fp32; the matrix's weight_scale_2 multiplies once at the end.
+// The same order is used for every row count and for the PASSROWS=16 prompt tile, so the bits of
+// a row do not depend on the number of rows or on the tiling.
+//
+// v1 knobs (all default to the v0 behaviour):
+//   gscales != 0: per-N16-block weight_scale_2, gscales[e * nblk + cb]. Fused gate|up packs the
+//     two matrices as cb 0..nblk/2-1 (gate) and cb nblk/2..nblk-1 (up) in one n=320 launch, so
+//     every work-group is full instead of the second gate/up work-group idling 6 of 8 sub-groups.
+//     A null gscales keeps the scalar gscale path (v0).
+//   PASSROWS 1 or 4: the DPAS m8 tile is 8 rows whatever PASSROWS says, so the A slice keeps 8
+//     row slots; rows beyond PASSROWS are zero, and only PASSROWS rows are written out. Saves the
+//     activation gather at 1 row/expert (7/8 of the staged rows were dead).
+//   KS 128 or 256: inputs staged per slice, i.e. 4 or 8 k32 tiles in flight per sub-group.
+
+#pragma OPENCL EXTENSION cl_khr_fp16 : enable
+
+#define SG 16
+#ifndef SGW
+#define SGW 8                 // sub-groups per work-group
+#endif
+#define WGL (SG * SGW)        // 128 lanes at SGW=8, 64 at SGW=4, 32 at SGW=2
+#ifndef KS
+#define KS 128                // inputs staged per activation slice
+#endif
+#define ABS_BASE 0xff
+
+#ifndef PASSROWS
+#define PASSROWS 8            // rows per pass: 8 = decode tile, 16 = prompt tile, 1/4 = sparse items
+#endif
+#define AROWS ((PASSROWS) < 8 ? 8 : (PASSROWS))   // DPAS A slice always holds 8 rows per m8 tile
+#define NACC (((PASSROWS) + 7) / 8)               // float8 accumulators per pass
+
+// Two E2M1 codes at bits 0..3 and 4..7 of v as a half2: the magnitude goes to the exponent
+// field (bits 9..11 of each half) and the sign to bit 15; the fma with 2^14 (0x7400) and -0 is
+// exact for all 16 codes (c=1 -> 0.5, c=7 -> 1.5 x 2^-12 x 2^14 = 6, c=8 -> -0).
+// The CUDA fp4pair pairs code i with code i+4 (its 16-bit halves); the S0 tile stores k in
+// natural order, so the pairs here are consecutive (2j, 2j+1) to match the DPAS B slot order.
+inline uint fp4pair(uint v) {
+  const uint t = ((v & 0x00000007u) << 9) | ((v & 0x00000008u) << 12) |
+                 ((v & 0x00000070u) << 21) | ((v & 0x00000080u) << 24);
+  return as_uint(fma(as_half2(t), (half2)(16384.0h, 16384.0h), (half2)(-0.0h, -0.0h)));
+}
+
+// The 16 codes of one k16 half as the DPAS B operand (8 half2, k ascending).
+inline int8 dec16(uint w0, uint w1) {
+  return (int8)((int)fp4pair(w0), (int)fp4pair(w0 >> 8), (int)fp4pair(w0 >> 16), (int)fp4pair(w0 >> 24),
+                (int)fp4pair(w1), (int)fp4pair(w1 >> 8), (int)fp4pair(w1 >> 16), (int)fp4pair(w1 >> 24));
+}
+
+// The DPAS A operand is column-major: for an 8x16 tile each lane holds the 8 rows of one k
+// column (fn_probe_a reads exactly that from a global 8x16 block). The staged slice is therefore
+// kept as dst[k][row] so lane j reads rows 0..7 at k = j with one vload8.
+//
+// Gather `nr` rows of item `it` (members[first + r0 + r]) for k slice `slice` into `dst`.
+// Rows >= nr, or >= PASSROWS (a 1- or 4-row item in an 8-slot A tile), stage as zero.
+inline void stage(__local ushort *dst, __global const ushort *x, uint x_stride, __global const uint *members,
+                  uint first, uint r0, uint nr, uint slice, uint tid, uint k) {
+  const uint kbase = slice * KS;
+  const uint rows_per_pass = WGL / SG;   // 8 at SGW=8, 4 at SGW=4, 2 at SGW=2
+  // 16 lanes cover 128 staged k; a KS of 256/512/640 stages 2/4/5 such halves per slice.
+  for (uint kh = 0; kh < KS / 128; kh++) {
+    const uint koff = kh * 128u + (tid % SG) * 8;
+    for (uint row = tid / SG; row < AROWS; row += rows_per_pass) {
+      ushort8 v;
+      if (row < nr && row < PASSROWS) {
+        const uint pr = members[first + r0 + row];
+        v = vload8(0, x + (ulong)pr * x_stride + kbase + koff);
+      } else {
+        v = (ushort8)(0);
+      }
+      for (uint i = 0; i < 8; i++) dst[(koff + i) * AROWS + row] = v[i];  // dst[k][row]
+    }
+  }
+}
+
+// One expert item: `cnt` rows over all K, PASSROWS rows per pass.
+// gscales: per-N16-block weight_scale_2 [expert * nblk + cb]; null keeps the scalar gscale.
+__attribute__((intel_reqd_sub_group_size(SG))) __attribute__((reqd_work_group_size(WGL, 1, 1)))
+kernel void fn_expert_gemm(__global const ushort *x, uint x_stride, __global const uint *members,
+                           __global const uint *items, __global const uint *out_base,
+                           __global const uchar *w, __global const uchar *bases,
+                           __global const ushort *abs_rows, __global const uchar *abs_bytes,
+                           __global const float *lut, __global float *out,
+                           uint n, uint k, uint groups, uint wgs, float gscale,
+                           __global const float *gscales, uint item_count) {
+  __local float lut_s[256];
+  __local ushort abuf[2][KS][AROWS];
+  const uint tid = get_local_id(0);
+  const uint lane = get_sub_group_local_id();
+  const uint sg = get_sub_group_id();
+
+  for (uint i = tid; i < 256u; i += WGL) lut_s[i] = lut[i];
+  barrier(CLK_LOCAL_MEM_FENCE);
+
+  const uint it = get_group_id(0) / wgs;
+  const uint blk0 = (get_group_id(0) % wgs) * SGW;
+  const uint cb = blk0 + sg;
+  const uint nblk = n / 16u;
+  const uint cols = k / 16u;
+  const uint e = items[3 * it];
+  const uint first = items[3 * it + 1];
+  const uint cnt = items[3 * it + 2];
+  const uint ob = out_base[it];
+  const bool act = cb < nblk;
+  const float gs = (gscales == 0) ? gscale : gscales[(ulong)e * nblk + cb];
+
+  __global const uchar *wp = w + ((ulong)e * nblk + cb) * (ulong)groups * 272u;
+  uchar base = ABS_BASE;
+  uint ord = 0;
+  if (act) {
+    base = intel_sub_group_block_read_uc((__global uchar *)(bases + (ulong)e * n + cb * 16u));
+    if (base == ABS_BASE) ord = abs_rows[(ulong)e * n + cb * 16u + lane];
+  }
+
+  const uint nslice = k / KS;
+  const uint tiles = KS / 32;
+  for (uint r0 = 0; r0 < cnt; r0 += PASSROWS) {
+    const uint nr = min((uint)PASSROWS, cnt - r0);
+    float8 acc[NACC];
+#pragma unroll
+    for (uint h = 0; h < NACC; h++) acc[h] = 0.0f;
+    stage(&abuf[0][0][0], x, x_stride, members, first, r0, nr, 0, tid, k);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint s = 0; s < nslice; s++) {
+      if (s + 1 < nslice) stage(&abuf[(s + 1) & 1][0][0], x, x_stride, members, first, r0, nr, s + 1, tid, k);
+      if (act) {
+        __local ushort *ab = &abuf[s & 1][0][0];
+        // every k32 tile of this slice in flight at once: one DRAM round-trip per slice
+        // instead of four serialised ones (the serial form measured 142 GB/s on gate|up)
+        const __global uchar *gbase = wp + (ulong)(s * tiles) * 272u;
+        uint4 wv[KS / 32];
+        uchar nb[KS / 32];
+#pragma unroll
+        for (uint gg = 0; gg < KS / 32; gg++) {
+          wv[gg] = vload4(0, (__global const uint *)(gbase + (ulong)gg * 272u + lane * 16u));
+          nb[gg] = intel_sub_group_block_read_uc((__global uchar *)(gbase + (ulong)gg * 272u + 256u));
+        }
+#pragma unroll
+        for (uint gg = 0; gg < KS / 32; gg++) {
+          const uint g = s * tiles + gg;
+          const uchar nib = nb[gg];
+          float s0, s1;
+          if (base == ABS_BASE) {
+            s0 = lut_s[abs_bytes[(ulong)ord * cols + 2u * g]];
+            s1 = lut_s[abs_bytes[(ulong)ord * cols + 2u * g + 1u]];
+          } else {
+            s0 = lut_s[base + (nib & 15u)];
+            s1 = lut_s[base + (nib >> 4)];
+          }
+#pragma unroll
+          for (uint t = 0; t < 2; t++) {
+            const int8 b = t ? dec16(wv[gg].z, wv[gg].w) : dec16(wv[gg].x, wv[gg].y);
+            const float sv = t ? s1 : s0;
+#pragma unroll
+            for (uint h = 0; h < NACC; h++) {
+              const ushort8 av = vload8(0, &ab[(gg * 32u + 16u * t + lane) * AROWS + 8u * h]);
+              const float8 p = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(av), b, (float8)(0.0f));
+              acc[h] = fma(p, (float8)(sv), acc[h]);
+            }
+          }
+        }
+      }
+      barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (act) {
+#pragma unroll
+      for (uint h = 0; h < NACC; h++) {
+        const float8 g = acc[h] * gs;
+#pragma unroll
+        for (uint i = 0; i < 8; i++) {
+          const uint r = r0 + 8 * h + i;
+          if (r < cnt && 8 * h + i < PASSROWS) out[(ulong)(ob + r) * n + cb * 16u + lane] = g[i];
+        }
+      }
+    }
+  }
+}
+
+// The vector fallback (moe.cl:85's qdot with the fp16 decode): one sub-group per (item, row, N16
+// block range), lane j owns column cb*16 + j and sums k in ascending order in fp32.
+// Grid: x = ceil(nblk/SGW), y = max rows per item, z = items.
+__attribute__((intel_reqd_sub_group_size(SG))) __attribute__((reqd_work_group_size(WGL, 1, 1)))
+kernel void fn_expert_gemm_qdot(__global const ushort *x, uint x_stride, __global const uint *members,
+                                __global const uint *items, __global const uint *out_base,
+                                __global const uchar *w, __global const uchar *bases,
+                                __global const ushort *abs_rows, __global const uchar *abs_bytes,
+                                __global const float *lut, __global float *out,
+                                uint n, uint k, uint groups, uint wgs, float gscale,
+                                __global const float *gscales, uint item_count) {
+  __local float lut_s[256];
+  const uint tid = get_local_id(0);
+  const uint lane = get_sub_group_local_id();
+  const uint sg = get_sub_group_id();
+  for (uint i = tid; i < 256u; i += WGL) lut_s[i] = lut[i];
+  barrier(CLK_LOCAL_MEM_FENCE);
+
+  const uint it = get_group_id(2);
+  const uint r = get_group_id(1);
+  const uint cnt = items[3 * it + 2];
+  if (r >= cnt) return;
+  const uint e = items[3 * it];
+  const uint first = items[3 * it + 1];
+  const uint cb = get_group_id(0) * SGW + sg;
+  const uint nblk = n / 16u;
+  const uint cols = k / 16u;
+  if (cb >= nblk) return;
+  const float gs = (gscales == 0) ? gscale : gscales[(ulong)e * nblk + cb];
+
+  const uint pr = members[first + r];
+  __global const ushort *xp = x + (ulong)pr * x_stride;
+  __global const uchar *wp = w + ((ulong)e * nblk + cb) * (ulong)groups * 272u;
+  uchar base = intel_sub_group_block_read_uc((__global uchar *)(bases + (ulong)e * n + cb * 16u));
+  uint ord = 0;
+  if (base == ABS_BASE) ord = abs_rows[(ulong)e * n + cb * 16u + lane];
+
+  float acc = 0.0f;
+  for (uint g = 0; g < groups; g++) {
+    const uint4 wv = vload4(0, (__global const uint *)(wp + (ulong)g * 272u + lane * 16u));
+    const uchar nib = intel_sub_group_block_read_uc((__global uchar *)(wp + (ulong)g * 272u + 256u));
+    float s0, s1;
+    if (base == ABS_BASE) {
+      s0 = lut_s[abs_bytes[(ulong)ord * cols + 2u * g]];
+      s1 = lut_s[abs_bytes[(ulong)ord * cols + 2u * g + 1u]];
+    } else {
+      s0 = lut_s[base + (nib & 15u)];
+      s1 = lut_s[base + (nib >> 4)];
+    }
+    const uint kb = g * 32u;
+#pragma unroll
+    for (uint t = 0; t < 2; t++) {
+      const int8 b = t ? dec16(wv.z, wv.w) : dec16(wv.x, wv.y);
+      const float sv = t ? s1 : s0;
+      float p = 0.0f;
+#pragma unroll
+      for (uint j = 0; j < 8; j++) {
+        const float2 f = convert_float2(as_half2((uint)b[j]));
+        const float2 xv = convert_float2(vload_half2(0, xp + kb + 16 * t + 2 * j));
+        p = fma(f.x, xv.x, p);
+        p = fma(f.y, xv.y, p);
+      }
+      acc = fma(p, sv, acc);
+    }
+  }
+  out[(ulong)(out_base[it] + r) * n + cb * 16u + lane] = acc * gs;
+}
+
+// Which staged row a lane must read: compares the 2D block read of a global 8x16 block (the
+// operand gemm.cl feeds DPAS) against both candidate vload8 maps. Diagnostic only.
+__attribute__((intel_reqd_sub_group_size(SG))) __attribute__((reqd_work_group_size(WGL, 1, 1)))
+kernel void fn_probe_a(__global const ushort *a, __global ushort *ref, __global ushort *m1, __global ushort *m2) {
+  short8 r;
+  intel_sub_group_2d_block_read_16b_8r16x1c((global void *)a, 32, 8, 32, (int2)(0, 0), (private ushort *)&r);
+  const uint lane = get_sub_group_local_id();
+  const uint o = get_local_id(0) * 8u;
+  for (uint i = 0; i < 8u; i++) ref[o + i] = (ushort)r[i];
+  // column-major A: lane j holds rows 0..7 at k = j
+  ushort8 v1;
+  for (uint r = 0; r < 8u; r++) v1[r] = a[r * 16u + lane];
+  // row-major A (what v0 assumed): lane j holds 8 k of one row
+  const ushort8 v2 = vload8(0, a + (lane % 8u) * 16u + 8u * (lane / 8u));
+  for (uint i = 0; i < 8u; i++) {
+    m1[o + i] = v1[i];
+    m2[o + i] = v2[i];
+  }
+}
+
+// Diagnostic: the weights the decode path produces, as floats, for one expert matrix. Lets the
+// host compare the GPU's tile decode against the packer's bytes without DPAS in the way.
+__attribute__((intel_reqd_sub_group_size(SG))) __attribute__((reqd_work_group_size(WGL, 1, 1)))
+kernel void fn_decode_dump(__global const uchar *w, __global const uchar *bases,
+                           __global const ushort *abs_rows, __global const uchar *abs_bytes,
+                           __global const float *lut, __global float *out,
+                           uint n, uint k, uint groups, uint e) {
+  __local float lut_s[256];
+  const uint tid = get_local_id(0);
+  const uint lane = get_sub_group_local_id();
+  for (uint i = tid; i < 256u; i += WGL) lut_s[i] = lut[i];
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const uint nblk = n / 16u;
+  const uint cb = get_group_id(0) * SGW + get_sub_group_id();
+  if (cb >= nblk) return;
+  const uint cols = k / 16u;
+  __global const uchar *wp = w + ((ulong)e * nblk + cb) * (ulong)groups * 272u;
+  const uchar base = intel_sub_group_block_read_uc((__global uchar *)(bases + (ulong)e * n + cb * 16u));
+  uint ord = 0;
+  if (base == ABS_BASE) ord = abs_rows[(ulong)e * n + cb * 16u + lane];
+  const uint row = cb * 16u + lane;
+  for (uint g = 0; g < groups; g++) {
+    const uint4 wv = vload4(0, (__global const uint *)(wp + (ulong)g * 272u + lane * 16u));
+    const uchar nib = intel_sub_group_block_read_uc((__global uchar *)(wp + (ulong)g * 272u + 256u));
+    float s0, s1;
+    if (base == ABS_BASE) {
+      s0 = lut_s[abs_bytes[(ulong)ord * cols + 2u * g]];
+      s1 = lut_s[abs_bytes[(ulong)ord * cols + 2u * g + 1u]];
+    } else {
+      s0 = lut_s[base + (nib & 15u)];
+      s1 = lut_s[base + (nib >> 4)];
+    }
+    const int8 b0 = dec16(wv.x, wv.y), b1 = dec16(wv.z, wv.w);
+    for (uint j = 0; j < 8; j++) {
+      const float2 f0 = convert_float2(as_half2((uint)b0[j]));
+      const float2 f1 = convert_float2(as_half2((uint)b1[j]));
+      out[(ulong)row * k + g * 32u + 2u * j] = f0.x * s0;
+      out[(ulong)row * k + g * 32u + 2u * j + 1u] = f0.y * s0;
+      out[(ulong)row * k + g * 32u + 16u + 2u * j] = f1.x * s1;
+      out[(ulong)row * k + g * 32u + 16u + 2u * j + 1u] = f1.y * s1;
+    }
+  }
+}
+
+// Diagnostic: the fp16 bits dec16 produces for a known code word, per k.
+__attribute__((intel_reqd_sub_group_size(SG))) __attribute__((reqd_work_group_size(WGL, 1, 1)))
+kernel void fn_probe_fp4(__global const uint *w, __global ushort *out) {
+  const uint v = w[0];
+  const int8 b = dec16(v, v);
+  const uint lane = get_sub_group_local_id();
+  for (uint i = 0; i < 8; i++) {
+    out[lane * 16 + 2 * i] = (ushort)((uint)b[i] & 0xFFFFu);
+    out[lane * 16 + 2 * i + 1] = (ushort)(((uint)b[i]) >> 16);
+  }
+}

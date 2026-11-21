@@ -41,6 +41,14 @@ pub fn gpuFlag(a: Allocator, out: *Args, name: []const u8, v: []const u8, u: *Us
         const p = try int(u, a, name, v);
         if (p < 0 or p > 65535) return fail(u, a, "argument --master-port: invalid port: '{s}'", .{v});
         out.master_port = @intCast(p);
+    } else if (is(name, "--layers")) {
+        const n = try int(u, a, name, v);
+        if (n < 1 or n > 48) return fail(u, a, "argument --layers: a depth from 1 to 48: '{s}'", .{v});
+        out.layers = @intCast(n);
+    } else if (is(name, "--experts")) {
+        const n = try int(u, a, name, v);
+        if (n < 1 or n > 512) return fail(u, a, "argument --experts: a count from 1 to 512: '{s}'", .{v});
+        out.experts = @intCast(n);
     } else if (is(name, "--mtp-drafts")) {
         const n = try int(u, a, name, v);
         if (n < 0 or n > 64) return fail(u, a, "argument --mtp-drafts: a count from 0 to 64: '{s}'", .{v});

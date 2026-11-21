@@ -1,0 +1,481 @@
+//! qwen4_exp's XPU device layer: the HC kernels, the 27B glue/GDN/decode kernels recompiled against
+//! qwen4exp/shape.h, and the launches the fixture and the parity tests share. No runner, no server.
+const std = @import("std");
+const ze = @import("ze");
+const img = @import("xpu_qwen4_kernels");
+
+pub const D: usize = 2560;
+pub const S: usize = 4;
+pub const WIDE: usize = S * D; // 10240
+pub const LOW: usize = 320;
+pub const NDN: usize = LOW + S; // 324
+pub const XS: usize = LOW / 32; // 10
+pub const NC: usize = 10;
+pub const GK: usize = 16;
+pub const GV: usize = 48;
+pub const VD: usize = GV * 128; // 6144
+pub const NCONV: usize = 10240;
+pub const GA: usize = NCONV + VD; // 16384
+pub const GB: usize = GA + GV; // 16432
+pub const GDN_IN: usize = 16640;
+pub const AQ: usize = 24;
+pub const AKV: usize = 2;
+pub const QPG: usize = 6;
+pub const QPARTS: usize = AQ / AKV / QPG; // 2
+pub const ATT_IN: usize = AQ * 512 + AKV * 256 + AKV * 256; // 13312
+pub const OD: usize = AQ * 256; // 6144
+pub const EPS: f32 = 1e-6;
+pub const CK: usize = 64;
+
+pub const Kernels = struct {
+    hc_writeback_norm: ze.H = null,
+    hc_down: ze.H = null,
+    hc_reduce_act: ze.H = null,
+    hc_upmix: ze.H = null,
+    embed_streams: ze.H = null,
+    gemv: ze.H = null,
+    gemv8: ze.H = null,
+    gemm32: ze.H = null,
+    gemm_bf16: ze.H = null,
+    gemv_bf16: ze.H = null,
+    gemv_f16: ze.H = null,
+    gemm_f16: ze.H = null,
+    swiglu: ze.H = null,
+    moe_combine: ze.H = null,
+    gdn_pre: ze.H = null,
+    gated_norm: ze.H = null,
+    attn_prep: ze.H = null,
+    attn_gate: ze.H = null,
+    gdn_prep: ze.H = null,
+    gdn_state: ze.H = null,
+    gdn_out: ze.H = null,
+    attn_decode: ze.H = null,
+    attn_merge: ze.H = null,
+    attn_prep27: ze.H = null,
+};
+
+pub const Dev = struct {
+    g: ze.Gpu,
+    list: ze.H = null,
+    k: Kernels = .{},
+    stage: ?*anyopaque = null, // pinned host staging for copyIn/read (see staging)
+    stage_len: usize = 0,
+
+    pub fn open() !Dev {
+        var gpus: [1]ze.Gpu = undefined;
+        try ze.Gpu.openPeers(0xe223, gpus[0..1]); // the Arc Pro B70's PCI id; the first such card
+        var d: Dev = .{ .g = gpus[0] };
+        errdefer d.g.close();
+        try d.setup();
+        return d;
+    }
+
+    /// `n` peer-accessible cards on one driver and one shared Level Zero context: a copy between any
+    /// two of their allocations is a plain memory copy in that context, so the ranks can exchange
+    /// expert rows without a host round-trip. Call closePeers on the group when done.
+    pub fn openPeers(n: usize, out: []Dev) !void {
+        var gpus: [8]ze.Gpu = undefined;
+        try ze.Gpu.openPeers(0xe223, gpus[0..n]);
+        for (0..n) |i| out[i] = .{ .g = gpus[i] };
+        var done: usize = 0;
+        errdefer ze.Gpu.closePeers(gpus[0..done]);
+        for (0..n) |i| {
+            try out[i].setup();
+            done = i + 1;
+        }
+    }
+
+    fn setup(d: *Dev) !void {
+        d.list = try d.g.immediate(0, 0);
+        const mhc = try d.g.module(&img.hc);
+        const mglue = try d.g.module(&img.glue);
+        const mgdn = try d.g.module(&img.gdn);
+        const mdec = try d.g.module(&img.decode);
+        const m27 = try d.g.module(&img.glue27);
+        d.k = .{
+            .hc_writeback_norm = try d.kern(mhc, "hc_writeback_norm", 256),
+            .hc_down = try d.kern(mhc, "hc_down", 256),
+            .hc_reduce_act = try d.kern(mhc, "hc_reduce_act", 512),
+            .hc_upmix = try d.kern(mhc, "hc_upmix", 32),
+            .embed_streams = try d.kern(mhc, "embed_streams", 256),
+            .gemv = try d.kern(mhc, "gemv", 256),
+            .gemv8 = try d.kern(mhc, "gemv8", 256),
+            .gemm32 = try d.kern(mhc, "gemm32", 256),
+            .gemm_bf16 = try d.kern(mhc, "gemm_bf16", 128),
+            .gemv_bf16 = try d.kern(mhc, "gemv_bf16", 256),
+            .gemv_f16 = try d.kern(mhc, "gemv_f16", 256),
+            .gemm_f16 = try d.kern(mhc, "gemm_f16", 128),
+            .swiglu = try d.kern(mhc, "swiglu", 256),
+            .moe_combine = try d.kern(mhc, "moe_combine", 256),
+            .gdn_pre = try d.kern(mglue, "gdn_pre", 256),
+            .gated_norm = try d.kern(mglue, "gated_norm", 256),
+            .attn_prep = try d.kern(mglue, "attn_prep", 256),
+            .attn_gate = try d.kern(mglue, "attn_gate", 256),
+            .gdn_prep = try d.kern(mgdn, "gdn_prep", 64),
+            .gdn_state = try d.kern(mgdn, "gdn_state", 256),
+            .gdn_out = try d.kern(mgdn, "gdn_out", 128),
+            .attn_decode = try d.kern(mdec, "attn_decode", 16),
+            .attn_merge = try d.kern(mdec, "attn_merge", 16),
+            .attn_prep27 = try d.kern(m27, "attn_prep", 256),
+        };
+        for ([_]ze.H{ d.k.attn_prep, d.k.attn_decode, d.k.gdn_pre }) |k| try d.g.indirect(k);
+    }
+
+    pub fn deinit(d: *Dev) void {
+        d.sync() catch {};
+        d.g.close();
+    }
+
+    fn kern(d: *Dev, m: ze.H, name: [*:0]const u8, local: u32) !ze.H {
+        const k = try d.g.kernel(m, name);
+        try ze.check(d.g.api.zeKernelSetGroupSize(k, local, 1, 1));
+        return k;
+    }
+
+    pub fn module(d: *Dev, bytes: anytype) !ze.H {
+        return d.g.module(bytes);
+    }
+
+    pub fn kernel(d: *Dev, m: ze.H, name: [*:0]const u8, local: u32) !ze.H {
+        return d.kern(m, name, local);
+    }
+
+    pub fn alloc(d: *Dev, bytes: usize) !*anyopaque {
+        return d.g.deviceAlloc(@max(bytes, 64));
+    }
+
+    /// One pinned staging buffer a device, grown on demand and reused: zeMemAllocHost/free per copy
+    /// cost ~0.3 ms each and dominated a decode step (20+ small copies a MoE layer).
+    pub fn staging(d: *Dev, want: usize) !*anyopaque {
+        const need: usize = @min(@max(want, 1 << 20), 64 << 20);
+        if (d.stage_len < need) {
+            if (d.stage) |old| d.g.free(old);
+            d.stage = null;
+            d.stage = try d.g.hostAlloc(need);
+            d.stage_len = need;
+        }
+        return d.stage.?;
+    }
+
+    pub fn copyIn(d: *Dev, dst: *anyopaque, bytes: []const u8) !void {
+        const host = try d.staging(bytes.len);
+        const stage = d.stage_len;
+        var done: usize = 0;
+        while (done < bytes.len) {
+            const n = @min(stage, bytes.len - done);
+            @memcpy(@as([*]u8, @ptrCast(host))[0..n], bytes[done .. done + n]);
+            try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, off(dst, done), host, n, null, 0, null));
+            try d.sync();
+            done += n;
+        }
+    }
+
+    pub fn upload(d: *Dev, bytes: []const u8) !*anyopaque {
+        const p = try d.alloc(bytes.len);
+        try d.copyIn(p, bytes);
+        return p;
+    }
+
+    /// Device to host through a pinned staging buffer, as the driver requires for these copies.
+    pub fn read(d: *Dev, p: *anyopaque, dst: []u8) !void {
+        const host = try d.staging(dst.len);
+        const stage = d.stage_len;
+        var done: usize = 0;
+        while (done < dst.len) {
+            const n = @min(stage, dst.len - done);
+            try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, host, off(p, done), n, null, 0, null));
+            try d.sync();
+            @memcpy(dst[done..][0..n], @as([*]u8, @ptrCast(host))[0..n]);
+            done += n;
+        }
+    }
+
+    pub fn launch(d: *Dev, k: ze.H, groups: ze.GroupCount, args: anytype) !void {
+        inline for (args, 0..) |a, i| try d.g.arg(k, i, a);
+        try ze.check(d.g.api.zeCommandListAppendLaunchKernel(d.list, k, &groups, null, 0, null));
+    }
+
+    pub fn sync(d: *Dev) !void {
+        const rc = d.g.api.zeCommandListHostSynchronize(d.list, std.math.maxInt(u64));
+        if (rc != 0) {
+            std.debug.print("sync rc 0x{x}", .{rc});
+            return error.ListDrain;
+        }
+    }
+};
+
+pub fn off(p: *anyopaque, bytes: usize) *anyopaque {
+    return @ptrFromInt(@intFromPtr(p) + bytes);
+}
+
+// ---------------------------------------------------------------- hyper-connections
+
+pub const HcW = struct {
+    down: *anyopaque, // [324][10240] bf16: the 320 down rows then the 4 inject rows
+    up: *anyopaque, // [10240][320] bf16
+    norm: *anyopaque, // [10240] f32
+};
+
+pub const HcA = struct {
+    h: *anyopaque, // [rows][4][2560] bf16, in place
+    normed: *anyopaque, // [rows][4][2560] bf16
+    part: *anyopaque, // [4][rows][324] f32, one plane a K slice
+    act: *anyopaque, // [rows][320] bf16
+    xs: *anyopaque, // [rows][10] f32
+    inj: *anyopaque, // [rows][4] bf16
+    pss: *anyopaque, // [rows][10][4] f32
+    rinv: *anyopaque, // [rows][4] f32
+    mixed: *anyopaque, // [rows][2560] bf16
+    branch: *anyopaque, // [rows][2560] f32
+};
+
+pub fn hcAlloc(d: *Dev, rows: usize) !HcA {
+    return .{
+        .h = try d.alloc(rows * WIDE * 2),
+        .normed = try d.alloc(rows * WIDE * 2),
+        .part = try d.alloc(S * rows * NDN * 4),
+        .act = try d.alloc(rows * LOW * 2),
+        .xs = try d.alloc(rows * XS * 4),
+        .inj = try d.alloc(rows * S * 2),
+        .pss = try d.alloc(rows * NC * S * 4),
+        .rinv = try d.alloc(rows * S * 4),
+        .mixed = try d.alloc(rows * D * 2),
+        .branch = try d.alloc(rows * D * 4),
+    };
+}
+
+/// The four streams as they stand: their rms partials and the normed rows (no injection).
+pub fn hcInit(d: *Dev, a: HcA, w: HcW, rows: usize) !void {
+    try d.launch(d.k.hc_writeback_norm, .{ .x = @intCast(rows) }, .{
+        a.h, a.h, a.pss, a.branch, a.inj, w.norm, a.normed, a.rinv, EPS, @as(i32, 0),
+    });
+}
+
+/// down, act and gates, up: the block's single 2560-wide input row a token lands in `mixed`.
+pub fn hcReadout(d: *Dev, a: HcA, w: HcW, rows: usize, has_inj: bool) !void {
+    try d.launch(d.k.hc_down, .{ .x = @intCast(rows), .y = NDN, .z = S }, .{ a.normed, w.down, a.part, @as(i32, NDN) });
+    try d.launch(d.k.hc_reduce_act, .{ .x = @intCast(rows) }, .{
+        a.part, a.act, a.xs, a.inj, @as(i32, @intFromBool(has_inj)), @as(i32, @intCast(rows)),
+    });
+    try d.launch(d.k.hc_upmix, .{ .x = @intCast(rows), .y = D / 32 }, .{ a.act, w.up, a.normed, a.mixed });
+}
+
+/// The block's branch injected into the four streams, and the next group's normed rows.
+pub fn hcWriteback(d: *Dev, a: HcA, next: HcW, rows: usize) !void {
+    try d.launch(d.k.hc_writeback_norm, .{ .x = @intCast(rows) }, .{
+        a.h, a.h, a.pss, a.branch, a.inj, next.norm, a.normed, a.rinv, EPS, @as(i32, 1),
+    });
+}
+
+// ---------------------------------------------------------------- GEMM-in-a-kernel
+
+/// Y[r][yoff + n] for eight rows at once: W is read once per row block, not once per row.
+pub fn gemv8(d: *Dev, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usize, n: usize, k: usize, x_mode: i32, w_mode: i32, out_mode: i32, yoff: usize, yld: usize) !void {
+    try d.launch(d.k.gemv8, .{ .x = @intCast(rows / 8), .y = @intCast((n + 255) / 256) }, .{
+        x, w, y, @as(i32, @intCast(n)), @as(i32, @intCast(k)), x_mode, w_mode, out_mode, @as(i32, @intCast(yoff)), @as(i32, @intCast(yld)),
+    });
+}
+
+/// Y[r][yoff + n] = X[r] . W[n]; x_mode/w_mode 0 bf16 / 1 fp16, out_mode 0 f32 / 1 bf16 / 2 fp16.
+pub fn gemm32(d: *Dev, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usize, n: usize, k: usize, x_mode: i32, w_mode: i32, out_mode: i32, yoff: usize, yld: usize) !void {
+    try d.launch(d.k.gemm32, .{ .x = @intCast(rows / 32), .y = @intCast((n + 255) / 256) }, .{
+        x, w, y, @as(i32, @intCast(n)), @as(i32, @intCast(k)), x_mode, w_mode, out_mode, @as(i32, @intCast(yoff)), @as(i32, @intCast(yld)),
+    });
+}
+
+/// The projection GEMM: 64 rows x 64 columns a work-group, DPAS m8n16k16, fp32 accumulate.
+/// Decode rows (<= 8) take the column-per-sub-group GEMV; prompt chunks the 64-row DPAS tile.
+const gemv_rows = 8;
+
+pub fn gemmBf16(d: *Dev, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize) !void {
+    if (rows <= gemv_rows and k % 256 == 0 and std.c.getenv("Q4_NO_GEMV") == null)
+        return d.launch(d.k.gemv_bf16, .{ .x = @intCast((n + 15) / 16) }, .{
+            x, @as(i32, @intCast(k)), w, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)),
+        });
+    try d.launch(d.k.gemm_bf16, .{ .x = @intCast((n + 63) / 64) }, .{
+        x, @as(i32, @intCast(k)), w, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)),
+    });
+}
+
+pub fn gemmF16(d: *Dev, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize) !void {
+    if (rows <= gemv_rows and k % 256 == 0 and std.c.getenv("Q4_NO_GEMV") == null)
+        return d.launch(d.k.gemv_f16, .{ .x = @intCast((n + 15) / 16) }, .{
+            x, @as(i32, @intCast(k)), w, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)),
+        });
+    try d.launch(d.k.gemm_f16, .{ .x = @intCast((n + 63) / 64) }, .{
+        x, @as(i32, @intCast(k)), w, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)),
+    });
+}
+
+pub fn gemv(d: *Dev, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usize, n: usize, k: usize, x_mode: i32, w_mode: i32, out_mode: i32, yoff: usize, yld: usize) !void {
+    try d.launch(d.k.gemv, .{ .x = @intCast(rows), .y = @intCast((n + 255) / 256) }, .{
+        x, w, y, @as(i32, @intCast(n)), @as(i32, @intCast(k)), x_mode, w_mode, out_mode, @as(i32, @intCast(yoff)), @as(i32, @intCast(yld)),
+    });
+}
+
+pub fn embedStreams(d: *Dev, ids: *anyopaque, e: *anyopaque, h: *anyopaque, rows: usize) !void {
+    try d.launch(d.k.embed_streams, .{ .x = @intCast(rows) }, .{ ids, e, h, @as(i32, D) });
+}
+
+pub fn swiglu(d: *Dev, gu: *anyopaque, h: *anyopaque, rows: usize, ff: usize) !void {
+    try d.launch(d.k.swiglu, .{ .x = @intCast(rows) }, .{ gu, h, @as(i32, @intCast(ff)) });
+}
+
+pub fn moeCombine(d: *Dev, y: *anyopaque, wts: *anyopaque, br: *anyopaque, rows: usize, slots: usize) !void {
+    try d.launch(d.k.moe_combine, .{ .x = @intCast(rows) }, .{ y, wts, br, @as(i32, D), @as(i32, @intCast(slots)) });
+}
+
+// ---------------------------------------------------------------- GDN
+
+pub const GdnA = struct {
+    p: *anyopaque, // [T][16640] fp16: qkv | z | a | b
+    cin: *anyopaque, // [3][10240] fp16
+    cout: *anyopaque,
+    q: *anyopaque, // [T][16][128] bf16
+    k: *anyopaque,
+    v: *anyopaque, // [T][6144] bf16
+    g: *anyopaque, // [T][48] f32
+    beta: *anyopaque,
+    la: *anyopaque, // [ncu][48][64] f32
+    wb: *anyopaque,
+    u0: *anyopaque,
+    hs: *anyopaque,
+    vn: *anyopaque,
+    y: *anyopaque, // [T][48][128] bf16
+    s0: *anyopaque, // [48][128][128] f32
+    h: *anyopaque, // [T][6144] fp16, the mixer output
+    ahi: *anyopaque, // [T][96] fp16
+    alo: *anyopaque,
+};
+
+pub const GdnW = struct {
+    conv: *anyopaque, // [10240][4] bf16
+    alog: *anyopaque, // [48] bf16
+    dt: *anyopaque, // [48] bf16
+    gnorm: *anyopaque, // [128] bf16
+};
+
+pub fn gdnAlloc(d: *Dev, rows: usize) !GdnA {
+    const ncu = rows / CK;
+    return .{
+        .p = try d.alloc(rows * GDN_IN * 2),
+        .cin = try d.alloc(3 * NCONV * 2),
+        .cout = try d.alloc(3 * NCONV * 2),
+        .q = try d.alloc(rows * GK * 128 * 2),
+        .k = try d.alloc(rows * GK * 128 * 2),
+        .v = try d.alloc(rows * VD * 2),
+        .g = try d.alloc(rows * GV * 4),
+        .beta = try d.alloc(rows * GV * 4),
+        .la = try d.alloc(ncu * GV * CK * 4),
+        .wb = try d.alloc(3 * ncu * GV * CK * 128 * 2),
+        .u0 = try d.alloc(ncu * GV * CK * 128 * 4),
+        .hs = try d.alloc(3 * ncu * GV * 128 * 128 * 2),
+        .vn = try d.alloc(3 * ncu * GV * 128 * CK * 2),
+        .y = try d.alloc(rows * GV * 128 * 2),
+        .s0 = try d.alloc(GV * 128 * 128 * 4),
+        .h = try d.alloc(rows * VD * 2),
+        .ahi = try d.alloc(rows * 96 * 2),
+        .alo = try d.alloc(rows * 96 * 2),
+    };
+}
+
+/// conv + norm + gates, the chunked delta rule, and the per-head gated norm into `h` (fp16).
+pub fn gdnRun(d: *Dev, a: GdnA, w: GdnW, rows: usize) !void {
+    const ncu: i32 = @intCast(rows / CK);
+    try d.launch(d.k.gdn_pre, .{ .x = @intCast(rows), .y = NCONV / 256 }, .{
+        a.p, a.cin, a.cout, w.conv, w.alog, w.dt, a.q, a.k, a.v, a.g, a.beta,
+        @as(i32, @intCast(rows)), @as(?*anyopaque, null), @as(?*anyopaque, null),
+    });
+    try d.launch(d.k.gdn_prep, .{ .x = @intCast(rows / CK), .y = GV }, .{
+        a.k, a.v, a.g, a.beta, a.la, a.wb, a.u0, @as(i32, GK), @as(i32, GV), ncu, @as(i32, 0),
+    });
+    try d.launch(d.k.gdn_state, .{ .x = GV }, .{
+        a.k, a.wb, a.u0, a.la, a.s0, a.s0, a.hs, a.vn, @as(i32, GK), @as(i32, GV), ncu,
+    });
+    try d.launch(d.k.gdn_out, .{ .x = @intCast(rows / CK), .y = GV }, .{
+        a.q, a.k, a.la, a.hs, a.vn, a.y, @as(i32, GK), @as(i32, GV), ncu,
+    });
+    try d.launch(d.k.gated_norm, .{ .x = @intCast(rows) }, .{
+        a.y, a.p, w.gnorm, a.h, a.ahi, a.alo, EPS, @as(i32, 64), @as(i32, 0),
+        @as(?*anyopaque, null), @as(?*anyopaque, null), @as(i32, 0),
+    });
+}
+
+// ---------------------------------------------------------------- attention
+
+pub const AttnA = struct {
+    p: *anyopaque, // [T][13312] fp16: (q | gate) a head, then k, then v
+    q: *anyopaque, // [T][24][256] bf16
+    kc: *anyopaque, // [ctx][2][256] bf16
+    vc: *anyopaque,
+    pm: *anyopaque, // [T][24][ns] f32
+    pl: *anyopaque,
+    po: *anyopaque, // [T][24][ns][256] f32
+    y: *anyopaque, // [T][24][256] bf16
+    invf: *anyopaque, // [64] f32
+    qn: *anyopaque, // [256] bf16
+    kn: *anyopaque,
+    pos: *anyopaque, // [T] i32
+    rope: *anyopaque, // [3*T] i32
+    h: *anyopaque, // [T][6144] fp16, the mixer output
+    ahi: *anyopaque,
+    alo: *anyopaque,
+};
+
+pub fn attnAlloc(d: *Dev, rows: usize, ctx: usize, ns: usize) !AttnA {
+    return .{
+        .p = try d.alloc(rows * ATT_IN * 2),
+        .q = try d.alloc(rows * AQ * 256 * 2),
+        .kc = try d.alloc(ctx * AKV * 256 * 2),
+        .vc = try d.alloc(ctx * AKV * 256 * 2),
+        .pm = try d.alloc(rows * AQ * ns * 4),
+        .pl = try d.alloc(rows * AQ * ns * 4),
+        .po = try d.alloc(rows * AQ * ns * 256 * 4),
+        .y = try d.alloc(rows * AQ * 256 * 2),
+        .invf = try d.alloc(64 * 4),
+        .qn = try d.alloc(256 * 2),
+        .kn = try d.alloc(256 * 2),
+        .pos = try d.alloc(rows * 4),
+        .rope = try d.alloc(3 * rows * 4),
+        .h = try d.alloc(rows * OD * 2),
+        .ahi = try d.alloc(rows * 96 * 2),
+        .alo = try d.alloc(rows * 96 * 2),
+    };
+}
+
+/// attn_prep on the qwen4 shape: partial rope (or mrope), then the K/V cache rows.
+pub fn attnPrep(d: *Dev, a: AttnA, rows: usize, p0: i32, tree: ?*anyopaque) !void {
+    try d.launch(d.k.attn_prep, .{ .x = @intCast(rows) }, .{
+        a.p, a.qn, a.kn, a.invf, a.q, a.kc, a.vc, p0, EPS,
+        tree orelse @as(?*anyopaque, null), @as(?*anyopaque, null), a.pos, @as(i32, 0), @as(i32, 0),
+    });
+}
+
+/// The same prep on the 27B shape (4 K/V heads, 14336 in), for the rope parity on the shared dims.
+pub fn attnPrep27(d: *Dev, p: *anyopaque, q: *anyopaque, kc: *anyopaque, vc: *anyopaque, invf: *anyopaque, qn: *anyopaque, kn: *anyopaque, pos: *anyopaque, rows: usize, p0: i32) !void {
+    try d.launch(d.k.attn_prep27, .{ .x = @intCast(rows) }, .{
+        p, qn, kn, invf, q, kc, vc, p0, EPS,
+        @as(?*anyopaque, null), @as(?*anyopaque, null), pos, @as(i32, 0), @as(i32, 0),
+    });
+}
+
+/// `mt` (multi-stream): one row a token, its K/V cache in MT[t*8], MT[t*8+1]; a linear block needs it,
+/// because a tree row carries at most 16 ancestors and a 64-row block has up to 63.
+pub fn attnDecode(d: *Dev, a: AttnA, rows: usize, ns: usize, mt: ?*anyopaque) !void {
+    try d.launch(d.k.attn_decode, .{ .x = @intCast(ns), .y = AKV * QPARTS, .z = @intCast(rows) }, .{
+        a.q, a.kc, a.vc, a.pm, a.pl, a.po, @as(i32, 0), @as(i32, @intCast(ns)), @as(f32, 1.0 / 16.0),
+        @as(?*anyopaque, null), mt orelse @as(?*anyopaque, null), a.pos, @as(i32, 0),
+    });
+    try d.launch(d.k.attn_merge, .{ .x = AQ, .y = @intCast(rows) }, .{
+        a.pm, a.pl, a.po, a.y, @as(i32, 0), @as(i32, @intCast(ns)),
+        @as(?*anyopaque, null), a.pos,
+    });
+}
+
+/// The gate and the output projection's input row (`h`, fp16), the 27B mixer output shape.
+pub fn attnGate(d: *Dev, a: AttnA, rows: usize) !void {
+    try d.launch(d.k.attn_gate, .{ .x = @intCast(rows) }, .{
+        a.y, a.p, a.h, a.ahi, a.alo, @as(i32, 64), @as(i32, 0),
+        @as(?*anyopaque, null), @as(?*anyopaque, null), @as(i32, 0),
+    });
+}

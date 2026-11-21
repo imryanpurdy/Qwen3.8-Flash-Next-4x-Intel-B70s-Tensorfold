@@ -309,6 +309,9 @@ pub const Open = struct {
     prompt_cache_over_cap: bool = false,
     ssd_experts_gib: ?f64 = null,
     ple_on_ssd: bool = false,
+    /// --layers and --experts: a fixture's kept depth and routed-expert count (null: the checkpoint's).
+    layers: ?u32 = null,
+    experts: ?u32 = null,
     fsr_trace: ?[]const u8 = null,
     /// --learn: where shared prompt states are kept on disk for later sessions and servers (null: off).
     learn: ?[]const u8 = null,

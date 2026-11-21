@@ -1,0 +1,394 @@
+// qwen4_exp's hyper-connection kernels and the fixture's dense GEMV/MLP glue, on Xe2.
+//
+// The reference is zig/kernels/cuda/flashnext_hc.cu, which runs the same arithmetic as glue.py and
+// qmm.py: every bf16 rounding point below is one of its rbf() calls, in the same order.
+//
+// The CUDA down GEMM takes the four streams as separate K slices and writes PART[slice][row][j];
+// hc_reduce_act then sums the slices in order. hc_down here does the same: grid z is the slice, so
+// the association of the 10240-wide dot is the reference's, not a single-pass variant's. (The
+// single-pass variant is measured against this one on the host in qwen4exp_main.zig.)
+//
+// hc_writeback_norm(H, HOUT, PSS, BR, INJ, SCALE, NORMED, RINV, eps, MODE)
+//   MODE 0: the four streams as they stand, their per-256-slice sums, and the normed rows.
+//   MODE 1: first inject the block's branch into every stream, then the same.
+// hc_down(NORMED, W, PART, NDN)      PART[sl][r][j] = normed[r][sl*2560..] . W[j][sl*2560..]
+// hc_reduce_act(PART, ACT, XS, INJ, HAS_INJ, M)  the SK slices summed in order
+// hc_upmix(ACT, W, NORMED, MIXED)    the rank-320 mix back to one 2560-wide row a token
+#pragma OPENCL FP_CONTRACT OFF
+#pragma OPENCL EXTENSION cl_khr_fp16 : enable
+
+#include "shape.h"
+
+#define KERNEL(N) __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(N, 1, 1))) kernel
+
+static inline float bf2f(ushort v) { return as_float((uint)v << 16); }
+static inline ushort f2bf(float f) { return intel_convert_bfloat16_as_ushort(f); }
+static inline float rbf(float f) { return bf2f(f2bf(f)); }
+static inline float sigmoid_f(float x) { return 1.0f / (1.0f + exp(-x)); }
+static inline float silu_f(float x) { return x / (1.0f + exp(-x)); }
+
+// One work-group a row: 10 column slices x 4 streams, the streams' rms partials, then the normed rows.
+KERNEL(256) void hc_writeback_norm(global const ushort *H, global ushort *HOUT, global float *PSS,
+                                   global const float *BR, global const ushort *INJ, global const float *SCALE,
+                                   global ushort *NORMED, global float *RINV, float eps, int MODE) {
+  local float red[Q4_HC_NC][16][Q4_HC_S];
+  local float rinv[Q4_HC_S];
+  const int r = get_group_id(0), tid = get_local_id(0), sg = get_sub_group_id(), lane = get_sub_group_local_id();
+  float hv[Q4_HC_NC][Q4_HC_S];
+#pragma unroll
+  for (int c = 0; c < Q4_HC_NC; ++c) {
+    const int d = c * 256 + tid;
+    // The branch is a 2560-wide row: its column is d, not the lane. One br for the whole row was
+    // the S3 bug — nine of ten slices took the first slice's branch.
+    const float br = MODE ? rbf(BR[(long)r * Q4_HC_D + d]) : 0.0f;
+#pragma unroll
+    for (int s = 0; s < Q4_HC_S; ++s) {
+      const long at = ((long)r * Q4_HC_S + s) * Q4_HC_D + d;
+      float v = bf2f(H[at]);
+      if (MODE) {
+        v = rbf(fma(br, bf2f(INJ[r * Q4_HC_S + s]), v));
+        HOUT[at] = f2bf(v);
+      }
+      hv[c][s] = v;
+      const float ss = sub_group_reduce_add(v * v);
+      if (lane == 0) red[c][sg][s] = ss;
+    }
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (tid < Q4_HC_S) {
+    float all = 0.0f;
+#pragma unroll
+    for (int c = 0; c < Q4_HC_NC; ++c) {
+      float total = 0.0f;
+#pragma unroll
+      for (int w = 0; w < 16; ++w) total += red[c][w][tid];
+      PSS[((long)r * Q4_HC_NC + c) * Q4_HC_S + tid] = total;
+      all += total;
+    }
+    rinv[tid] = rsqrt(all / (float)Q4_HC_D + eps);
+    RINV[(long)r * Q4_HC_S + tid] = rinv[tid]; // the parity test reads the device's own scale
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+#pragma unroll
+  for (int c = 0; c < Q4_HC_NC; ++c)
+#pragma unroll
+    for (int s = 0; s < Q4_HC_S; ++s) {
+      const int col = s * Q4_HC_D + c * 256 + tid;
+      NORMED[((long)r * Q4_HC_S + s) * Q4_HC_D + c * 256 + tid] = f2bf(hv[c][s] * rinv[s] * SCALE[col]);
+    }
+}
+
+// A work-group a (row, down row, K slice): one stream's 2560-wide dot, strided shares then the 16 subgroups in order.
+KERNEL(256) void hc_down(global const ushort *NORMED, global const ushort *W, global float *PART, int NDN) {
+  local float red[16];
+  const int r = get_group_id(0), j = get_group_id(1), sl = get_group_id(2), tid = get_local_id(0);
+  const long base = (long)r * Q4_HC_WIDE + (long)sl * Q4_HC_D, wbase = (long)j * Q4_HC_WIDE + (long)sl * Q4_HC_D;
+  float acc = 0.0f;
+  for (int i = tid; i < Q4_HC_D; i += 256) acc += bf2f(NORMED[base + i]) * bf2f(W[wbase + i]);
+  const float s = sub_group_reduce_add(acc);
+  if (get_sub_group_local_id() == 0) red[get_sub_group_id()] = s;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (tid == 0) {
+    float t = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 16; ++w) t += red[w];
+    PART[((long)sl * get_num_groups(0) + r) * NDN + j] = t;
+  }
+}
+
+// A work-group a row: the SK slices summed in order, 320 activated columns, 4 injection gates, the activation's 32-group sums.
+KERNEL(512) void hc_reduce_act(global const float *PART, global ushort *ACT, global float *XS, global ushort *INJ,
+                               int HAS_INJ, int M) {
+  local float a_s[512];
+  const int r = get_group_id(0), i = get_local_id(0);
+  const int n = Q4_HC_LOW + (HAS_INJ ? Q4_HC_S : 0);
+  if (i < n) {
+    float v = PART[(long)r * Q4_HC_NDN + i];
+#pragma unroll
+    for (int s = 1; s < Q4_HC_S; ++s) v += PART[((long)s * M + r) * Q4_HC_NDN + i];
+    v = rbf(rbf(v) / (float)Q4_HC_S); // the CUDA form rounds the sum, divides, rounds again
+    if (i < Q4_HC_LOW) {
+      const float a = rbf(silu_f(v));
+      ACT[(long)r * Q4_HC_LOW + i] = f2bf(a);
+      a_s[i] = a;
+    } else {
+      INJ[(long)r * Q4_HC_S + (i - Q4_HC_LOW)] = f2bf(2.0f * rbf(sigmoid_f(v)));
+    }
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (i < Q4_HC_XS) {
+    float sum = 0.0f;
+    for (int k = 0; k < 32; ++k) { const float a2 = a_s[i * 32 + k]; sum += a2 * a2; }
+    XS[(long)r * Q4_HC_XS + i] = sum;
+  }
+}
+
+// A work-group a (row, 32 columns): each stream's rank-320 mix, its gate and the normed row, then the 4-stream mean.
+KERNEL(32) void hc_upmix(global const ushort *ACT, global const ushort *W, global const ushort *NORMED,
+                         global ushort *MIXED) {
+  const int r = get_group_id(0), j = get_group_id(1), tid = get_local_id(0);
+  const int d = j * 32 + tid; // 32 work-items: both subgroups of the group carry their own column
+  float total = 0.0f;
+#pragma unroll
+  for (int s = 0; s < Q4_HC_S; ++s) {
+    const long wrow = (long)(s * Q4_HC_D + d) * Q4_HC_LOW;
+    float acc = 0.0f;
+    for (int q = 0; q < Q4_HC_LOW; ++q) acc += bf2f(W[wrow + q]) * bf2f(ACT[(long)r * Q4_HC_LOW + q]);
+    const float gated = rbf(sigmoid_f(rbf(acc)));
+    const float nv = bf2f(NORMED[((long)r * Q4_HC_S + s) * Q4_HC_D + d]);
+    total += rbf(gated * nv);
+  }
+  MIXED[(long)r * Q4_HC_D + d] = f2bf(rbf(total / (float)Q4_HC_S));
+}
+
+// ---- the fixture's glue ----
+
+// The four streams of a fresh sequence: the same token embedding replicated into each.
+KERNEL(256) void embed_streams(global const int *IDS, global const ushort *E, global ushort *H, int D) {
+  const int r = get_group_id(0), tid = get_local_id(0);
+  const long src = (long)IDS[r] * D;
+  for (int d = tid; d < D; d += 256) {
+    const ushort v = E[src + d];
+#pragma unroll
+    for (int s = 0; s < Q4_HC_S; ++s) H[((long)r * Q4_HC_S + s) * D + d] = v;
+  }
+}
+
+// Y[r][yoff + n] = X[r] . W[n]; x_mode/w_mode 0 bf16 / 1 fp16, out_mode 0 f32 / 1 bf16 / 2 fp16.
+KERNEL(256) void gemv(global const void *X, global const void *W, global void *Y, int N, int K, int x_mode,
+                      int w_mode, int out_mode, int yoff, int yld) {
+  const int r = get_group_id(0), n = get_group_id(1) * 256 + get_local_id(0);
+  if (n >= N) return;
+  const long xb = (long)r * K, wb = (long)n * K;
+  float acc = 0.0f;
+  if (x_mode == 0) {
+    global const ushort *x = (global const ushort *)X;
+    if (w_mode == 0) {
+      global const ushort *w = (global const ushort *)W;
+      for (int k = 0; k < K; ++k) acc += bf2f(x[xb + k]) * bf2f(w[wb + k]);
+    } else {
+      global const half *w = (global const half *)W;
+      for (int k = 0; k < K; ++k) acc += bf2f(x[xb + k]) * (float)w[wb + k];
+    }
+  } else {
+    global const half *x = (global const half *)X;
+    if (w_mode == 0) {
+      global const ushort *w = (global const ushort *)W;
+      for (int k = 0; k < K; ++k) acc += (float)x[xb + k] * bf2f(w[wb + k]);
+    } else {
+      global const half *w = (global const half *)W;
+      for (int k = 0; k < K; ++k) acc += (float)x[xb + k] * (float)w[wb + k];
+    }
+  }
+  const long at = (long)r * yld + yoff + n;
+  if (out_mode == 0) ((global float *)Y)[at] = acc;
+  else if (out_mode == 1) ((global ushort *)Y)[at] = f2bf(acc);
+  else ((global half *)Y)[at] = convert_half_rte(acc);
+}
+
+// act = fp16(bf16(SiLU(g) . u)), gate block then up block.
+KERNEL(256) void swiglu(global const half *GU, global half *H, int FF) {
+  const int r = get_group_id(0), tid = get_local_id(0);
+  const long b = (long)r * 2 * FF;
+  for (int i = tid; i < FF; i += 256) H[(long)r * FF + i] = convert_half_rte(rbf(silu_f((float)GU[b + i]) * (float)GU[b + FF + i]));
+}
+
+// BR[r][d] = bf16(sum_k Y[r][k][d] * WTS[r][k]), the slots in order (the last one is the shared expert).
+KERNEL(256) void moe_combine(global const float *Y, global const float *WTS, global float *BR, int D, int SLOTS) {
+  const int r = get_group_id(0), tid = get_local_id(0);
+  for (int d = tid; d < D; d += 256) {
+    float acc = 0.0f;
+    for (int k = 0; k < SLOTS; ++k) acc = fma(Y[((long)r * SLOTS + k) * D + d], WTS[r * SLOTS + k], acc);
+    BR[(long)r * D + d] = rbf(acc);
+  }
+}
+
+static inline float ldx(global const void *X, int x_mode, long i) {
+  return x_mode ? (float)((global const half *)X)[i] : bf2f(((global const ushort *)X)[i]);
+}
+static inline float ldw(global const void *W, int w_mode, long i) {
+  return w_mode ? (float)((global const half *)W)[i] : bf2f(((global const ushort *)W)[i]);
+}
+
+// Eight rows a group: the weight row is read once and reused, so a 248320-wide head streams it once.
+KERNEL(256) void gemv8(global const void *X, global const void *W, global void *Y, int N, int K, int x_mode,
+                       int w_mode, int out_mode, int yoff, int yld) {
+  const int rb = get_group_id(0), n = get_group_id(1) * 256 + get_local_id(0);
+  if (n >= N) return;
+  float acc[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
+  const long wb = (long)n * K;
+  for (int k = 0; k < K; ++k) {
+    const float wv = ldw(W, w_mode, wb + k);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc[i] += ldx(X, x_mode, ((long)rb * 8 + i) * K + k) * wv;
+  }
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const long at = ((long)rb * 8 + i) * yld + yoff + n;
+    if (out_mode == 0) ((global float *)Y)[at] = acc[i];
+    else if (out_mode == 1) ((global ushort *)Y)[at] = f2bf(acc[i]);
+    else ((global half *)Y)[at] = convert_half_rte(acc[i]);
+  }
+}
+
+// 32 rows a group, 256 columns: the k tile sits in local memory, so each weight row is read once per
+// 32 rows instead of once per row. gemv/gemv8 re-read the whole 84 MB projection per 8 rows.
+KERNEL(256) void gemm32(global const void *X, global const void *W, global void *Y, int N, int K, int x_mode,
+                        int w_mode, int out_mode, int yoff, int yld) {
+  local float xt[32][256];
+  const int rb = get_group_id(0), lane = get_local_id(0);
+  const int n = get_group_id(1) * 256 + lane;
+  float acc[32];
+#pragma unroll
+  for (int i = 0; i < 32; ++i) acc[i] = 0.0f;
+  for (int k0 = 0; k0 < K; k0 += 256) {
+    const int kk = min(256, K - k0);
+#pragma unroll 8
+    for (int i = 0; i < 32; ++i) xt[i][lane] = (k0 + lane < K) ? ldx(X, x_mode, ((long)rb * 32 + i) * K + k0 + lane) : 0.0f;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (n < N) {
+      for (int k = 0; k < kk; ++k) {
+        const float wv = ldw(W, w_mode, (long)n * K + k0 + k);
+#pragma unroll
+        for (int i = 0; i < 32; ++i) acc[i] += xt[i][k] * wv;
+      }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+  if (n < N) {
+    const long base = (long)rb * 32 * yld + yoff + n;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+      const long at = base + (long)i * yld;
+      if (out_mode == 0) ((global float *)Y)[at] = acc[i];
+      else if (out_mode == 1) ((global ushort *)Y)[at] = f2bf(acc[i]);
+      else ((global half *)Y)[at] = convert_half_rte(acc[i]);
+    }
+  }
+}
+
+// ---------------------------------------------------------------- projection GEMM (DPAS)
+//
+// The fixture's projections are dense bf16 planes (or fp16 activations x bf16 weights for the
+// out_proj): the engine's proven qwen27/gemm.cl consumes int4 weights with affine scales and
+// dequantizes inside the GEMM, so it cannot take these planes without requantizing them, which
+// would move the logits far outside the 2e-3 gate. This kernel is the same DPAS k16 structure the
+// engine's W4N prompt GEMM uses -- sub-group 16, m8n16k16, fp32 accumulate, k ascending, A through
+// intel_sub_group_2d_block_read_16b_8r16x1c and the store through the matching block write -- with
+// the weight tile read straight out of the bf16 plane instead of an int4 plane and its scales.
+//
+// One work-group: 64 rows x 64 columns. Sub-group h owns rows 8h..8h+7 and walks four 16-column
+// tiles, so every weight row is read exactly once per work-group: a lane owns one output column and
+// reads its 16 k-values as one 32-byte aligned vector, which is a whole sector and wastes nothing.
+//
+// The k loop is software-pipelined one step: with one work-group resident per XU the block-read and
+// weight-load latency is otherwise fully exposed, which measured 755 us for a single work-group and
+// 120 GB/s for the full lm_head plane. a0/a1 are the current and next A tile; the weight vectors are
+// plain vload16 and the compiler hoists them once the loop body is branch-free, so the column is
+// clamped rather than compared against N (a straddling tile cannot happen: N is a multiple of 16).
+//
+// gemm_bf16(X, ald, W, Y, M, N, K, out_mode, yld)   X bf16 [M][ald], W bf16 [N][K]
+// gemm_f16 (X, ald, W, Y, M, N, K, out_mode, yld)   X fp16 [M][ald], W fp16 [N][K]
+//   out_mode 0 = f32, 1 = bf16, 2 = fp16, 3 = f32 carrying the bf16-rounded value (the branch planes
+//   hc_writeback_norm and moe_combine read are f32, and both round once at the residual).
+//   Y is [M][yld]; N is the true weight rows, so the caller can write a 16480-column projection into
+//   a 16640-stride buffer. N must be a multiple of 16.
+
+#define Q4G_NCOL 4
+
+#define Q4G_READ_A(DST, K0) \
+  intel_sub_group_2d_block_read_16b_8r16x1c((global void *)X, ald * 2, M, ald * 2, (int2)((K0), m0), \
+                                            (private ushort *)&(DST))
+
+#define Q4_GEMM(SFX, MAD)                                                                       \
+  KERNEL(128) void gemm_##SFX(global const ushort *X, int ald, global const ushort *W,          \
+                              global void *Y, int M, int N, int K, int out_mode, int yld) {     \
+    const int sg = get_sub_group_id();                                                         \
+    const int lane = get_sub_group_local_id();                                                 \
+    const int m0 = sg * 8;                                                                     \
+    const int n0 = get_group_id(0) * (Q4G_NCOL * 16);                                          \
+    float8 acc[Q4G_NCOL];                                                                      \
+    _Pragma("unroll") for (int j = 0; j < Q4G_NCOL; ++j) acc[j] = (float8)(0.0f);              \
+    short8 a0, a1;                                                                             \
+    if (K >= 16) { Q4G_READ_A(a0, 0); a1 = a0; }                                               \
+    for (int k0 = 0; k0 + 16 <= K; k0 += 16) {                                                 \
+      if (k0 + 32 <= K) Q4G_READ_A(a1, k0 + 16);                                               \
+      _Pragma("unroll") for (int j = 0; j < Q4G_NCOL; ++j) {                                   \
+        const int col = min(n0 + j * 16 + lane, N - 1);                                        \
+        int8 b = as_int8(vload16(0, (global const ushort *)(W + (long)col * K + k0)));         \
+        acc[j] = MAD(a0, b, acc[j]);                                                           \
+      }                                                                                        \
+      a0 = a1;                                                                                 \
+    }                                                                                          \
+    _Pragma("unroll") for (int j = 0; j < Q4G_NCOL; ++j) {                                     \
+      const int col = n0 + j * 16;                                                             \
+      if (col >= N) continue;                                                                  \
+      if (out_mode == 0) {                                                                     \
+        uint8 h = as_uint8(acc[j]);                                                            \
+        intel_sub_group_2d_block_write_32b_8r16x1c(Y, yld * 4, M, yld * 4,                     \
+                                                  (int2)(col, m0), (private uint *)&h);        \
+      } else if (out_mode == 1) {                                                              \
+        ushort8 h = (ushort8)(f2bf(acc[j][0]), f2bf(acc[j][1]), f2bf(acc[j][2]),               \
+                              f2bf(acc[j][3]), f2bf(acc[j][4]), f2bf(acc[j][5]),               \
+                              f2bf(acc[j][6]), f2bf(acc[j][7]));                               \
+        intel_sub_group_2d_block_write_16b_8r16x1c(Y, yld * 2, M, yld * 2,                     \
+                                                  (int2)(col, m0), (private ushort *)&h);      \
+      } else if (out_mode == 2) {                                                              \
+        half8 h = convert_half8_rte(acc[j]);                                                   \
+        intel_sub_group_2d_block_write_16b_8r16x1c(Y, yld * 2, M, yld * 2,                     \
+                                                  (int2)(col, m0), (private ushort *)&h);      \
+      } else {                                                                                 \
+        float8 h;                                                                              \
+        for (int r = 0; r < 8; ++r) h[r] = as_float((uint)f2bf(acc[j][r]) << 16);              \
+        uint8 u = as_uint8(h);                                                                 \
+        intel_sub_group_2d_block_write_32b_8r16x1c(Y, yld * 4, M, yld * 4,                     \
+                                                  (int2)(col, m0), (private uint *)&u);        \
+      }                                                                                        \
+    }                                                                                          \
+  }
+
+Q4_GEMM(bf16, intel_sub_group_bf16_bf16_matrix_mad_k16)
+Q4_GEMM(f16, intel_sub_group_f16_f16_matrix_mad_k16)
+
+// gemv_bf16 / gemv_f16 (X, ald, W, Y, M, N, K, out_mode, yld): the decode-row twin of gemm_*, M <= 8.
+// gemm_* keeps eight sub-groups on eight 8-row A tiles and reads every weight vector once per
+// sub-group, so at M = 1 seven of them read weights for zero rows (~120 GB/s on these planes).
+// Here a sub-group owns one output column: each lane reads 16 consecutive k of the weight row
+// (32 B; the sub-group 512 B contiguous), the X rows come out of cache, and the k partials are
+// summed across the lanes at the end. Same out_mode semantics as gemm_*.
+#define Q4_GEMV(SFX, CVT)                                                                       \
+  KERNEL(256) void gemv_##SFX(global const ushort *X, int ald, global const ushort *W,          \
+                              global void *Y, int M, int N, int K, int out_mode, int yld) {     \
+    const int lane = get_sub_group_local_id();                                                 \
+    const int n = get_group_id(0) * 16 + get_sub_group_id();                                   \
+    if (n >= N) return;                                                                        \
+    float4 acc[8];                                                                             \
+    _Pragma("unroll") for (int m = 0; m < 8; ++m) acc[m] = (float4)(0.0f);                     \
+    global const ushort *wr = W + (long)n * K;                                                 \
+    for (int k0 = lane * 16; k0 < K; k0 += 256) {                                              \
+      const float16 wf = CVT(vload16(0, wr + k0));                                             \
+      _Pragma("unroll") for (int m = 0; m < 8; ++m) {                                          \
+        if (m < M) {                                                                           \
+          const float16 p = CVT(vload16(0, X + (long)m * ald + k0)) * wf;                      \
+          acc[m] += (p.s0123 + p.s4567) + (p.s89ab + p.scdef);                                 \
+        }                                                                                      \
+      }                                                                                        \
+    }                                                                                          \
+    _Pragma("unroll") for (int m = 0; m < 8; ++m) {                                            \
+      if (m >= M) break;                                                                       \
+      const float s = sub_group_reduce_add((acc[m].x + acc[m].y) + (acc[m].z + acc[m].w));     \
+      if (lane != 0) continue;                                                                 \
+      const long at = (long)m * yld + n;                                                       \
+      if (out_mode == 0) ((global float *)Y)[at] = s;                                          \
+      else if (out_mode == 1) ((global ushort *)Y)[at] = f2bf(s);                              \
+      else if (out_mode == 2) ((global half *)Y)[at] = convert_half_rte(s);                    \
+      else ((global float *)Y)[at] = rbf(s);                                                   \
+    }                                                                                          \
+  }
+
+#define Q4V_BF(v) as_float16(convert_uint16(v) << 16)
+#define Q4V_F16(v) convert_float16(as_half16(v))
+Q4_GEMV(bf16, Q4V_BF)
+Q4_GEMV(f16, Q4V_F16)
