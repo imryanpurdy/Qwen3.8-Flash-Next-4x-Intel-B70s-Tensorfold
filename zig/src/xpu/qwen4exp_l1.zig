@@ -17,6 +17,9 @@ const pleref = @import("qwen4exp_ple_ref.zig");
 
 const gpa = std.heap.page_allocator;
 pub const T: usize = 64;
+/// The serving planes' rows: a prompt chunk of up to TMAX rows reads each touched expert once (64-row
+/// chunks re-read ~1 GB of expert weights a layer per chunk). The fixtures keep T.
+pub const TMAX: usize = 1024;
 pub const D: usize = 2560;
 pub const WIDE: usize = 10240;
 pub const VOCAB: usize = 248320;
@@ -665,10 +668,15 @@ fn uploadHc(d: *dv.Dev, w: HcHost) !dv.HcW {
     defer gpa.free(st);
     @memcpy(st[0 .. LOW * WIDE], w.down);
     @memcpy(st[LOW * WIDE ..], w.inject);
+    const injp = try gpa.alloc(u16, 16 * WIDE);
+    defer gpa.free(injp);
+    @memset(injp, 0);
+    @memcpy(injp[0 .. S * WIDE], w.inject);
     return .{
         .down = try d.upload(std.mem.sliceAsBytes(st)),
         .up = try d.upload(std.mem.sliceAsBytes(w.up)),
         .norm = try d.upload(std.mem.sliceAsBytes(w.norm)),
+        .injp = try d.upload(std.mem.sliceAsBytes(injp)),
     };
 }
 
@@ -3286,7 +3294,15 @@ fn devAttnEx(d: *dv.Dev, aa: dv.AttnA, mix: *anyopaque, l: *const Layer, br: *an
     // rows sit at positions pos0..: the rope angle and the K/V cache row both follow (a decode step at
     // pos0 > 0 used to rope at 0 and overwrite position 0's K/V).
     try dv.attnPrep(d, a, rows, @intCast(pos0), null);
-    try dv.attnDecode(d, a, rows, ns_attn, mt);
+    var r0: usize = 0;
+    while (r0 < rows) : (r0 += T) {
+        const n = @min(T, rows - r0);
+        var sub = a;
+        sub.q = dv.off(a.q, r0 * dv.AQ * 256 * 2);
+        sub.y = dv.off(a.y, r0 * dv.AQ * 256 * 2);
+        sub.pos = dv.off(a.pos, r0 * 4);
+        try dv.attnDecode(d, sub, n, ns_attn, dv.off(mt, r0 * 8 * 8));
+    }
     try dv.attnGate(d, a, rows);
     try dv.gemmF16(d, a.h, l.d_awo16, br, rows, D, OD, 3, D);
 }
@@ -3319,7 +3335,7 @@ pub const Gen = struct {
     mt_layer: [NLY]?*anyopaque = @splat(null),
     ple: ?*plem.Ple = null,
     hist: [2]u32 = .{ pleref.eos, pleref.eos },
-    pleIdsBuf: [T][16]usize = undefined,
+    pleIdsBuf: [TMAX][16]usize = undefined,
     pleIdsRows: usize = 0,
     pleGateH24: ?[]u16 = null,
     pleGateFail: bool = false,
@@ -3339,8 +3355,8 @@ pub const Gen = struct {
         g.pleTin = null;
         g.pleTout = null;
         const t0 = nowNs();
-        g.tp = try TP512.init(T);
-        g.dr = try DevRound.init(&g.tp, T);
+        g.tp = try TP512.init(TMAX);
+        g.dr = try DevRound.init(&g.tp, TMAX);
         std.debug.print("gen: expert stores resident, {d:.2} GiB total ({d:.2} a rank), {d:.1} s\n", .{
             @as(f64, @floatFromInt(totalStoreBytes(&g.tp))) / (1 << 30),
             @as(f64, @floatFromInt(g.tp.stores[0].bytes)) / (1 << 30),
@@ -3360,21 +3376,21 @@ pub const Gen = struct {
         std.debug.print("gen: vocab shards {d:.3} GiB (embed + lm_head, 1/4 a card), {d:.1} s\n", .{
             @as(f64, @floatFromInt(g.vs.bytes)) / (1 << 30), @as(f64, @floatFromInt(nowNs() - tv)) / 1e9,
         });
-        g.a = try dv.hcAlloc(d, T);
-        g.ga = try dv.gdnAlloc(d, T);
+        g.a = try dv.hcAlloc(d, TMAX);
+        g.ga = try dv.gdnAlloc(d, TMAX);
         for (0..NLY) |li| {
             g.gs[li].s0 = try d.alloc(GV * 128 * 128 * 4);
             g.gs[li].cin = try d.alloc(3 * NCONV * 2);
         }
-        g.mb = try moeAlloc(d, T, g.a.branch);
+        g.mb = try moeAlloc(d, TMAX, g.a.branch);
         {
             // devMoe uploads these two maps itself; the production round only uses the shared-expert
             // tail, so they have to be set here or the shared GEMMs read an uninitialised row map.
-            const rl = try gpa.alloc(u32, T);
+            const rl = try gpa.alloc(u32, TMAX);
             defer gpa.free(rl);
-            const rs = try gpa.alloc(u32, T);
+            const rs = try gpa.alloc(u32, TMAX);
             defer gpa.free(rs);
-            for (0..T) |r| {
+            for (0..TMAX) |r| {
                 rl[r] = @intCast(r);
                 rs[r] = @intCast(r * SLOTS + TOPK);
             }
@@ -3382,28 +3398,38 @@ pub const Gen = struct {
             try d.copyIn(g.mb.rmap_sh, std.mem.sliceAsBytes(rs));
         }
         g.log_dev = try d.alloc(T * VOCAB * 4);
-        g.e_dev = try d.alloc(T * D * 2);
+        g.e_dev = try d.alloc(TMAX * D * 2);
         {
-            const rid = try gpa.alloc(i32, T);
+            const rid = try gpa.alloc(i32, TMAX);
             defer gpa.free(rid);
             for (rid, 0..) |*v, i| v.* = @intCast(i);
             g.ids_dev = try d.upload(std.mem.sliceAsBytes(rid));
         }
-        g.pout = try d.alloc(T * GDN_IN * 2);
+        g.pout = try d.alloc(TMAX * GDN_IN * 2);
         {
-            const zeros = try gpa.alloc(u8, T * GDN_IN * 2);
+            const zeros = try gpa.alloc(u8, TMAX * GDN_IN * 2);
             defer gpa.free(zeros);
             @memset(zeros, 0);
             try d.copyIn(g.pout, zeros);
         }
-        g.aa = try dv.attnAlloc(d, T, 1, ns_attn); // its own K/V planes unused: each layer has g.as
+        // the slice partials (pm, pl, po) for 64-row sub-blocks, every other plane for TMAX rows;
+        // its own K/V planes unused: each layer has g.as
+        g.aa = try dv.attnAlloc(d, T, 1, ns_attn);
+        g.aa.p = try d.alloc(TMAX * ATT_IN * 2);
+        g.aa.q = try d.alloc(TMAX * dv.AQ * 256 * 2);
+        g.aa.y = try d.alloc(TMAX * dv.AQ * 256 * 2);
+        g.aa.pos = try d.alloc(TMAX * 4);
+        g.aa.rope = try d.alloc(3 * TMAX * 4);
+        g.aa.h = try d.alloc(TMAX * OD * 2);
+        g.aa.ahi = try d.alloc(TMAX * 96 * 2);
+        g.aa.alo = try d.alloc(TMAX * 96 * 2);
         for (0..NLY) |li| {
             if (!isAttnLayer(li)) continue;
             g.as[li].kc = try d.alloc(ctx_len * dv.AKV * 256 * 2);
             g.as[li].vc = try d.alloc(ctx_len * dv.AKV * 256 * 2);
         }
         {
-            const mt = try gpa.alloc(u64, T * 8);
+            const mt = try gpa.alloc(u64, TMAX * 8);
             defer gpa.free(mt);
             @memset(mt, 0);
             g.mt_dev = try d.upload(std.mem.sliceAsBytes(mt));
@@ -3430,7 +3456,7 @@ pub const Gen = struct {
         if (!pleOff()) {
             const want: plem.Mode = if (pleStream()) .stream else .resident;
             const p = try gpa.create(plem.Ple);
-            p.* = try plem.Ple.init(c, d, &g.tp.devs, T, want);
+            p.* = try plem.Ple.init(c, d, &g.tp.devs, TMAX, want);
             g.ple = p;
         }
         if (pleCheck()) {
@@ -3460,7 +3486,7 @@ fn totalStoreBytes(tp: *const TP512) u64 {
 /// POS[t] bounding the window (the fixture's convention, now with a cache a layer).
 /// The rows' positions, once a forward (every attention layer reads the same plane).
 fn setPos(g: *Gen, rows: usize, pos0: usize) !void {
-    var pos: [T]i32 = undefined;
+    var pos: [TMAX]i32 = undefined;
     for (pos[0..rows], 0..) |*v, i| v.* = @intCast(pos0 + i);
     try g.tp.devs[0].copyIn(g.aa.pos, std.mem.sliceAsBytes(pos[0..rows]));
 }
@@ -3470,8 +3496,8 @@ fn buildMt(g: *Gen) !void {
     const d = &g.tp.devs[0];
     for (0..NLY) |li| {
         if (!isAttnLayer(li)) continue;
-        var mt: [T * 8]u64 = @splat(0);
-        for (0..T) |t| {
+        var mt: [TMAX * 8]u64 = @splat(0);
+        for (0..TMAX) |t| {
             mt[t * 8] = @intFromPtr(g.as[li].kc);
             mt[t * 8 + 1] = @intFromPtr(g.as[li].vc);
         }
@@ -3670,6 +3696,8 @@ var want_rows: ?usize = null;
 var want_out: []f32 = &.{};
 
 fn forward(g: *Gen, ids: []const i32, rows: usize, pos0: usize, caps: ?*[NLY]MoeCap512) ![]f32 {
+    // every row's logits land in log_dev ([T][VOCAB]) unless the caller wants fewer (forwardRows)
+    if (rows > TMAX or (want_rows == null and rows > T)) return error.TooManyRows;
     const prof = std.c.getenv("Q4_PROF") != null;
     const tf0 = nowNs();
     defer if (prof) {
@@ -3825,7 +3853,9 @@ fn forward(g: *Gen, ids: []const i32, rows: usize, pos0: usize, caps: ?*[NLY]Moe
     try dv.hcReadout(d, g.a, g.mixW, rows, false);
     if (hdp) |pre| try dumpStage(d, pre, NLY, "finMixed", g.a.mixed, rows * D, 2);
     const th0 = nowNs();
-    try headSharded(&g.tp.devs, &g.vs, g.a.mixed, g.log_dev, rows);
+    if (want_rows) |w| {
+        if (w > 0) try headSharded(&g.tp.devs, &g.vs, dv.off(g.a.mixed, (rows - w) * D * 2), g.log_dev, w);
+    } else try headSharded(&g.tp.devs, &g.vs, g.a.mixed, g.log_dev, rows);
     if (prof) try d.sync();
     prof_head = nowNs() - th0;
     if (hdp) |pre| try dumpStage(d, pre, NLY, "logits", g.log_dev, rows * VOCAB, 4);
@@ -3870,7 +3900,7 @@ fn forward(g: *Gen, ids: []const i32, rows: usize, pos0: usize, caps: ?*[NLY]Moe
         gpa.free(fu);
     }
     if (want_rows) |w| {
-        if (w > 0) try d.read(dv.off(g.log_dev, (rows - w) * VOCAB * 4), std.mem.sliceAsBytes(want_out[0 .. w * VOCAB]));
+        if (w > 0) try d.read(g.log_dev, std.mem.sliceAsBytes(want_out[0 .. w * VOCAB]));
         return &.{};
     }
     return try readF32(d, g.log_dev, rows * VOCAB);
@@ -4090,14 +4120,15 @@ pub fn runGen() !void {
         try resetStates(&g);
         // prompt chunks of up to T rows from position 0; the last chunk's logits are the prompt's
         var at: usize = 0;
-        var pl: []f32 = &.{};
-        var last_rows: usize = 0;
+        // only the prompt's last row's logits come back (forwardRows): the head's plane holds T rows
+        const pl = try gpa.alloc(f32, VOCAB);
+        const last_rows: usize = 1;
+        var chunk: usize = T;
+        if (std.c.getenv("Q4_CHUNK")) |v| chunk = @min(TMAX, std.fmt.parseInt(usize, std.mem.span(v), 10) catch T);
         while (at < nrows) {
-            const end = @min(at + T, nrows);
-            if (pl.len > 0) gpa.free(pl);
+            const end = @min(at + chunk, nrows);
             std.debug.print("gen: prefill rows {d}..{d} ({s} path)\n", .{ at, end, if ((end - at) % CK == 0) "chunk" else "step" });
-            pl = try forward(&g, ids32[at..end], end - at, at, null);
-            last_rows = end - at;
+            try forwardRows(&g, ids32[at..end], end - at, at, if (end == nrows) 1 else 0, pl);
             at = end;
         }
         defer gpa.free(pl);

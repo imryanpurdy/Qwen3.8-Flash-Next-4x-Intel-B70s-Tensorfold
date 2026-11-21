@@ -31,9 +31,13 @@ pub fn off(p: *anyopaque, bytes: usize) *anyopaque {
     return dv.off(p, bytes);
 }
 
-/// Prompt chunks on the forward's 64-row grid, from the call's start.
+/// Prompt chunks of up to TMAX rows from the call's start, cut so a remainder under 64 rows runs on
+/// its own: the GDN chunk kernels take multiples of 64, shorter rows go through the step kernels.
 pub fn chunkEnd(at: usize, len: usize) usize {
-    return @min(at + l1.T, len);
+    const left = len - at;
+    if (left <= l1.T) return len;
+    if (left >= l1.TMAX) return at + l1.TMAX;
+    return at + left / l1.T * l1.T;
 }
 
 /// Rank 0 as the lane code sees it: a drain and an allocation.
@@ -104,7 +108,7 @@ pub const Runner = struct {
     acts: struct { taps: *anyopaque },
     logit_rows: []f32, // [16][VOCAB]: the last forward's wanted rows
     nlog: usize = 0,
-    ids32: [l1.T]i32 = @splat(0),
+    ids32: [l1.TMAX]i32 = @splat(0),
 
     pub const Win = struct { slot: u32, ids: []const u32, parents: ?[]const i32 = null };
 

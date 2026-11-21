@@ -371,8 +371,8 @@ kernel void fn_moe_final(__global const float *p0, __global const float *p1, __g
 }
 
 // moe_plan_rank: rank-local plan on the card, from rank 0's picks ([rows][slots] ushort, the first
-// `topk` of each row routed) and weights. The global slot of pair p (row-major) is the same
-// counting sort as planGlobal512 (expert-sorted, then pair order), so every rank agrees on it.
+// `topk` of each row routed) and weights. Slots are expert-sorted (counting sort over all 512);
+// within an expert their order is the atomics' (each rank's own: no rank reads another's slots).
 // Writes `maxitems` items (local expert, first global slot, count) - the ones past the rank's
 // non-empty experts carry count 0, so the expert kernel can be launched at a fixed grid -, the
 // plane-wide members (global slot -> x row), each item's out base, and the pair's (rs, rw): its
@@ -382,16 +382,21 @@ kernel void moe_plan_rank(__global const ushort *pick, __global const float *wts
                           uint slots, uint e0, uint nloc, uint maxitems, __global uint *items,
                           __global uint *members, __global uint *obd, __global uint *rs,
                           __global float *rw) {
+  // Counts and slots by local atomics: a prompt chunk has rows * topk = 10,240 pairs, and the
+  // stable rank scan was O(pairs^2). The order of an expert's rows then varies run to run, but every
+  // row's result does not depend on it (each DPAS row and each k order is the row's own), and rs/rw
+  // follow each pair to wherever it landed.
   __local uint cnt[MAXE];
   __local uint base[MAXE];
   __local uint nz[MAXE];
+  __local uint cur[MAXE];
   __local uint nloc_items;
   const uint tid = get_local_id(0);
   const uint pairs = rows * topk;
-
-  uint c = 0;
-  for (uint p = 0; p < pairs; p++) if ((uint)pick[(p / topk) * slots + p % topk] == tid) c++;
-  cnt[tid] = c;
+  cnt[tid] = 0;
+  cur[tid] = 0;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (uint p = tid; p < pairs; p += get_local_size(0)) atomic_inc(&cnt[(uint)pick[(p / topk) * slots + p % topk]]);
   barrier(CLK_LOCAL_MEM_FENCE);
   if (tid == 0) {
     uint run = 0, n = 0;
@@ -407,9 +412,7 @@ kernel void moe_plan_rank(__global const ushort *pick, __global const float *wts
   for (uint p = tid; p < pairs; p += get_local_size(0)) {
     const uint row = p / topk, kk = p % topk;
     const uint e = (uint)pick[row * slots + kk];
-    uint rank = 0;
-    for (uint q = 0; q < p; q++) if ((uint)pick[(q / topk) * slots + q % topk] == e) rank++;
-    const uint gs = base[e] + rank;
+    const uint gs = base[e] + atomic_inc(&cur[e]);
     members[gs] = row;
     const bool mine = e >= e0 && e < e0 + nloc;
     rs[p] = mine ? gs : 0xffffffffu;

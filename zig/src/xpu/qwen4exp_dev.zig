@@ -32,6 +32,8 @@ pub const Kernels = struct {
     hc_down: ze.H = null,
     hc_reduce_act: ze.H = null,
     hc_upmix: ze.H = null,
+    hc_act_dense: ze.H = null,
+    hc_mix_dense: ze.H = null,
     embed_streams: ze.H = null,
     gemv: ze.H = null,
     gemv8: ze.H = null,
@@ -97,6 +99,8 @@ pub const Dev = struct {
             .hc_down = try d.kern(mhc, "hc_down", 256),
             .hc_reduce_act = try d.kern(mhc, "hc_reduce_act", 512),
             .hc_upmix = try d.kern(mhc, "hc_upmix", 32),
+            .hc_act_dense = try d.kern(mhc, "hc_act_dense", 256),
+            .hc_mix_dense = try d.kern(mhc, "hc_mix_dense", 256),
             .embed_streams = try d.kern(mhc, "embed_streams", 256),
             .gemv = try d.kern(mhc, "gemv", 256),
             .gemv8 = try d.kern(mhc, "gemv8", 256),
@@ -214,6 +218,7 @@ pub const HcW = struct {
     down: *anyopaque, // [324][10240] bf16: the 320 down rows then the 4 inject rows
     up: *anyopaque, // [10240][320] bf16
     norm: *anyopaque, // [10240] f32
+    injp: ?*anyopaque = null, // [16][10240] bf16: the 4 inject rows, zero-padded for gemm_bf16 (prompt chunks)
 };
 
 pub const HcA = struct {
@@ -227,6 +232,9 @@ pub const HcA = struct {
     rinv: *anyopaque, // [rows][4] f32
     mixed: *anyopaque, // [rows][2560] bf16
     branch: *anyopaque, // [rows][2560] f32
+    yd: *anyopaque, // [rows][320] f32: prompt-chunk down sums (hcReadoutDense)
+    yi: *anyopaque, // [rows][16] f32: and inject sums
+    g: *anyopaque, // [rows][10240] f32: and up projections
 };
 
 pub fn hcAlloc(d: *Dev, rows: usize) !HcA {
@@ -241,6 +249,9 @@ pub fn hcAlloc(d: *Dev, rows: usize) !HcA {
         .rinv = try d.alloc(rows * S * 4),
         .mixed = try d.alloc(rows * D * 2),
         .branch = try d.alloc(rows * D * 4),
+        .yd = try d.alloc(rows * LOW * 4),
+        .yi = try d.alloc(rows * 16 * 4),
+        .g = try d.alloc(rows * WIDE * 4),
     };
 }
 
@@ -252,12 +263,26 @@ pub fn hcInit(d: *Dev, a: HcA, w: HcW, rows: usize) !void {
 }
 
 /// down, act and gates, up: the block's single 2560-wide input row a token lands in `mixed`.
+/// Rows past this take the GEMM readout (the per-row kernels read the HC weights once a row).
+const hc_dense_rows = 16;
+
 pub fn hcReadout(d: *Dev, a: HcA, w: HcW, rows: usize, has_inj: bool) !void {
+    if (rows > hc_dense_rows and w.injp != null) return hcReadoutDense(d, a, w, rows, has_inj);
     try d.launch(d.k.hc_down, .{ .x = @intCast(rows), .y = NDN, .z = S }, .{ a.normed, w.down, a.part, @as(i32, NDN) });
     try d.launch(d.k.hc_reduce_act, .{ .x = @intCast(rows) }, .{
         a.part, a.act, a.xs, a.inj, @as(i32, @intFromBool(has_inj)), @as(i32, @intCast(rows)),
     });
     try d.launch(d.k.hc_upmix, .{ .x = @intCast(rows), .y = D / 32 }, .{ a.act, w.up, a.normed, a.mixed });
+}
+
+/// The readout of a prompt chunk: down (320 rows) and inject (4 of 16) GEMMs over the normed rows,
+/// the activation and gates, the up GEMM, then the gated four-stream mean.
+fn hcReadoutDense(d: *Dev, a: HcA, w: HcW, rows: usize, has_inj: bool) !void {
+    try gemmBf16(d, a.normed, w.down, a.yd, rows, LOW, WIDE, 0, LOW);
+    if (has_inj) try gemmBf16(d, a.normed, w.injp.?, a.yi, rows, 16, WIDE, 0, 16);
+    try d.launch(d.k.hc_act_dense, .{ .x = @intCast(rows) }, .{ a.yd, a.yi, a.act, a.xs, a.inj, @as(i32, @intFromBool(has_inj)) });
+    try gemmBf16(d, a.act, w.up, a.g, rows, WIDE, LOW, 0, WIDE);
+    try d.launch(d.k.hc_mix_dense, .{ .x = @intCast(rows), .y = D / 256 }, .{ a.g, a.normed, a.mixed });
 }
 
 /// The block's branch injected into the four streams, and the next group's normed rows.
@@ -292,7 +317,12 @@ pub fn gemmBf16(d: *Dev, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usiz
         return d.launch(d.k.gemv_bf16, .{ .x = @intCast((n + 15) / 16) }, .{
             x, @as(i32, @intCast(k)), w, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)),
         });
-    try d.launch(d.k.gemm_bf16, .{ .x = @intCast((n + 63) / 64) }, .{
+    try gemmTiled(d, d.k.gemm_bf16, x, w, y, rows, n, k, out_mode, yld);
+}
+
+/// gemm_* holds 64 rows a work-group (8 sub-groups x 8 rows); grid y walks the 64-row blocks of M.
+fn gemmTiled(d: *Dev, kern: ze.H, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize) !void {
+    try d.launch(kern, .{ .x = @intCast((n + 63) / 64), .y = @intCast((rows + 63) / 64) }, .{
         x, @as(i32, @intCast(k)), w, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)),
     });
 }
@@ -302,9 +332,7 @@ pub fn gemmF16(d: *Dev, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usize
         return d.launch(d.k.gemv_f16, .{ .x = @intCast((n + 15) / 16) }, .{
             x, @as(i32, @intCast(k)), w, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)),
         });
-    try d.launch(d.k.gemm_f16, .{ .x = @intCast((n + 63) / 64) }, .{
-        x, @as(i32, @intCast(k)), w, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)),
-    });
+    try gemmTiled(d, d.k.gemm_f16, x, w, y, rows, n, k, out_mode, yld);
 }
 
 pub fn gemv(d: *Dev, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usize, n: usize, k: usize, x_mode: i32, w_mode: i32, out_mode: i32, yoff: usize, yld: usize) !void {

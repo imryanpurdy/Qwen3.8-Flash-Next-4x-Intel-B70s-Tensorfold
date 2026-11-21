@@ -307,7 +307,7 @@ KERNEL(256) void gemm32(global const void *X, global const void *W, global void 
                               global void *Y, int M, int N, int K, int out_mode, int yld) {     \
     const int sg = get_sub_group_id();                                                         \
     const int lane = get_sub_group_local_id();                                                 \
-    const int m0 = sg * 8;                                                                     \
+    const int m0 = get_group_id(1) * 64 + sg * 8; /* grid y: 64-row blocks of M */            \
     const int n0 = get_group_id(0) * (Q4G_NCOL * 16);                                          \
     float8 acc[Q4G_NCOL];                                                                      \
     _Pragma("unroll") for (int j = 0; j < Q4G_NCOL; ++j) acc[j] = (float8)(0.0f);              \
@@ -392,3 +392,42 @@ Q4_GEMM(f16, intel_sub_group_f16_f16_matrix_mad_k16)
 #define Q4V_F16(v) convert_float16(as_half16(v))
 Q4_GEMV(bf16, Q4V_BF)
 Q4_GEMV(f16, Q4V_F16)
+
+// ---- the prompt-chunk readout: hc_down and hc_upmix read the HC weights once a row (13 MB a row a
+// readout, 6.7 GB at 1024 rows), so a chunk of rows takes the down, inject and up projections as DPAS
+// GEMMs (gemm_bf16) and these two kernels the element-wise rest, at hc_reduce_act's and hc_upmix's
+// rounding points. Y [rows][320] f32 down sums, YI [rows][16] f32 inject sums (4 used), G [rows][10240]
+// f32 up projections.
+KERNEL(256) void hc_act_dense(global const float *Y, global const float *YI, global ushort *ACT, global float *XS,
+                              global ushort *INJ, int HAS_INJ) {
+  local float a_s[Q4_HC_LOW];
+  const int r = get_group_id(0), i = get_local_id(0);
+  for (int c = i; c < Q4_HC_LOW; c += 256) {
+    const float v = rbf(rbf(Y[(long)r * Q4_HC_LOW + c]) / (float)Q4_HC_S);
+    const float a = rbf(silu_f(v));
+    ACT[(long)r * Q4_HC_LOW + c] = f2bf(a);
+    a_s[c] = a;
+  }
+  if (HAS_INJ && i < Q4_HC_S) {
+    const float v = rbf(rbf(YI[(long)r * 16 + i]) / (float)Q4_HC_S);
+    INJ[(long)r * Q4_HC_S + i] = f2bf(2.0f * rbf(sigmoid_f(v)));
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (i < Q4_HC_XS) {
+    float sum = 0.0f;
+    for (int k = 0; k < 32; ++k) { const float a2 = a_s[i * 32 + k]; sum += a2 * a2; }
+    XS[(long)r * Q4_HC_XS + i] = sum;
+  }
+}
+
+KERNEL(256) void hc_mix_dense(global const float *G, global const ushort *NORMED, global ushort *MIXED) {
+  const int r = get_group_id(0), d = get_group_id(1) * 256 + get_local_id(0);
+  float total = 0.0f;
+#pragma unroll
+  for (int s = 0; s < Q4_HC_S; ++s) {
+    const float gated = rbf(sigmoid_f(rbf(G[(long)r * Q4_HC_S * Q4_HC_D + s * Q4_HC_D + d])));
+    const float nv = bf2f(NORMED[((long)r * Q4_HC_S + s) * Q4_HC_D + d]);
+    total += rbf(gated * nv);
+  }
+  MIXED[(long)r * Q4_HC_D + d] = f2bf(rbf(total / (float)Q4_HC_S));
+}
