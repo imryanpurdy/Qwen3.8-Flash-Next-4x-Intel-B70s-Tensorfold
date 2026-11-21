@@ -744,12 +744,34 @@ const Layer = struct {
 /// The server (qwen4exp_runner) sets this: the widened bf16/fp16 dense planes the fixtures read stay
 /// on the host, only the MXFP8 planes go to the card (2.8 GB less on card 0, half the decode bytes).
 pub var lean = false;
+/// Q4_MX=0 (diagnostic modes, lean off): the widened bf16/fp16 planes and gemmBf16/gemmF16, as before
+/// the MXFP8 path, for a byte-compare of the two.
+var use_mx = true;
+
+/// A dense projection on the serving path: the MXFP8 plane, or with Q4_MX=0 (lean off) the widened one.
+fn denseMm(d: *dv.Dev, x: *anyopaque, mw: dv.MxW, wide: *anyopaque, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize, x_f16: bool) !void {
+    if (use_mx or lean) return dv.gemmMx(d, x, mw, y, rows, n, k, out_mode, yld, x_f16);
+    if (x_f16) return dv.gemmF16(d, x, wide, y, rows, n, k, out_mode, yld);
+    return dv.gemmBf16(d, x, wide, y, rows, n, k, out_mode, yld);
+}
 
 fn uploadMx(c: *ck.Ck, d: *dv.Dev, name: []const u8, n: usize, k: usize) !dv.MxW {
     const m = try c.mxRaw(name, n, k);
     defer c.gpa.free(m.v);
     defer c.gpa.free(m.s);
+    try checkMx(m.v, m.s, k);
     return .{ .v = try d.upload(m.v), .s = try d.upload(m.s) };
+}
+
+/// The decode in mx16 is exact only where the scale term is a finite normal f32 power of two:
+/// e8m0 s in 1..246 (2^(s-127) * 2^8 stays below the f32 maximum), and an s = 0 block (read as 0)
+/// holds no nonzero code. Refuse a checkpoint that breaks either instead of serving it inexactly.
+fn checkMx(v: []const u8, sc: []const u8, k: usize) !void {
+    for (sc, 0..) |s, b| {
+        if (s >= 247) return error.MxScaleOverflow;
+        if (s == 0) for (v[b * 32 ..][0..32]) |x| if (x & 0x7F != 0) return error.MxZeroScaleBlock;
+    }
+    _ = k;
 }
 
 /// The GDN in_proj stack (qkv | z | a | b) in MXFP8, the row order of the widened l.wq.
@@ -763,6 +785,7 @@ fn uploadMxGdnIn(c: *ck.Ck, d: *dv.Dev, layer: usize) !dv.MxW {
         const m = try c.mxRaw(try nm(t[0], layer), t[1], D);
         defer c.gpa.free(m.v);
         defer c.gpa.free(m.s);
+        try checkMx(m.v, m.s, D);
         @memcpy(v[row * D ..][0 .. t[1] * D], m.v);
         @memcpy(sc[row * (D / 32) ..][0 .. t[1] * (D / 32)], m.s);
         row += t[1];
@@ -3133,11 +3156,11 @@ fn round512e(tp: *TP512, dr: *const DevRound, layer: usize, l: *const Layer, mb:
             try ze.check(d.g.api.zeCommandListAppendSignalEvent(d.list, dr.evr[layer][rk]));
         }
     }
-    try dv.gemmMx(d0, mixed, l.m_shg, dr.shg, rows, MOE, HID, 0, MOE, false);
-    try dv.gemmMx(d0, mixed, l.m_shu, dr.shu, rows, MOE, HID, 0, MOE, false);
+    try denseMm(d0, mixed, l.m_shg, l.d_shg, dr.shg, rows, MOE, HID, 0, MOE, false);
+    try denseMm(d0, mixed, l.m_shu, l.d_shu, dr.shu, rows, MOE, HID, 0, MOE, false);
     const ns: u32 = @intCast(rows * MOE);
     try d0.launch(dr.swi, .{ .x = (ns + 127) / 128 }, .{ dr.shg, dr.shu, dr.shact, ns });
-    try dv.gemmMx(d0, dr.shact, l.m_shd, dr.sh, rows, HID, MOE, 0, HID, false);
+    try denseMm(d0, dr.shact, l.m_shd, l.d_shd, dr.sh, rows, HID, MOE, 0, HID, false);
     var waits = [3]ze.H{ dr.evr[layer][1], dr.evr[layer][2], dr.evr[layer][3] };
     try ze.check(d0.g.api.zeCommandListAppendWaitOnEvents(d0.list, 3, &waits));
     try d0.launch(dr.final, .{ .x = @intCast(rows) }, .{ dr.part[0], dr.recv[0], dr.recv[1], dr.recv[2], dr.sh, mb.wts, br, @as(u32, HID), @as(u32, SLOTS), @as(u32, TOPK) });
@@ -3233,11 +3256,11 @@ fn round512d(tp: *TP512, dr: *const DevRound, layer: usize, l: *const Layer, mb:
 
     Lap.lap(rp, &tq, "plan+enqueue 4 ranks");
     // the shared expert on rank 0, while the other ranks work
-    try dv.gemmMx(d0, mixed, l.m_shg, dr.shg, rows, MOE, HID, 0, MOE, false);
-    try dv.gemmMx(d0, mixed, l.m_shu, dr.shu, rows, MOE, HID, 0, MOE, false);
+    try denseMm(d0, mixed, l.m_shg, l.d_shg, dr.shg, rows, MOE, HID, 0, MOE, false);
+    try denseMm(d0, mixed, l.m_shu, l.d_shu, dr.shu, rows, MOE, HID, 0, MOE, false);
     const ns: u32 = @intCast(rows * MOE);
     try d0.launch(dr.swi, .{ .x = (ns + 127) / 128 }, .{ dr.shg, dr.shu, dr.shact, ns });
-    try dv.gemmMx(d0, dr.shact, l.m_shd, dr.sh, rows, HID, MOE, 0, HID, false);
+    try denseMm(d0, dr.shact, l.m_shd, l.d_shd, dr.sh, rows, HID, MOE, 0, HID, false);
 
     Lap.lap(rp, &tq, "shared enqueue");
     for (1..4) |rk| try tp.devs[rk].sync();
@@ -3311,7 +3334,7 @@ fn headSharded(devs: *[4]dv.Dev, vs: *const VocabShard, mixed: *anyopaque, log_d
 /// control: a fresh sequence zeroes s0 and the 3-row conv history once, every later step carries
 /// them. devGdn zeroes unconditionally because the fixture shares one GdnA across all 48 layers.
 fn devGdnEx(d: *dv.Dev, a: dv.GdnA, pout: *anyopaque, mix: *anyopaque, l: *const Layer, br: *anyopaque, rows: usize, reset: bool) !void {
-    try dv.gemmMx(d, mix, l.m_wq.?, pout, rows, GDN_W, D, 2, GDN_IN, false);
+    try denseMm(d, mix, l.m_wq.?, l.d_wq, pout, rows, GDN_W, D, 2, GDN_IN, false);
     if (g_dump_pre) |pre| try dumpStage(d, pre, g_dump_li, "gdnPpost", pout, rows * GDN_IN, 2);
     var g2 = a;
     g2.p = pout;
@@ -3326,14 +3349,14 @@ fn devGdnEx(d: *dv.Dev, a: dv.GdnA, pout: *anyopaque, mix: *anyopaque, l: *const
         try d.copyIn(a.cin, zc);
     }
     try dv.gdnRun(d, g2, l.dw, rows);
-    try dv.gemmMx(d, a.h, l.m_wout.?, br, rows, D, VD, 3, D, true);
+    try denseMm(d, a.h, l.m_wout.?, l.d_wout16, br, rows, D, VD, 3, D, true);
 }
 
 /// One row (or a short window) through the GDN step kernel: the chunked prompt path tiles rows in
 /// CK=64 blocks and launches zero workgroups below that, so the decode path is gdn_pre (conv window
 /// + the q/k norms + the gates, which handles T < 3 by shifting the history) then gdn_step.
 fn devGdnStep(d: *dv.Dev, kstep: ze.H, a: dv.GdnA, pout: *anyopaque, mix: *anyopaque, l: *const Layer, br: *anyopaque, rows: usize) !void {
-    try dv.gemmMx(d, mix, l.m_wq.?, pout, rows, GDN_W, D, 2, GDN_IN, false);
+    try denseMm(d, mix, l.m_wq.?, l.d_wq, pout, rows, GDN_W, D, 2, GDN_IN, false);
     if (g_dump_pre) |pre| try dumpStage(d, pre, g_dump_li, "gdnPpost", pout, rows * GDN_IN, 2);
     var g2 = a;
     g2.p = pout;
@@ -3354,15 +3377,15 @@ fn devGdnStep(d: *dv.Dev, kstep: ze.H, a: dv.GdnA, pout: *anyopaque, mix: *anyop
         g2.y, g2.p, l.dw.gnorm, g2.h, g2.ahi, g2.alo, dv.EPS, @as(i32, 64), @as(i32, 0),
         @as(?*anyopaque, null), @as(?*anyopaque, null), @as(i32, 0),
     });
-    try dv.gemmMx(d, a.h, l.m_wout.?, br, rows, D, VD, 3, D, true);
+    try denseMm(d, a.h, l.m_wout.?, l.d_wout16, br, rows, D, VD, 3, D, true);
 }
 
 fn devAttnEx(d: *dv.Dev, aa: dv.AttnA, mix: *anyopaque, l: *const Layer, br: *anyopaque, rows: usize, mt: *anyopaque, pos0: usize, qs: ?*const Qsa, li: usize) !void {
     // the indexer first (it reads the same mixed rows); sparse: attention walks its selections
     const sparse = if (qs) |q| (if (l.m_iqk != null) try q.run(d, li, l, mix, aa.invf, rows, pos0) else false) else false;
-    try dv.gemmMx(d, mix, l.m_aq.?, aa.p, rows, AQW, D, 2, ATT_IN, false);
-    try dv.gemmMx(d, mix, l.m_ak.?, dv.off(aa.p, AQW * 2), rows, 512, D, 2, ATT_IN, false);
-    try dv.gemmMx(d, mix, l.m_av.?, dv.off(aa.p, (AQW + 512) * 2), rows, 512, D, 2, ATT_IN, false);
+    try denseMm(d, mix, l.m_aq.?, l.d_aq, aa.p, rows, AQW, D, 2, ATT_IN, false);
+    try denseMm(d, mix, l.m_ak.?, l.d_ak, dv.off(aa.p, AQW * 2), rows, 512, D, 2, ATT_IN, false);
+    try denseMm(d, mix, l.m_av.?, l.d_av, dv.off(aa.p, (AQW + 512) * 2), rows, 512, D, 2, ATT_IN, false);
     var a = aa;
     a.qn = l.d_qn; // uploaded once at load (the folded 1 + w gammas)
     a.kn = l.d_kn;
@@ -3382,7 +3405,7 @@ fn devAttnEx(d: *dv.Dev, aa: dv.AttnA, mix: *anyopaque, l: *const Layer, br: *an
         try dv.attnDecodeQsa(d, sub, n, ns_attn, dv.off(mt, r0 * 8 * 8), qr);
     }
     try dv.attnGate(d, a, rows);
-    try dv.gemmMx(d, a.h, l.m_awo.?, br, rows, D, OD, 3, D, true);
+    try denseMm(d, a.h, l.m_awo.?, l.d_awo16, br, rows, D, OD, 3, D, true);
 }
 
 // ---------------------------------------------------------------- the production-path model
@@ -3437,7 +3460,7 @@ pub const Qsa = struct {
     /// the cache, the blocks this chunk completes pooled, and (when any row has more than TOP complete
     /// blocks) scores and selections. Returns whether attention reads the selections.
     fn run(q: *const Qsa, d: *dv.Dev, li: usize, l: *const Layer, mix: *anyopaque, invf: *anyopaque, rows: usize, pos0: usize) !bool {
-        try dv.gemmMx(d, mix, l.m_iqk.?, q.ip, rows, 640, D, 1, 640, false);
+        try denseMm(d, mix, l.m_iqk.?, l.d_iqk.?, q.ip, rows, 640, D, 1, 640, false);
         const p0: i32 = @intCast(pos0);
         try d.launch(q.k_iq, .{ .x = @intCast(rows * 4) }, .{ q.ip, l.d_gq.?, invf, q.iq, p0 });
         try d.launch(q.k_ikc, .{ .x = @intCast((rows * 128 + 255) / 256) }, .{ q.ip, dv.off(q.ikc[li].?, pos0 * 128 * 2), @as(i32, @intCast(rows)) });
@@ -4122,8 +4145,26 @@ fn logitStats(tag: []const u8, log: []const f32) void {
     std.debug.print("{s}: rows {d} max {e:.4} rms {e:.4} inf/nan {d}\n", .{ tag, log.len / VOCAB, mx, @sqrt(ss / @as(f64, @floatFromInt(log.len))), bad });
 }
 
+/// The live pid in flash-prod.sh's pidfile, if any.
+fn serverPid() ?i32 {
+    const fd = std.c.open(std.c.getenv("Q4_SERVER_PIDFILE") orelse return null, .{});
+    if (fd < 0) return null;
+    defer _ = std.c.close(fd);
+    var buf: [32]u8 = undefined;
+    const n = std.c.read(fd, &buf, buf.len);
+    if (n <= 0) return null;
+    const pid = std.fmt.parseInt(i32, std.mem.trim(u8, buf[0..@intCast(n)], " \n"), 10) catch return null;
+    return if (std.c.kill(pid, @enumFromInt(0)) == 0) pid else null;
+}
+
 pub fn runGen() !void {
     verbose = std.c.getenv("Q4_VERBOSE") != null;
+    if (std.c.getenv("Q4_MX")) |v| use_mx = !std.mem.eql(u8, std.mem.span(v), "0");
+    // one engine on the cards: a second one oversubscribes VRAM (2026-11-21 16:07Z, card 2 reset)
+    if (serverPid()) |pid| {
+        std.debug.print("gen: the :8022 server (pid {d}) holds the cards; stop it first (flash-stop.sh)\n", .{pid});
+        return error.CardsBusy;
+    }
     if (std.c.getenv("Q4_CTX")) |v| setContext(std.fmt.parseInt(usize, std.mem.span(v), 10) catch 4096);
     const t0 = nowNs();
     var c = try ck.Ck.open(gpa, MODEL);
