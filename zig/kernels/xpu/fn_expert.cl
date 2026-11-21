@@ -328,3 +328,71 @@ kernel void fn_probe_fp4(__global const uint *w, __global ushort *out) {
     out[lane * 16 + 2 * i + 1] = (ushort)(((uint)b[i]) >> 16);
   }
 }
+
+// fn_expert_gemv1: the decode form of fn_expert_gemm for items of one row (any cnt is looped). Same
+// grid and arguments. No activation staging and no barriers: each sub-group reads its row's 16 k a
+// half-tile straight from global into DPAS A row 0 (rows 1..7 zero) and keeps 20 k32 tiles of weight
+// loads in flight. Per output: the same DPAS partial from zero per k16 and fma(part, scale, acc) in k
+// order as fn_expert_gemm's row 0, so the same bits. K a multiple of 640 (20 tiles).
+#define G1T 20
+__attribute__((intel_reqd_sub_group_size(SG))) __attribute__((reqd_work_group_size(WGL, 1, 1)))
+kernel void fn_expert_gemv1(__global const ushort *x, uint x_stride, __global const uint *members,
+                            __global const uint *items, __global const uint *out_base,
+                            __global const uchar *w, __global const uchar *bases,
+                            __global const ushort *abs_rows, __global const uchar *abs_bytes,
+                            __global const float *lut, __global float *out,
+                            uint n, uint k, uint groups, uint wgs, float gscale,
+                            __global const float *gscales, uint item_count) {
+  const uint lane = get_sub_group_local_id();
+  const uint it = get_group_id(0) / wgs;
+  const uint cb = (get_group_id(0) % wgs) * SGW + get_sub_group_id();
+  const uint nblk = n / 16u;
+  if (it >= item_count || cb >= nblk) return;
+  const uint cnt = items[3 * it + 2];
+  if (cnt == 0) return;
+  const uint e = items[3 * it];
+  const uint first = items[3 * it + 1];
+  const uint ob = out_base[it];
+  const uint cols = k / 16u;
+  const float gs = (gscales == 0) ? gscale : gscales[(ulong)e * nblk + cb];
+  __global const uchar *wp = w + ((ulong)e * nblk + cb) * (ulong)groups * 272u;
+  const uchar base = intel_sub_group_block_read_uc((__global uchar *)(bases + (ulong)e * n + cb * 16u));
+  const uint ord = (base == ABS_BASE) ? abs_rows[(ulong)e * n + cb * 16u + lane] : 0u;
+  for (uint r = 0; r < cnt; r++) {
+    __global const ushort *xp = x + (ulong)members[first + r] * x_stride;
+    float acc = 0.0f;
+    for (uint g0 = 0; g0 < groups; g0 += G1T) {
+      uint4 wv[G1T];
+      uchar nb[G1T];
+      ushort xv[G1T][2];
+#pragma unroll
+      for (uint gg = 0; gg < G1T; gg++) {
+        const __global uchar *tp = wp + (ulong)(g0 + gg) * 272u;
+        wv[gg] = vload4(0, (__global const uint *)(tp + lane * 16u));
+        nb[gg] = intel_sub_group_block_read_uc((__global uchar *)(tp + 256u));
+        xv[gg][0] = xp[(g0 + gg) * 32u + lane];
+        xv[gg][1] = xp[(g0 + gg) * 32u + 16u + lane];
+      }
+#pragma unroll
+      for (uint gg = 0; gg < G1T; gg++) {
+        const uint g = g0 + gg;
+        float s0, s1;
+        if (base == ABS_BASE) {
+          s0 = lut[abs_bytes[(ulong)ord * cols + 2u * g]];
+          s1 = lut[abs_bytes[(ulong)ord * cols + 2u * g + 1u]];
+        } else {
+          s0 = lut[base + (nb[gg] & 15u)];
+          s1 = lut[base + (nb[gg] >> 4)];
+        }
+#pragma unroll
+        for (uint t = 0; t < 2; t++) {
+          const int8 b = t ? dec16(wv[gg].z, wv[gg].w) : dec16(wv[gg].x, wv[gg].y);
+          const short8 a = (short8)((short)xv[gg][t], 0, 0, 0, 0, 0, 0, 0);
+          const float8 p = intel_sub_group_f16_f16_matrix_mad_k16(a, b, (float8)(0.0f));
+          acc = fma(p.s0, t ? s1 : s0, acc);
+        }
+      }
+    }
+    out[(ulong)(ob + r) * n + cb * 16u + lane] = acc * gs;
+  }
+}

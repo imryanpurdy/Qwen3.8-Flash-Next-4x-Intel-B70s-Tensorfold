@@ -637,6 +637,16 @@ fn bwProbe() !void {
             if (pass > 0) std.debug.print("bw {s}: {d:.3} ms = {d:.0} GB/s\n", .{ name, dt * 1e3, @as(f64, @floatFromInt(n * K)) / dt / 1e9 });
         }
     }
+    for (0..3) |_| {
+        // 2349 near-empty launches (a decode step's count): host append cost vs GPU completion
+        try d.sync();
+        const t0 = l1.nowNs();
+        for (0..2349) |_| try d.launch(kf, .{ .x = 1 }, .{ w, out, @as(i64, 64) });
+        const t1 = l1.nowNs();
+        try d.sync();
+        const t2 = l1.nowNs();
+        std.debug.print("bw launches: 2349 appended in {d:.2} ms ({d:.2} us each), drained {d:.2} ms later\n", .{ @as(f64, @floatFromInt(t1 - t0)) / 1e6, @as(f64, @floatFromInt(t1 - t0)) / 2349e3, @as(f64, @floatFromInt(t2 - t1)) / 1e6 });
+    }
     for (0..3) |pass| {
         inline for (.{ "rows", "rows4", "flat" }, 0..) |name, v| {
             try d.sync();

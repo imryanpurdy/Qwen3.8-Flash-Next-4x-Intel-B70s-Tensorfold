@@ -217,6 +217,7 @@ pub const Dev = struct {
     }
 
     pub fn launch(d: *Dev, k: ze.H, groups: ze.GroupCount, args: anytype) !void {
+        launch_count += 1;
         inline for (args, 0..) |a, i| try d.g.arg(k, i, a);
         try ze.check(d.g.api.zeCommandListAppendLaunchKernel(d.list, k, &groups, null, 0, null));
     }
@@ -229,6 +230,8 @@ pub const Dev = struct {
         }
     }
 };
+
+pub var launch_count: usize = 0;
 
 pub fn off(p: *anyopaque, bytes: usize) *anyopaque {
     return @ptrFromInt(@intFromPtr(p) + bytes);

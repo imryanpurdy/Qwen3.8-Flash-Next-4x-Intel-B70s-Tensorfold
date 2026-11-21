@@ -2852,6 +2852,7 @@ const TP512 = struct {
     devs: [4]dv.Dev,
     stores: [4]RankStore,
     kern: [4]ze.H,
+    kern1: [4]ze.H, // fn_expert_gemv1: one-row items (decode)
     dlut: [4]*anyopaque,
     ey: [4]*anyopaque,
     x16: [4]*anyopaque,
@@ -2872,7 +2873,9 @@ const TP512 = struct {
         for (0..4) |r| {
             const d = &tp.devs[r];
             tp.stores[r] = try loadRankStore(d, r);
-            tp.kern[r] = try d.kernel(try d.module(kb.expert8[0..]), "fn_expert_gemm", 128);
+            const em = try d.module(kb.expert8[0..]);
+            tp.kern[r] = try d.kernel(em, "fn_expert_gemm", 128);
+            tp.kern1[r] = try d.kernel(em, "fn_expert_gemv1", 128);
             tp.dlut[r] = try d.upload(std.mem.sliceAsBytes(&lut));
             tp.ey[r] = try d.alloc(plane * HID * 4);
             tp.x16[r] = try d.alloc(maxrows * HID * 2);
@@ -3117,15 +3120,33 @@ const DevRound = struct {
 /// 0's picks, ranks 1..3 wait on rank 0's router event, rank 0 waits on their partial events.
 fn round512e(tp: *TP512, dr: *const DevRound, layer: usize, l: *const Layer, mb: *const MoeBuf, rows: usize, mixed: *anyopaque, br: *anyopaque, ktop: ze.H) !void {
     const d0 = &tp.devs[0];
+    const lapon = layer == 5 and std.c.getenv("Q4_MOE_LAP") != null;
+    var tq = nowNs();
+    const lap = struct {
+        fn f(on: bool, d: *dv.Dev, t: *i64, what: []const u8) !void {
+            if (!on) return;
+            try d.sync();
+            const n = nowNs();
+            std.debug.print("  moe lap {s}: {d:.1} us\n", .{ what, @as(f64, @floatFromInt(n - t.*)) / 1e3 });
+            t.* = n;
+        }
+    }.f;
+    try lap(lapon, d0, &tq, "entry");
     const plane = rows * TOPK;
     const maxitems: u32 = @intCast(@min(plane, NLOC512));
     const n32: u32 = @intCast(rows * HID);
     const ev0 = dr.ev0[layer];
     try d0.launch(dr.cvt, .{ .x = (n32 + 127) / 128 }, .{ mixed, tp.x16[0], n32 });
+    try lap(lapon, d0, &tq, "cvt");
     try dv.gemmF16(d0, tp.x16[0], l.d_gate, mb.logits, rows, NEP, HID, 0, NEP);
+    try lap(lapon, d0, &tq, "router gemm");
     try d0.launch(ktop, .{ .x = @intCast(rows) }, .{ mb.logits, @as(u32, NEP), @as(u32, NE), @as(u32, TOPK), @as(u32, SLOTS), mb.pick, mb.wts, @as(u32, 1) });
     try ze.check(d0.g.api.zeCommandListAppendSignalEvent(d0.list, ev0));
+    try lap(lapon, d0, &tq, "topk+signal");
+    const probe: u8 = if (std.c.getenv("Q4_MOE_PROBE")) |v| v[0] - '0' else 0;
     for (0..4) |rk| {
+        if ((probe == 1 or probe == 3) and rk != 0) continue;
+        if (probe == 3) break;
         const d = &tp.devs[rk];
         var pk = mb.pick;
         var wt = mb.wts;
@@ -3142,15 +3163,21 @@ fn round512e(tp: *TP512, dr: *const DevRound, layer: usize, l: *const Layer, mb:
             pk, wt, @as(u32, @intCast(rows)), @as(u32, TOPK), @as(u32, SLOTS), @as(u32, @intCast(rk * NLOC512)), @as(u32, NLOC512), maxitems,
             tp.items[rk], tp.members[rk], tp.obd[rk], dr.rs[rk], dr.rw[rk],
         });
+        try lap(lapon and rk == 0, d, &tq, "plan");
         const gm = viewOf(&tp.stores[rk], layer, 0);
         const um = viewOf(&tp.stores[rk], layer, 1);
         const dm_ = viewOf(&tp.stores[rk], layer, 2);
-        try launchExpert(d, tp.kern[rk], &gm, tp.x16[rk], @intCast(HID), tp.members[rk], tp.items[rk], tp.obd[rk], tp.gbuf[rk], tp.dlut[rk], maxitems);
-        try launchExpert(d, tp.kern[rk], &um, tp.x16[rk], @intCast(HID), tp.members[rk], tp.items[rk], tp.obd[rk], tp.ubuf[rk], tp.dlut[rk], maxitems);
-        const na: u32 = @intCast(plane * MOE);
-        try d.launch(dr.swi16[rk], .{ .x = (na + 127) / 128 }, .{ tp.gbuf[rk], tp.ubuf[rk], tp.actd[rk], na });
-        try launchExpert(d, tp.kern[rk], &dm_, tp.actd[rk], @intCast(MOE), tp.slotd[rk], tp.items[rk], tp.obd[rk], tp.ey[rk], tp.dlut[rk], maxitems);
+        const ek = if (rows == 1 and std.c.getenv("Q4_EXP_OLD") == null) tp.kern1[rk] else tp.kern[rk];
+        if (probe != 2) {
+            try launchExpert(d, ek, &gm, tp.x16[rk], @intCast(HID), tp.members[rk], tp.items[rk], tp.obd[rk], tp.gbuf[rk], tp.dlut[rk], maxitems);
+            try launchExpert(d, ek, &um, tp.x16[rk], @intCast(HID), tp.members[rk], tp.items[rk], tp.obd[rk], tp.ubuf[rk], tp.dlut[rk], maxitems);
+            const na: u32 = @intCast(plane * MOE);
+            try d.launch(dr.swi16[rk], .{ .x = (na + 127) / 128 }, .{ tp.gbuf[rk], tp.ubuf[rk], tp.actd[rk], na });
+            try launchExpert(d, ek, &dm_, tp.actd[rk], @intCast(MOE), tp.slotd[rk], tp.items[rk], tp.obd[rk], tp.ey[rk], tp.dlut[rk], maxitems);
+        }
+        try lap(lapon and rk == 0, d, &tq, "experts");
         try d.launch(dr.part_k[rk], .{ .x = @intCast(rows) }, .{ tp.ey[rk], dr.rs[rk], dr.rw[rk], dr.part[rk], @as(u32, HID), @as(u32, TOPK) });
+        try lap(lapon and rk == 0, d, &tq, "part");
         if (rk != 0) {
             try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, dr.recv[rk - 1], dr.part[rk], rows * HID * 4, null, 0, null));
             try ze.check(d.g.api.zeCommandListAppendSignalEvent(d.list, dr.evr[layer][rk]));
@@ -3161,9 +3188,12 @@ fn round512e(tp: *TP512, dr: *const DevRound, layer: usize, l: *const Layer, mb:
     const ns: u32 = @intCast(rows * MOE);
     try d0.launch(dr.swi, .{ .x = (ns + 127) / 128 }, .{ dr.shg, dr.shu, dr.shact, ns });
     try denseMm(d0, dr.shact, l.m_shd, l.d_shd, dr.sh, rows, HID, MOE, 0, HID, false);
+    try lap(lapon, d0, &tq, "ranks 1-3 queued + shared");
     var waits = [3]ze.H{ dr.evr[layer][1], dr.evr[layer][2], dr.evr[layer][3] };
-    try ze.check(d0.g.api.zeCommandListAppendWaitOnEvents(d0.list, 3, &waits));
+    if (probe != 1 and probe != 3) try ze.check(d0.g.api.zeCommandListAppendWaitOnEvents(d0.list, 3, &waits));
+    try lap(lapon, d0, &tq, "wait ranks 1-3");
     try d0.launch(dr.final, .{ .x = @intCast(rows) }, .{ dr.part[0], dr.recv[0], dr.recv[1], dr.recv[2], dr.sh, mb.wts, br, @as(u32, HID), @as(u32, SLOTS), @as(u32, TOPK) });
+    try lap(lapon, d0, &tq, "final");
 }
 
 /// One MoE layer with every stage on the cards. Host work: the router readback (one sync on rank 0)
@@ -4054,6 +4084,12 @@ fn forward(g: *Gen, ids: []const i32, rows: usize, pos0: usize, caps: ?*[NLY]Moe
     if (want_rows) |w| {
         if (w > 0) try headSharded(&g.tp.devs, &g.vs, dv.off(g.a.mixed, (rows - w) * D * 2), g.log_dev, w);
     } else try headSharded(&g.tp.devs, &g.vs, g.a.mixed, g.log_dev, rows);
+    if (std.c.getenv("Q4_PROF_HOST") != null and rows == 1) {
+        const te = nowNs();
+        try d.sync();
+        std.debug.print("host: enqueue {d:.1} ms, then GPU drain {d:.1} ms, launches {d}\n", .{ @as(f64, @floatFromInt(te - tf0)) / 1e6, @as(f64, @floatFromInt(nowNs() - te)) / 1e6, dv.launch_count });
+        dv.launch_count = 0;
+    }
     if (prof) try d.sync();
     prof_head = nowNs() - th0;
     if (hdp) |pre| try dumpStage(d, pre, NLY, "logits", g.log_dev, (want_rows orelse rows) * VOCAB, 4); // the rows the head wrote
