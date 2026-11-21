@@ -22,6 +22,12 @@ const KV_ROW: usize = AKV * 256 * 2; // bf16 K (or V) bytes a position, one laye
 const GDN_STATE: usize = l1.GV * 128 * 128 * 4;
 const GDN_CONV: usize = 3 * l1.NCONV * 2;
 const PLE_TAIL: usize = pleref.NT * pleref.WIDE * 2;
+const IDX_ROW: usize = 128 * 2; // the indexer's raw key a position, and its pooled key a 4-key block (bf16)
+
+/// An attention layer's kept bytes at `at` tokens: K rows, V rows, raw index keys, pooled blocks.
+fn attnBytes(at: usize) usize {
+    return 2 * at * KV_ROW + at * IDX_ROW + at / 4 * IDX_ROW;
+}
 
 pub fn now() f64 {
     return @as(f64, @floatFromInt(l1.nowNs())) / 1e9;
@@ -255,7 +261,7 @@ pub const Runner = struct {
 
     pub fn snapBytes(_: *const Runner, at: u32) usize {
         var n: usize = PLE_TAIL;
-        for (0..NLY) |li| n += if (l1.isAttnLayer(li)) 2 * @as(usize, at) * KV_ROW else GDN_STATE + GDN_CONV;
+        for (0..NLY) |li| n += if (l1.isAttnLayer(li)) attnBytes(at) else GDN_STATE + GDN_CONV;
         return n;
     }
 
@@ -278,10 +284,12 @@ pub const Runner = struct {
         for (0..NLY) |li| {
             if (l1.isAttnLayer(li)) {
                 const kvb = @as(usize, at) * KV_ROW;
-                const b = try d.alloc(@max(2 * kvb, 64));
+                const b = try d.alloc(@max(attnBytes(at), 64));
                 s.kv[li] = b;
                 try r.copy(b, g.as[li].kc, kvb);
                 try r.copy(off(b, kvb), g.as[li].vc, kvb);
+                try r.copy(off(b, 2 * kvb), g.qsa.ikc[li].?, @as(usize, at) * IDX_ROW);
+                try r.copy(off(b, 2 * kvb + @as(usize, at) * IDX_ROW), g.qsa.pooled[li].?, @as(usize, at) / 4 * IDX_ROW);
             } else {
                 const b = try d.alloc(GDN_STATE + GDN_CONV);
                 s.gdn[li] = b;
@@ -311,6 +319,8 @@ pub const Runner = struct {
                 const b = s.kv[li] orelse return error.BadSnap;
                 try r.copy(g.as[li].kc, b, kvb);
                 try r.copy(g.as[li].vc, off(b, kvb), kvb);
+                try r.copy(g.qsa.ikc[li].?, off(b, 2 * kvb), @as(usize, s.at) * IDX_ROW);
+                try r.copy(g.qsa.pooled[li].?, off(b, 2 * kvb + @as(usize, s.at) * IDX_ROW), @as(usize, s.at) / 4 * IDX_ROW);
             } else {
                 const b = s.gdn[li] orelse return error.BadSnap;
                 try r.copy(g.gs[li].s0, b, GDN_STATE);
@@ -326,7 +336,7 @@ pub const Runner = struct {
     }
 
     fn bufBytes(s: *const Snap, li: usize) usize {
-        return if (l1.isAttnLayer(li)) @max(2 * @as(usize, s.at) * KV_ROW, 64) else GDN_STATE + GDN_CONV;
+        return if (l1.isAttnLayer(li)) @max(attnBytes(s.at), 64) else GDN_STATE + GDN_CONV;
     }
 
     pub fn dropSnap(r: *Runner, s: Snap) void {

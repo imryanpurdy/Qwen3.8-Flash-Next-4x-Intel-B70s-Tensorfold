@@ -489,14 +489,25 @@ pub fn attnPrep27(d: *Dev, p: *anyopaque, q: *anyopaque, kc: *anyopaque, vc: *an
 
 /// `mt` (multi-stream): one row a token, its K/V cache in MT[t*8], MT[t*8+1]; a linear block needs it,
 /// because a tree row carries at most 16 ancestors and a 64-row block has up to 63.
+/// The indexer's rows for attention (decode_q4 is built with Q27_QSA): IDS [rows][2052] key rows,
+/// NKR [rows] their count, SPR [rows] 1 where the row is sparse (null: every row dense).
+pub const QsaRows = struct { ids: *anyopaque, nkr: *anyopaque, spr: *anyopaque };
+
 pub fn attnDecode(d: *Dev, a: AttnA, rows: usize, ns: usize, mt: ?*anyopaque) !void {
+    return attnDecodeQsa(d, a, rows, ns, mt, null);
+}
+
+pub fn attnDecodeQsa(d: *Dev, a: AttnA, rows: usize, ns: usize, mt: ?*anyopaque, q: ?QsaRows) !void {
+    const ids: ?*anyopaque = if (q) |x| x.ids else null;
+    const nkr: ?*anyopaque = if (q) |x| x.nkr else null;
+    const spr: ?*anyopaque = if (q) |x| x.spr else null;
     try d.launch(d.k.attn_decode, .{ .x = @intCast(ns), .y = AKV * QPARTS, .z = @intCast(rows) }, .{
         a.q, a.kc, a.vc, a.pm, a.pl, a.po, @as(i32, 0), @as(i32, @intCast(ns)), @as(f32, 1.0 / 16.0),
-        @as(?*anyopaque, null), mt orelse @as(?*anyopaque, null), a.pos, @as(i32, 0),
+        @as(?*anyopaque, null), mt orelse @as(?*anyopaque, null), a.pos, @as(i32, 0), ids, nkr, spr,
     });
     try d.launch(d.k.attn_merge, .{ .x = AQ, .y = @intCast(rows) }, .{
         a.pm, a.pl, a.po, a.y, @as(i32, 0), @as(i32, @intCast(ns)),
-        @as(?*anyopaque, null), a.pos,
+        @as(?*anyopaque, null), a.pos, ids, nkr, spr,
     });
 }
 

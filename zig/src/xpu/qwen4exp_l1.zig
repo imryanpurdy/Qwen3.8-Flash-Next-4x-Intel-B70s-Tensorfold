@@ -724,6 +724,9 @@ const Layer = struct {
     d_av: *anyopaque,
     d_awo16: *anyopaque,
     d_qn: *anyopaque,
+    d_iqk: ?*anyopaque = null, // the indexer's projection [640][2560] bf16 (4 query heads + 1 key head)
+    d_gq: ?*anyopaque = null, // its q_layernorm / k_layernorm gammas as stored, f32 [128] (qsa.cl adds 1)
+    d_gk: ?*anyopaque = null,
     d_kn: *anyopaque,
 };
 
@@ -885,6 +888,20 @@ fn loadLayer(c: *ck.Ck, d: *dv.Dev, layer: usize, with_experts: bool) !Layer {
         l.d_av = try d.upload(std.mem.sliceAsBytes(l.av));
         l.d_awo16 = try d.upload(std.mem.sliceAsBytes(l.awo16));
         l.d_qn = try d.upload(std.mem.sliceAsBytes(l.qn));
+        {
+            const iqk = try c.mxBf16(gpa, try nm("self_attn.indexer.index_qk_proj.weight", layer), 640, D);
+            defer gpa.free(iqk);
+            l.d_iqk = try d.upload(std.mem.sliceAsBytes(iqk));
+            var g32: [2][128]f32 = undefined;
+            inline for (.{ "self_attn.indexer.q_layernorm.weight", "self_attn.indexer.k_layernorm.weight" }, 0..) |n, k| {
+                const gb = try c.bf16(try nm(n, layer));
+                defer gpa.free(gb);
+                if (gb.len != 128) return error.BadShape;
+                for (gb, 0..) |v, i| g32[k][i] = ck.bf16ToF32(v);
+            }
+            l.d_gq = try d.upload(std.mem.sliceAsBytes(&g32[0]));
+            l.d_gk = try d.upload(std.mem.sliceAsBytes(&g32[1]));
+        }
         l.d_kn = try d.upload(std.mem.sliceAsBytes(l.kn));
         {
             var mx: f32 = 0;
@@ -3284,7 +3301,9 @@ fn devGdnStep(d: *dv.Dev, kstep: ze.H, a: dv.GdnA, pout: *anyopaque, mix: *anyop
     try dv.gemmF16(d, a.h, l.d_wout16, br, rows, D, VD, 3, D);
 }
 
-fn devAttnEx(d: *dv.Dev, aa: dv.AttnA, mix: *anyopaque, l: *const Layer, br: *anyopaque, rows: usize, mt: *anyopaque, pos0: usize) !void {
+fn devAttnEx(d: *dv.Dev, aa: dv.AttnA, mix: *anyopaque, l: *const Layer, br: *anyopaque, rows: usize, mt: *anyopaque, pos0: usize, qs: ?*const Qsa, li: usize) !void {
+    // the indexer first (it reads the same mixed rows); sparse: attention walks its selections
+    const sparse = if (qs) |q| (if (l.d_iqk != null) try q.run(d, li, l, mix, aa.invf, rows, pos0) else false) else false;
     try dv.gemmBf16(d, mix, l.d_aq, aa.p, rows, AQW, D, 2, ATT_IN);
     try dv.gemmBf16(d, mix, l.d_ak, dv.off(aa.p, AQW * 2), rows, 512, D, 2, ATT_IN);
     try dv.gemmBf16(d, mix, l.d_av, dv.off(aa.p, (AQW + 512) * 2), rows, 512, D, 2, ATT_IN);
@@ -3301,13 +3320,111 @@ fn devAttnEx(d: *dv.Dev, aa: dv.AttnA, mix: *anyopaque, l: *const Layer, br: *an
         sub.q = dv.off(a.q, r0 * dv.AQ * 256 * 2);
         sub.y = dv.off(a.y, r0 * dv.AQ * 256 * 2);
         sub.pos = dv.off(a.pos, r0 * 4);
-        try dv.attnDecode(d, sub, n, ns_attn, dv.off(mt, r0 * 8 * 8));
+        const qr: ?dv.QsaRows = if (sparse) .{
+            .ids = dv.off(qs.?.ids, r0 * QSA_IDW * 4), .nkr = dv.off(qs.?.nkr, r0 * 4), .spr = dv.off(qs.?.spr, r0 * 4),
+        } else null;
+        try dv.attnDecodeQsa(d, sub, n, ns_attn, dv.off(mt, r0 * 8 * 8), qr);
     }
     try dv.attnGate(d, a, rows);
     try dv.gemmF16(d, a.h, l.d_awo16, br, rows, D, OD, 3, D);
 }
 
 // ---------------------------------------------------------------- the production-path model
+
+/// The QSA sparse indexer's planes (qsa.cl): per attention layer the raw index keys and the pooled
+/// (normed, roped) 4-key blocks; shared, a chunk's projection, index queries, block scores (64-row
+/// sub-blocks) and selections. `on`: TF_QSA=0 keeps every row dense (the silent-skip check).
+pub const QSA_TOP: usize = 512;
+pub const QSA_IDW: usize = 2052;
+pub const Qsa = struct {
+    on: bool = true,
+    ikc: [NLY]?*anyopaque = @splat(null), // [ctx][128] bf16
+    pooled: [NLY]?*anyopaque = @splat(null), // [ctx/4][128] bf16
+    ip: *anyopaque = undefined, // [TMAX][640] bf16
+    iq: *anyopaque = undefined, // [TMAX][4][128] bf16
+    sc: *anyopaque = undefined, // [T][ctx/4] f32
+    ids: *anyopaque = undefined, // [TMAX][2052] i32
+    nkr: *anyopaque = undefined, // [TMAX] i32
+    spr: *anyopaque = undefined,
+    maxblocks: usize = 0,
+    k_iq: ze.H = null,
+    k_ikc: ze.H = null,
+    k_pool: ze.H = null,
+    k_scores: ze.H = null,
+    k_select: ze.H = null,
+
+    fn init(d: *dv.Dev) !Qsa {
+        var q: Qsa = .{};
+        if (std.c.getenv("TF_QSA")) |v| q.on = !std.mem.eql(u8, std.mem.span(v), "0");
+        q.maxblocks = ctx_len / 4;
+        for (0..NLY) |li| {
+            if (!isAttnLayer(li)) continue;
+            q.ikc[li] = try d.alloc(ctx_len * 128 * 2);
+            q.pooled[li] = try d.alloc(q.maxblocks * 128 * 2);
+        }
+        q.ip = try d.alloc(TMAX * 640 * 2);
+        q.iq = try d.alloc(TMAX * 4 * 128 * 2);
+        q.sc = try d.alloc(T * q.maxblocks * 4);
+        q.ids = try d.alloc(TMAX * QSA_IDW * 4);
+        q.nkr = try d.alloc(TMAX * 4);
+        q.spr = try d.alloc(TMAX * 4);
+        const m = try d.module(img.qsa[0..]);
+        q.k_iq = try d.kernel(m, "qsa_iq", 128);
+        q.k_ikc = try d.kernel(m, "qsa_ikc", 256);
+        q.k_pool = try d.kernel(m, "qsa_pool", 128);
+        q.k_scores = try d.kernel(m, "qsa_scores", 256);
+        q.k_select = try d.kernel(m, "qsa_select", 256);
+        return q;
+    }
+
+    /// The chunk's indexer pass on layer li (rows at pos0..): projection, index queries, raw keys into
+    /// the cache, the blocks this chunk completes pooled, and (when any row has more than TOP complete
+    /// blocks) scores and selections. Returns whether attention reads the selections.
+    fn run(q: *const Qsa, d: *dv.Dev, li: usize, l: *const Layer, mix: *anyopaque, invf: *anyopaque, rows: usize, pos0: usize) !bool {
+        try dv.gemmBf16(d, mix, l.d_iqk.?, q.ip, rows, 640, D, 1, 640);
+        const p0: i32 = @intCast(pos0);
+        try d.launch(q.k_iq, .{ .x = @intCast(rows * 4) }, .{ q.ip, l.d_gq.?, invf, q.iq, p0 });
+        try d.launch(q.k_ikc, .{ .x = @intCast((rows * 128 + 255) / 256) }, .{ q.ip, dv.off(q.ikc[li].?, pos0 * 128 * 2), @as(i32, @intCast(rows)) });
+        const b0 = pos0 / 4;
+        const b1 = (pos0 + rows) / 4;
+        if (b1 > b0) try d.launch(q.k_pool, .{ .x = @intCast(b1 - b0) }, .{
+            dv.off(q.ikc[li].?, b0 * 4 * 128 * 2), l.d_gk.?, invf, dv.off(q.pooled[li].?, b0 * 128 * 2), @as(i32, @intCast(b0 * 4)),
+        });
+        if (!q.on or b1 <= QSA_TOP) return false;
+        var r0: usize = 0;
+        while (r0 < rows) : (r0 += T) {
+            const n = @min(T, rows - r0);
+            const p: i32 = @intCast(pos0 + r0);
+            const blocks = (pos0 + r0 + n) / 4;
+            try d.launch(q.k_scores, .{ .x = @intCast(n), .y = @intCast((blocks + 7) / 8) }, .{
+                dv.off(q.iq, r0 * 4 * 128 * 2), q.pooled[li].?, q.sc, @as(i32, @intCast(q.maxblocks)), p,
+            });
+            try d.launch(q.k_select, .{ .x = @intCast(n) }, .{
+                q.sc, dv.off(q.ids, r0 * QSA_IDW * 4), dv.off(q.nkr, r0 * 4), dv.off(q.spr, r0 * 4), @as(i32, @intCast(q.maxblocks)), p,
+            });
+        }
+        if (li == 3) if (std.c.getenv("Q4_QSA_DUMP")) |e| q.dump(d, li, std.mem.span(e), rows, pos0);
+        return true;
+    }
+
+    /// Layer li's chunk for tools/fn_ref/qsa_check.py: projection, every raw key so far, selections.
+    fn dump(q: *const Qsa, d: *dv.Dev, li: usize, pre: []const u8, rows: usize, pos0: usize) void {
+        const bufs = [_]struct { n: []const u8, p: *anyopaque, b: usize }{
+            .{ .n = "ip", .p = q.ip, .b = rows * 640 * 2 },      .{ .n = "ikc", .p = q.ikc[li].?, .b = (pos0 + rows) * 128 * 2 },
+            .{ .n = "ids", .p = q.ids, .b = rows * QSA_IDW * 4 }, .{ .n = "nkr", .p = q.nkr, .b = rows * 4 },
+            .{ .n = "spr", .p = q.spr, .b = rows * 4 },
+        };
+        for (bufs) |x| {
+            const host = gpa.alloc(u8, x.b) catch return;
+            defer gpa.free(host);
+            d.read(x.p, host) catch return;
+            const path = std.fmt.allocPrint(gpa, "{s}.{s}", .{ pre, x.n }) catch return;
+            defer gpa.free(path);
+            dumpFile(path, host);
+        }
+        std.debug.print("qsa: dumped layer {d}, rows {d} at {d}\n", .{ li, rows, pos0 });
+    }
+};
 
 pub const GdnState = struct { s0: *anyopaque, cin: *anyopaque };
 pub const AttnState = struct { kc: *anyopaque, vc: *anyopaque };
@@ -3316,6 +3433,7 @@ pub const Gen = struct {
     c: *ck.Ck,
     tp: TP512,
     dr: DevRound,
+    qsa: Qsa,
     layers: [NLY]Layer,
     mixW: dv.HcW,
     vs: VocabShard,
@@ -3436,6 +3554,7 @@ pub const Gen = struct {
         }
         g.mt_layer = @splat(null);
         try buildMt(&g);
+        g.qsa = try Qsa.init(d);
         {
             var invf: [32]f32 = undefined;
             for (&invf, 0..) |*f, i| f.* = @floatCast(std.math.pow(f64, 1e7, -@as(f64, @floatFromInt(i)) / 32.0));
@@ -3762,7 +3881,7 @@ fn forward(g: *Gen, ids: []const i32, rows: usize, pos0: usize, caps: ?*[NLY]Moe
             var a2 = g.aa;
             a2.kc = g.as[li].kc;
             a2.vc = g.as[li].vc;
-            try devAttnEx(d, a2, g.a.mixed, &g.layers[li], g.a.branch, rows, g.mt_layer[li].?, pos0);
+            try devAttnEx(d, a2, g.a.mixed, &g.layers[li], g.a.branch, rows, g.mt_layer[li].?, pos0, &g.qsa, li);
         } else {
             var g2 = g.ga;
             g2.s0 = g.gs[li].s0;

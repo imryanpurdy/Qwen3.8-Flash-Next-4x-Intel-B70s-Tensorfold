@@ -83,9 +83,19 @@ KERNEL(16) void gdn_step(global const ushort *Q, global const ushort *K, global 
 #define PREMIN 1024 // rows below PREMIN + PREW keep the slices alone
 static inline int pref_base(int pos, int CH) { return pos < PREMIN + PREW ? 0 : ((pos - PREW) / CH) * CH; }
 // The slices of attn_decode (PRE 0) and of attn_tail (PRE: the chunk size, slices start at the row's pref_base).
+// Q27_QSA (qwen4_exp): a row whose SPR is set attends to its indexer's keys IDS[t][0, NKR) (cache rows, the chosen
+// 4-key blocks then the causal tail) instead of every key up to its position; SPR = 0 rows stay dense.
+#ifdef Q27_QSA
+#define QSA_IDW 2052
+#define QSA_ARGS , global const int *IDS, global const int *NKR, global const int *SPR
+#define QSA_PASS , IDS, NKR, SPR
+#else
+#define QSA_ARGS
+#define QSA_PASS
+#endif
 static inline void attn_slices(global const ushort *Q, global const ushort *KC, global const ushort *VC, global float *PM,
                                global float *PL, global float *PO, int p0, int NS, float scale, global const int *TREE,
-                               global const ulong *MT, global const int *POS, int cap, int PRE) {
+                               global const ulong *MT, global const int *POS, int cap, int PRE QSA_ARGS) {
   // MT (if non-null): several streams, one row each; with TREE, tree windows; cap > 0: int8 cache (256 bytes per row).
 #if Q27_QPARTS == 1
   const int sp = get_group_id(0), hk = get_group_id(1), t = get_group_id(2), lane = get_sub_group_local_id();
@@ -100,7 +110,12 @@ static inline void attn_slices(global const ushort *Q, global const ushort *KC, 
     wf = (int)MT[t * 8 + 6];
     base = TREE ? POS[wf] : 0x7fffffff;
   }
-  const int last = MT ? POS[t] : p0 + DEPTH(t), j0 = sp * SPLIT + (PRE ? pref_base(last, PRE) : 0), j1 = min(j0 + SPLIT, last + 1);
+  int last = MT ? POS[t] : p0 + DEPTH(t);
+#ifdef Q27_QSA
+  const bool sparse = SPR && SPR[t];
+  if (sparse) last = NKR[t] - 1;
+#endif
+  const int j0 = sp * SPLIT + (PRE ? pref_base(last, PRE) : 0), j1 = min(j0 + SPLIT, last + 1);
   if (PRE && j0 > last) return;                         // attn_merge2 reads only the slices a row used
   float q[Q27_QPG][16], o[Q27_QPG][16], m[Q27_QPG], l[Q27_QPG];
   for (int a = 0; a < Q27_QPG; a++) {
@@ -116,7 +131,11 @@ static inline void attn_slices(global const ushort *Q, global const ushort *KC, 
     l[a] = 0.0f;
   }
   for (int j = j0; j < j1; j++) {
+#ifdef Q27_QSA
+    const long kr = sparse ? (long)IDS[(long)t * QSA_IDW + j] : (j < base ? j : base + ANC(t, j - base) - wf);
+#else
     const long kr = j < base ? j : base + ANC(t, j - base) - wf; // cache row of key j
+#endif
     float kv[16];
     if (cap) {
       const global char *k8 = (const global char *)KC + (kr * Q27_AKV + hk) * 256;
@@ -160,15 +179,18 @@ static inline void attn_slices(global const ushort *Q, global const ushort *KC, 
 
 KERNEL(16) void attn_decode(global const ushort *Q, global const ushort *KC, global const ushort *VC, global float *PM,
                             global float *PL, global float *PO, int p0, int NS, float scale, global const int *TREE,
-                            global const ulong *MT, global const int *POS, int cap) {
-  attn_slices(Q, KC, VC, PM, PL, PO, p0, NS, scale, TREE, MT, POS, cap, 0);
+                            global const ulong *MT, global const int *POS, int cap QSA_ARGS) {
+  attn_slices(Q, KC, VC, PM, PL, PO, p0, NS, scale, TREE, MT, POS, cap, 0 QSA_PASS);
 }
 
 // Merge of the slices, in order: O bf16 [T, Q27_AQ, 256]. One subgroup per (head, row).
 KERNEL(16) void attn_merge(global const float *PM, global const float *PL, global const float *PO, global ushort *O,
-                           int p0, int NS, global const int *TREE, global const int *POS) {
+                           int p0, int NS, global const int *TREE, global const int *POS QSA_ARGS) {
   const int hh = get_group_id(0), t = get_group_id(1), lane = get_sub_group_local_id();
-  const int used = (POS ? POS[t] : p0 + DEPTH(t)) / SPLIT + 1; // non-empty slices of row t
+  int used = (POS ? POS[t] : p0 + DEPTH(t)) / SPLIT + 1; // non-empty slices of row t
+#ifdef Q27_QSA
+  if (SPR && SPR[t]) used = (NKR[t] - 1) / SPLIT + 1;
+#endif
   const long base = ((long)t * Q27_AQ + hh) * NS;
   float m = -INFINITY;
   for (int s = 0; s < used; s++) m = fmax(m, PM[base + s]);
