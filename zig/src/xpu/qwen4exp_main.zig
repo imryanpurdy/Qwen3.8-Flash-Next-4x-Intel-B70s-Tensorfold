@@ -626,6 +626,36 @@ fn bwProbe() !void {
     const x = try d.alloc(8 * K * 2);
     const y = try d.alloc(8 * N * 4);
     const N1: usize = 16480; // one GDN in_proj, as a decode step launches it
+    {
+        // the decode step's MXFP8 shapes over 36 distinct (cold) planes, each kernel variant
+        const Shape = struct { n: usize, k: usize, f16: bool, name: []const u8 };
+        const shapes = [_]Shape{
+            .{ .n = 16480, .k = 2560, .f16 = false, .name = "GDN in_proj" },
+            .{ .n = 12288, .k = 2560, .f16 = false, .name = "attn q" },
+            .{ .n = 640, .k = 2560, .f16 = false, .name = "shared gate" },
+            .{ .n = 2560, .k = 640, .f16 = false, .name = "shared down" },
+            .{ .n = 2560, .k = 6144, .f16 = true, .name = "out_proj" },
+        };
+        const xs = try d.alloc(8192 * 2);
+        for (shapes) |sh| {
+            inline for (.{ "gemv_mx", "gemv_mx_c8", "gemv_mx_c8d2", "gemv_mx_c4d4", "gemv_mx_c2d8", "gemv_mx_c1d8" }, .{ 1, 8, 8, 4, 2, 1 }) |kn, cols| {
+                const kname: [:0]const u8 = if (sh.f16) kn ++ "_f16" else kn ++ "_bf16";
+                const kh = try d.kernel(m, kname, 256);
+                var best: f64 = 1e9;
+                for (0..3) |_| {
+                    try d.sync();
+                    const t0 = l1.nowNs();
+                    for (0..36) |i| try d.launch(kh, .{ .x = @intCast((sh.n + 16 * cols - 1) / (16 * cols)) }, .{
+                        xs, @as(i32, @intCast(sh.k)), dv.off(w, i * sh.n * sh.k), dv.off(sc, i * sh.n * (sh.k / 32)), y,
+                        @as(i32, 1), @as(i32, @intCast(sh.n)), @as(i32, @intCast(sh.k)), @as(i32, 0), @as(i32, @intCast(sh.n)),
+                    });
+                    try d.sync();
+                    best = @min(best, @as(f64, @floatFromInt(l1.nowNs() - t0)) / 36e9);
+                }
+                std.debug.print("bw shape {s:<12} {s:<14} {d:>7.1} us = {d:>4.0} GB/s\n", .{ sh.name, kn, best * 1e6, @as(f64, @floatFromInt(sh.n * sh.k)) / best / 1e9 });
+            }
+        }
+    }
     // the out_proj shape (N 2560, K 4096, fp16 activations) through each column width
     {
         const Ko: usize = 4096;

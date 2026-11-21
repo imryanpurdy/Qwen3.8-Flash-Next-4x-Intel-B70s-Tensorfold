@@ -53,6 +53,10 @@ pub const Kernels = struct {
     gemv_mx_c4_bf16: ze.H = null,
     gemv_mx_c4_f16: ze.H = null,
     gemv_mx_c8_bf16: ze.H = null,
+    gemv_mx_c2d8_bf16: ze.H = null,
+    gemv_mx_c2d8_f16: ze.H = null,
+    gemv_mx_c1d8_bf16: ze.H = null,
+    gemv_mx_c1d8_f16: ze.H = null,
     gemv_mx_c8_f16: ze.H = null,
     gemm_mx_bf16: ze.H = null,
     gemm_mx_f16: ze.H = null,
@@ -135,6 +139,10 @@ pub const Dev = struct {
             .gemv_mx_c4_bf16 = try d.kern(mhc, "gemv_mx_c4_bf16", 256),
             .gemv_mx_c4_f16 = try d.kern(mhc, "gemv_mx_c4_f16", 256),
             .gemv_mx_c8_bf16 = try d.kern(mhc, "gemv_mx_c8_bf16", 256),
+            .gemv_mx_c2d8_bf16 = try d.kern(mhc, "gemv_mx_c2d8_bf16", 256),
+            .gemv_mx_c2d8_f16 = try d.kern(mhc, "gemv_mx_c2d8_f16", 256),
+            .gemv_mx_c1d8_bf16 = try d.kern(mhc, "gemv_mx_c1d8_bf16", 256),
+            .gemv_mx_c1d8_f16 = try d.kern(mhc, "gemv_mx_c1d8_f16", 256),
             .gemv_mx_c8_f16 = try d.kern(mhc, "gemv_mx_c8_f16", 256),
             .gemm_mx_bf16 = try d.kern(mhc, "gemm_mx_bf16", 128),
             .gemm_mx_f16 = try d.kern(mhc, "gemm_mx_f16", 128),
@@ -473,6 +481,13 @@ pub fn gemmMx(d: *Dev, x: *anyopaque, w: MxW, y: *anyopaque, rows: usize, n: usi
             d.launch(if (x_f16) d.k.gemv_mx_c4_f16 else d.k.gemv_mx_c4_bf16, .{ .x = @intCast((n + 63) / 64) }, args)
         else
             d.launch(if (x_f16) d.k.gemv_mx_f16 else d.k.gemv_mx_bf16, .{ .x = @intCast((n + 15) / 16) }, args);
+        // one row: the column width by shape (Q4_MODE=bw, cold planes): 8 columns a sub-group for wide
+        // outputs (390-400 GB/s), 2 for narrow ones (640 wide: 11 vs 27 us), 1 with 8 k-steps in flight
+        // for narrow and deep (out_proj 2560 x 6144: 66 vs 73 us). Same lane sums: same bits.
+        if (rows == 1 and std.c.getenv("Q4_MX_SHAPE_OFF") == null) {
+            if (n < 2048) return d.launch(if (x_f16) d.k.gemv_mx_c2d8_f16 else d.k.gemv_mx_c2d8_bf16, .{ .x = @intCast((n + 31) / 32) }, args);
+            if (n <= 4096 and k >= 4096) return d.launch(if (x_f16) d.k.gemv_mx_c1d8_f16 else d.k.gemv_mx_c1d8_bf16, .{ .x = @intCast((n + 15) / 16) }, args);
+        }
         return if (rows == 1 and std.c.getenv("Q4_MX_C8") == null) // Q4_MX_C8=0 (set): the 4-column kernel
             d.launch(if (x_f16) d.k.gemv_mx_c8_f16 else d.k.gemv_mx_c8_bf16, .{ .x = @intCast((n + 127) / 128) }, args)
         else if (rows <= 2 and std.c.getenv("Q4_MX_C1") == null)
