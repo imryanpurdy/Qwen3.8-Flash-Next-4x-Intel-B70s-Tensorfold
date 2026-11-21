@@ -29,6 +29,10 @@ pub const CK: usize = 64;
 
 pub const Kernels = struct {
     hc_writeback_norm: ze.H = null,
+    hc_wb_pss: ze.H = null,
+    gemv_c8_bf16: ze.H = null,
+    gemv_c8_f16: ze.H = null,
+    hc_wb_norm: ze.H = null,
     hc_down: ze.H = null,
     hc_reduce_act: ze.H = null,
     hc_upmix: ze.H = null,
@@ -107,6 +111,10 @@ pub const Dev = struct {
         const m27 = try d.g.module(&img.glue27);
         d.k = .{
             .hc_writeback_norm = try d.kern(mhc, "hc_writeback_norm", 256),
+            .hc_wb_pss = try d.kern(mhc, "hc_wb_pss", 256),
+            .gemv_c8_bf16 = try d.kern(mhc, "gemv_c8_bf16", 256),
+            .gemv_c8_f16 = try d.kern(mhc, "gemv_c8_f16", 256),
+            .hc_wb_norm = try d.kern(mhc, "hc_wb_norm", 256),
             .hc_down = try d.kern(mhc, "hc_down", 256),
             .hc_reduce_act = try d.kern(mhc, "hc_reduce_act", 512),
             .hc_upmix = try d.kern(mhc, "hc_upmix", 32),
@@ -155,6 +163,11 @@ pub const Dev = struct {
     fn kern(d: *Dev, m: ze.H, name: [*:0]const u8, local: u32) !ze.H {
         const k = try d.g.kernel(m, name);
         try ze.check(d.g.api.zeKernelSetGroupSize(k, local, 1, 1));
+        if (kname_n < kname_k.len) {
+            kname_k[kname_n] = k;
+            kname_s[kname_n] = name;
+            kname_n += 1;
+        }
         return k;
     }
 
@@ -219,7 +232,13 @@ pub const Dev = struct {
     pub fn launch(d: *Dev, k: ze.H, groups: ze.GroupCount, args: anytype) !void {
         launch_count += 1;
         inline for (args, 0..) |a, i| try d.g.arg(k, i, a);
-        try ze.check(d.g.api.zeCommandListAppendLaunchKernel(d.list, k, &groups, null, 0, null));
+        var sig: ze.H = null;
+        if (kp.dev == d and kp.n < kp.ev.len) {
+            sig = kp.ev[kp.n];
+            kp.k[kp.n] = k;
+            kp.n += 1;
+        }
+        try ze.check(d.g.api.zeCommandListAppendLaunchKernel(d.list, k, &groups, sig, 0, null));
     }
 
     pub fn sync(d: *Dev) !void {
@@ -232,6 +251,77 @@ pub const Dev = struct {
 };
 
 pub var launch_count: usize = 0;
+/// the bw probe's column-width override for gemmMx's one-row GEMVs ("c8" / "c4" / "c1"; "" = by shape)
+pub var gemv_force: []const u8 = "";
+
+// kernel names by handle (for the timestamp profile)
+var kname_k: [2048]ze.H = undefined;
+var kname_s: [2048][*:0]const u8 = undefined;
+var kname_n: usize = 0;
+fn kernelName(k: ze.H) []const u8 {
+    for (kname_k[0..kname_n], 0..) |h, i| if (h == k) return std.mem.span(kname_s[i]);
+    return "?";
+}
+
+/// Q4_KPROF: GPU timestamps of every kernel one device launches over a span (one decode step).
+pub const KProf = struct {
+    dev: ?*Dev = null,
+    ev: [4096]ze.H = undefined,
+    k: [4096]ze.H = undefined,
+    n: usize = 0,
+    ready: bool = false,
+};
+pub var kp: KProf = .{};
+
+pub fn kprofBegin(d: *Dev) !void {
+    if (!kp.ready) {
+        kp.ev = try d.g.events(4096);
+        kp.ready = true;
+    }
+    for (kp.ev[0..kp.n]) |e| try ze.check(d.g.api.zeEventHostReset(e));
+    kp.n = 0;
+    kp.dev = d;
+}
+
+/// After the device drained: busy (sum of kernel durations), span (first start to last end), the
+/// top kernels by GPU time.
+pub fn kprofEnd(d: *Dev) !void {
+    kp.dev = null;
+    const n = kp.n;
+    if (n == 0) return;
+    const res: f64 = @floatFromInt(d.g.props.timerResolution);
+    var busy: f64 = 0;
+    var first: u64 = std.math.maxInt(u64);
+    var last: u64 = 0;
+    const Agg = struct { k: ze.H, t: f64, c: usize };
+    var agg: [256]Agg = undefined;
+    var na: usize = 0;
+    for (0..n) |i| {
+        var r: ze.KernelTimestampResult = .{};
+        try ze.check(d.g.api.zeEventQueryKernelTimestamp(kp.ev[i], &r));
+        const dt = @as(f64, @floatFromInt(r.global_end -% r.global_start)) / res;
+        busy += dt;
+        first = @min(first, r.global_start);
+        last = @max(last, r.global_end);
+        var j: usize = 0;
+        while (j < na and agg[j].k != kp.k[i]) j += 1;
+        if (j == na and na < agg.len) {
+            agg[na] = .{ .k = kp.k[i], .t = 0, .c = 0 };
+            na += 1;
+        }
+        if (j < na) {
+            agg[j].t += dt;
+            agg[j].c += 1;
+        }
+    }
+    std.mem.sort(Agg, agg[0..na], {}, struct {
+        fn lt(_: void, a: Agg, b: Agg) bool {
+            return a.t > b.t;
+        }
+    }.lt);
+    std.debug.print("kprof card 0: {d} kernels, busy {d:.2} ms, span {d:.2} ms\n", .{ n, busy * 1e3, @as(f64, @floatFromInt(last -% first)) / res * 1e3 });
+    for (agg[0..@min(na, 24)]) |a| std.debug.print("  {s:<28} {d:>5} x  {d:>7.3} ms  ({d:.1} us each)\n", .{ kernelName(a.k), a.c, a.t * 1e3, a.t * 1e6 / @as(f64, @floatFromInt(a.c)) });
+}
 
 pub fn off(p: *anyopaque, bytes: usize) *anyopaque {
     return @ptrFromInt(@intFromPtr(p) + bytes);
@@ -282,6 +372,7 @@ pub fn hcAlloc(d: *Dev, rows: usize) !HcA {
 
 /// The four streams as they stand: their rms partials and the normed rows (no injection).
 pub fn hcInit(d: *Dev, a: HcA, w: HcW, rows: usize) !void {
+    if (rows <= 8 and std.c.getenv("Q4_WB_OLD") == null) return wbSplit(d, a, w.norm, rows, 0);
     try d.launch(d.k.hc_writeback_norm, .{ .x = @intCast(rows) }, .{
         a.h, a.h, a.pss, a.branch, a.inj, w.norm, a.normed, a.rinv, EPS, @as(i32, 0),
     });
@@ -323,9 +414,16 @@ fn hcReadoutDense(d: *Dev, a: HcA, w: HcW, rows: usize, has_inj: bool) !void {
 
 /// The block's branch injected into the four streams, and the next group's normed rows.
 pub fn hcWriteback(d: *Dev, a: HcA, next: HcW, rows: usize) !void {
+    if (rows <= 8 and std.c.getenv("Q4_WB_OLD") == null) return wbSplit(d, a, next.norm, rows, 1);
     try d.launch(d.k.hc_writeback_norm, .{ .x = @intCast(rows) }, .{
         a.h, a.h, a.pss, a.branch, a.inj, next.norm, a.normed, a.rinv, EPS, @as(i32, 1),
     });
+}
+
+/// hc_writeback_norm as two kernels over (row, column slice): ten work-groups a row instead of one.
+fn wbSplit(d: *Dev, a: HcA, norm: *anyopaque, rows: usize, mode: i32) !void {
+    try d.launch(d.k.hc_wb_pss, .{ .x = @intCast(rows), .y = 10 }, .{ a.h, a.h, a.pss, a.branch, a.inj, mode });
+    try d.launch(d.k.hc_wb_norm, .{ .x = @intCast(rows), .y = 10 }, .{ a.h, a.pss, norm, a.normed, a.rinv, EPS });
 }
 
 // ---------------------------------------------------------------- GEMM-in-a-kernel
@@ -349,6 +447,10 @@ pub fn gemm32(d: *Dev, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usize,
 const gemv_rows = 8;
 
 pub fn gemmBf16(d: *Dev, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize) !void {
+    if (rows == 1 and n >= 16384 and k % 16 == 0 and std.c.getenv("Q4_GEMV_C1") == null) // narrow outputs keep one column a sub-group (occupancy)
+        return d.launch(d.k.gemv_c8_bf16, .{ .x = @intCast((n + 127) / 128) }, .{
+            x, @as(i32, @intCast(k)), w, y, @as(i32, 1), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)),
+        });
     if (rows <= gemv_rows and k % 16 == 0 and std.c.getenv("Q4_NO_GEMV") == null)
         return d.launch(d.k.gemv_bf16, .{ .x = @intCast((n + 15) / 16) }, .{
             x, @as(i32, @intCast(k)), w, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)),
@@ -363,13 +465,21 @@ pub const MxW = struct { v: *anyopaque, s: *anyopaque };
 /// gemmBf16/gemmF16 over the widened plane (e4m3 x 2^e is exact in both), at half the bytes read.
 pub fn gemmMx(d: *Dev, x: *anyopaque, w: MxW, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize, x_f16: bool) !void {
     const args = .{ x, @as(i32, @intCast(k)), w.v, w.s, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)) };
-    if (rows <= gemv_rows and k % 16 == 0 and std.c.getenv("Q4_NO_GEMV") == null)
+    if (rows <= gemv_rows and k % 16 == 0 and std.c.getenv("Q4_NO_GEMV") == null) {
+        const f = gemv_force;
+        if (f.len > 0) return if (f[1] == '8')
+            d.launch(if (x_f16) d.k.gemv_mx_c8_f16 else d.k.gemv_mx_c8_bf16, .{ .x = @intCast((n + 127) / 128) }, args)
+        else if (f[1] == '4')
+            d.launch(if (x_f16) d.k.gemv_mx_c4_f16 else d.k.gemv_mx_c4_bf16, .{ .x = @intCast((n + 63) / 64) }, args)
+        else
+            d.launch(if (x_f16) d.k.gemv_mx_f16 else d.k.gemv_mx_bf16, .{ .x = @intCast((n + 15) / 16) }, args);
         return if (rows == 1 and std.c.getenv("Q4_MX_C8") == null) // Q4_MX_C8=0 (set): the 4-column kernel
             d.launch(if (x_f16) d.k.gemv_mx_c8_f16 else d.k.gemv_mx_c8_bf16, .{ .x = @intCast((n + 127) / 128) }, args)
         else if (rows <= 2 and std.c.getenv("Q4_MX_C1") == null)
             d.launch(if (x_f16) d.k.gemv_mx_c4_f16 else d.k.gemv_mx_c4_bf16, .{ .x = @intCast((n + 63) / 64) }, args)
         else
             d.launch(if (x_f16) d.k.gemv_mx_f16 else d.k.gemv_mx_bf16, .{ .x = @intCast((n + 15) / 16) }, args);
+    }
     try d.launch(if (x_f16) d.k.gemm_mx_f16 else d.k.gemm_mx_bf16, .{ .x = @intCast((n + 63) / 64), .y = @intCast((rows + 63) / 64) }, args);
 }
 
@@ -381,6 +491,10 @@ fn gemmTiled(d: *Dev, kern: ze.H, x: *anyopaque, w: *anyopaque, y: *anyopaque, r
 }
 
 pub fn gemmF16(d: *Dev, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize) !void {
+    if (rows == 1 and n >= 16384 and k % 16 == 0 and std.c.getenv("Q4_GEMV_C1") == null) // narrow outputs keep one column a sub-group (occupancy)
+        return d.launch(d.k.gemv_c8_f16, .{ .x = @intCast((n + 127) / 128) }, .{
+            x, @as(i32, @intCast(k)), w, y, @as(i32, 1), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)),
+        });
     if (rows <= gemv_rows and k % 16 == 0 and std.c.getenv("Q4_NO_GEMV") == null)
         return d.launch(d.k.gemv_f16, .{ .x = @intCast((n + 15) / 16) }, .{
             x, @as(i32, @intCast(k)), w, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)),

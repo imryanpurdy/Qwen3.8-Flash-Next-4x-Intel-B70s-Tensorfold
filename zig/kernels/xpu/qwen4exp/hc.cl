@@ -736,3 +736,85 @@ KERNEL(256) void gemv_bf16_c8(global const ushort *X, global const ushort *W, gl
     if (lane == 0 && n0 + c < N) Y[n0 + c] = s;
   }
 }
+
+// ---- hc_writeback_norm split for small row counts (a work-group a row was 10x under-filled at
+// decode): hc_wb_pss does one (row, column slice) - the writeback and that slice's per-stream sums,
+// the same reduces as hc_writeback_norm's slice c - and hc_wb_norm sums the ten slices in c order
+// (the same `all`), then normalizes its slice. HOUT is H in place, so hc_wb_norm reads the values the
+// writeback stored (bf16-exact). Same bits as hc_writeback_norm.
+KERNEL(256) void hc_wb_pss(global const ushort *H, global ushort *HOUT, global float *PSS,
+                           global const float *BR, global const ushort *INJ, int MODE) {
+  local float red[16][Q4_HC_S];
+  const int r = get_group_id(0), c = get_group_id(1), tid = get_local_id(0), sg = get_sub_group_id(), lane = get_sub_group_local_id();
+  const int d = c * 256 + tid;
+  const float br = MODE ? rbf(BR[(long)r * Q4_HC_D + d]) : 0.0f;
+#pragma unroll
+  for (int s = 0; s < Q4_HC_S; ++s) {
+    const long at = ((long)r * Q4_HC_S + s) * Q4_HC_D + d;
+    float v = bf2f(H[at]);
+    if (MODE) {
+      v = rbf(fma(br, bf2f(INJ[r * Q4_HC_S + s]), v));
+      HOUT[at] = f2bf(v);
+    }
+    const float ss = sub_group_reduce_add(v * v);
+    if (lane == 0) red[sg][s] = ss;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (tid < Q4_HC_S) {
+    float total = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 16; ++w) total += red[w][tid];
+    PSS[((long)r * Q4_HC_NC + c) * Q4_HC_S + tid] = total;
+  }
+}
+KERNEL(256) void hc_wb_norm(global const ushort *HOUT, global const float *PSS, global const float *SCALE,
+                            global ushort *NORMED, global float *RINV, float eps) {
+  const int r = get_group_id(0), c = get_group_id(1), tid = get_local_id(0);
+  float rinv[Q4_HC_S];
+#pragma unroll
+  for (int s = 0; s < Q4_HC_S; ++s) {
+    float all = 0.0f;
+#pragma unroll
+    for (int cc = 0; cc < Q4_HC_NC; ++cc) all += PSS[((long)r * Q4_HC_NC + cc) * Q4_HC_S + s];
+    rinv[s] = rsqrt(all / (float)Q4_HC_D + eps);
+  }
+  if (c == 0 && tid < Q4_HC_S) RINV[(long)r * Q4_HC_S + tid] = rinv[tid];
+#pragma unroll
+  for (int s = 0; s < Q4_HC_S; ++s) {
+    const int col = s * Q4_HC_D + c * 256 + tid;
+    const long at = ((long)r * Q4_HC_S + s) * Q4_HC_D + c * 256 + tid;
+    NORMED[at] = f2bf(bf2f(HOUT[at]) * rinv[s] * SCALE[col]);
+  }
+}
+
+// gemv_c8_*: gemv_* for one row (M == 1), eight output columns a sub-group: the same lane sums and
+// reduce per column (same bits), eight weight loads in flight a step.
+#define Q4_GEMV_C8(SFX, CVT)                                                                    \
+  KERNEL(256) void gemv_c8_##SFX(global const ushort *X, int ald, global const ushort *W,       \
+                                 global void *Y, int M, int N, int K, int out_mode, int yld) {  \
+    const int lane = get_sub_group_local_id();                                                 \
+    const int n0 = (get_group_id(0) * 16 + get_sub_group_id()) * 8;                            \
+    if (n0 >= N) return;                                                                       \
+    float4 acc[8];                                                                             \
+    _Pragma("unroll") for (int c = 0; c < 8; ++c) acc[c] = (float4)(0.0f);                     \
+    for (int k0 = lane * 16; k0 < K; k0 += 256) {                                              \
+      ushort16 wb[8];                                                                          \
+      _Pragma("unroll") for (int c = 0; c < 8; ++c) wb[c] = vload16(0, W + (long)min(n0 + c, N - 1) * K + k0); \
+      const float16 xf = CVT(vload16(0, X + k0));                                              \
+      _Pragma("unroll") for (int c = 0; c < 8; ++c) {                                          \
+        const float16 p = xf * CVT(wb[c]);                                                     \
+        acc[c] += (p.s0123 + p.s4567) + (p.s89ab + p.scdef);                                   \
+      }                                                                                        \
+    }                                                                                          \
+    _Pragma("unroll") for (int c = 0; c < 8; ++c) {                                            \
+      const float s = sub_group_reduce_add((acc[c].x + acc[c].y) + (acc[c].z + acc[c].w));     \
+      if (lane != 0 || n0 + c >= N) continue;                                                  \
+      const long at = n0 + c;                                                                  \
+      if (out_mode == 0) ((global float *)Y)[at] = s;                                          \
+      else if (out_mode == 1) ((global ushort *)Y)[at] = f2bf(s);                              \
+      else if (out_mode == 2) ((global half *)Y)[at] = convert_half_rte(s);                    \
+      else ((global float *)Y)[at] = rbf(s);                                                   \
+    }                                                                                          \
+  }
+Q4_GEMV_C8(bf16, Q4V_BF)
+Q4_GEMV_C8(f16, Q4V_F16)

@@ -3927,6 +3927,12 @@ fn forward(g: *Gen, ids: []const i32, rows: usize, pos0: usize, caps: ?*[NLY]Moe
             @as(f64, @floatFromInt(prof_total - prof_moe - prof_head)) / 1e6, @as(f64, @floatFromInt(prof_head)) / 1e6,
         });
     };
+    const kprof = rows == 1 and std.c.getenv("Q4_KPROF") != null;
+    if (kprof) try dv.kprofBegin(&g.tp.devs[0]);
+    defer if (kprof) {
+        for (&g.tp.devs) |*dd| dd.sync() catch {};
+        dv.kprofEnd(&g.tp.devs[0]) catch {};
+    };
     prof_moe = 0;
     prof_dense = 0;
     prof_attn = 0;

@@ -626,6 +626,23 @@ fn bwProbe() !void {
     const x = try d.alloc(8 * K * 2);
     const y = try d.alloc(8 * N * 4);
     const N1: usize = 16480; // one GDN in_proj, as a decode step launches it
+    // the out_proj shape (N 2560, K 4096, fp16 activations) through each column width
+    {
+        const Ko: usize = 4096;
+        const xo = try d.alloc(Ko * 2);
+        for (0..3) |pass| {
+            for ([_][:0]const u8{ "c8", "c4", "c1" }) |which| {
+                dv.gemv_force = which;
+                try d.sync();
+                const t0 = l1.nowNs();
+                for (0..36) |i| try dv.gemmMx(&d, xo, .{ .v = dv.off(w, i * 2560 * Ko), .s = dv.off(sc, i * 2560 * (Ko / 32)) }, y, 1, 2560, Ko, 0, 2560, true);
+                try d.sync();
+                const dt = @as(f64, @floatFromInt(l1.nowNs() - t0)) / 36e9;
+                if (pass > 0) std.debug.print("bw out_proj 2560x4096 {s}: {d:.1} us = {d:.0} GB/s\n", .{ which, dt * 1e6, 2560.0 * 4096.0 / dt / 1e9 });
+            }
+        }
+        dv.gemv_force = "";
+    }
     for (0..3) |pass| {
         inline for (.{ "gemv_mx 1 row, all 36 layers' rows in one launch", "gemv_mx 1 row, one layer's in_proj (16480x2560)" }, 0..) |name, v| {
             const n = if (v == 0) N else N1;
