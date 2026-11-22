@@ -586,6 +586,10 @@ pub fn main() !u8 {
         try bwProbe();
         return 0;
     }
+    if (std.mem.eql(u8, mode, "gen4")) {
+        try @import("qwen4exp_tp4.zig").runGen4();
+        return 0;
+    }
     if (std.mem.eql(u8, mode, "gen")) {
         try l1.runGen();
         return 0;

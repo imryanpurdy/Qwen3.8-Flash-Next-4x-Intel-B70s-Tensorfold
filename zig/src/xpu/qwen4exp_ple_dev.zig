@@ -96,6 +96,12 @@ pub const Ple = struct {
     lookups: u64 = 0,
     gscale: f32 = 1.0, // ngram_embedding.weight_scale_2
     last_h: *anyopaque = undefined, // the h plane the last launch modified in place
+    gather_ns: i64 = 0, // gatherHost's pread time, and its calls (all, and one-row ones)
+    gathers: u64 = 0,
+    gather1_ns: i64 = 0,
+    gathers1: u64 = 0,
+    ring: ?std.os.linux.IoUring = null,
+    no_ring: bool = false,
 
     /// `want` is honoured unless the resident alloc fails, in which case the table is streamed and
     /// `mode` says so.
@@ -258,6 +264,102 @@ pub const Ple = struct {
         try d.launch(p.k_conv, .{ .x = @intCast(rows), .y = @intCast(WIDE / 256) }, .{ tin, p.normed, p.w_conv, p.gated, p.branch, h, r32 });
         try d.launch(p.k_tail, .{ .x = @intCast(NT), .y = @intCast(WIDE / 256) }, .{ tin, p.normed, tout, r32 });
         try d.sync();
+        p.last_h = h;
+    }
+
+    /// The host half of a streamed block (TP4, and its recorded decode step): the rows' 16 table rows a
+    /// row pread into the pinned plane. No device work; appendBlock copies the plane up.
+    pub fn gatherHost(p: *Ple, ids: []const [HEADS]usize, rows: usize) !void {
+        if (p.mode != .stream) return error.PleNotStreamed;
+        const t0 = nowNs();
+        const n = rows * HEADS;
+        p.lookups += n;
+        const host: [*]u8 = @ptrCast(p.hstage);
+        // all 2 * n reads in flight at once through io_uring (one NVMe round trip, not 2n of them at
+        // queue depth 1: 32 uncached 90-B rows were ~2.4 ms a decode step); preads if the ring is unavailable
+        if (p.ring == null and !p.no_ring) {
+            if (std.os.linux.IoUring.init(256, 0)) |rg| {
+                p.ring = rg;
+            } else |_| p.no_ring = true;
+        }
+        if (p.ring) |*rg| {
+            var i: usize = 0;
+            while (i < 2 * n) {
+                const batch = @min(2 * n - i, 256);
+                for (i..i + batch) |j| {
+                    const e = j / 2;
+                    const row = ids[e / HEADS][e % HEADS];
+                    const sh = p.shards[row / ref.shard_rows];
+                    const lr = row % ref.shard_rows;
+                    const at = e * ROW_BYTES;
+                    if (j % 2 == 0) {
+                        _ = try rg.read(j, sh.fd, .{ .buffer = host[at..][0..80] }, sh.woff + lr * 80);
+                    } else _ = try rg.read(j, sh.fd, .{ .buffer = host[at + 80 ..][0..10] }, sh.soff + lr * 10);
+                }
+                _ = try rg.submit_and_wait(@intCast(batch));
+                var got: usize = 0;
+                var cqes: [256]std.os.linux.io_uring_cqe = undefined;
+                while (got < batch) {
+                    const c = try rg.copy_cqes(cqes[0 .. batch - got], @intCast(batch - got));
+                    for (cqes[0..c]) |cq| {
+                        const j: usize = @intCast(cq.user_data);
+                        const want: i32 = if (j % 2 == 0) 80 else 10;
+                        if (cq.res != want) {
+                            // a short or failed read: redo that one synchronously
+                            const e = j / 2;
+                            const row = ids[e / HEADS][e % HEADS];
+                            const sh = p.shards[row / ref.shard_rows];
+                            const lr = row % ref.shard_rows;
+                            const at = e * ROW_BYTES;
+                            if (j % 2 == 0) try preadExact(sh.fd, host[at..][0..80], sh.woff + lr * 80) else try preadExact(sh.fd, host[at + 80 ..][0..10], sh.soff + lr * 10);
+                        }
+                    }
+                    got += c;
+                }
+                i += batch;
+            }
+        } else {
+            for (0..rows) |r| {
+                for (0..HEADS) |h| {
+                    const row = ids[r][h];
+                    const sh = p.shards[row / ref.shard_rows];
+                    const lr = row % ref.shard_rows;
+                    const at = (r * HEADS + h) * ROW_BYTES;
+                    try preadExact(sh.fd, host[at..][0..80], sh.woff + lr * 80);
+                    try preadExact(sh.fd, host[at + 80 ..][0..10], sh.soff + lr * 10);
+                }
+            }
+        }
+        const dt = nowNs() - t0;
+        p.gather_ns += dt;
+        p.gathers += 1;
+        if (rows == 1) {
+            p.gather1_ns += dt;
+            p.gathers1 += 1;
+        }
+    }
+
+    /// The device half on d0's current list, with no host sync (so it can be recorded): the pinned plane
+    /// up, the block on h in place, then the 9-row window advanced by a copy (tail <- tail_next) instead
+    /// of run's pointer swap, which keeps every pointer fixed. Same kernels, same bits.
+    pub fn appendBlock(p: *Ple, rows: usize, h: *anyopaque) !void {
+        const d = p.d0;
+        const n = rows * HEADS;
+        try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, p.stage, p.hstage, n * ROW_BYTES, null, 0, null));
+        const nvals: u32 = @intCast(rows * WIDE);
+        const nemb: u32 = @intCast(rows * D);
+        const r32: i32 = @intCast(rows);
+        try d.launch(p.k_embed, .{ .x = (nemb + 255) / 256 }, .{ p.stage, p.embed, r32, p.gscale });
+        try dv.gemmBf16(d, p.embed, p.w_key, p.key_raw, rows, WIDE, D, 1, WIDE);
+        try dv.gemmBf16(d, p.embed, p.w_val, p.value, rows, D, D, 1, D);
+        try d.launch(p.k_norm, .{ .x = @intCast(rows * S) }, .{ h, p.w_nq, p.query, ref.EPS });
+        try d.launch(p.k_norm, .{ .x = @intCast(rows * S) }, .{ p.key_raw, p.w_nk, p.key, ref.EPS });
+        try d.launch(p.k_dot, .{ .x = @intCast(rows * S) }, .{ p.key, p.query, p.gate });
+        try d.launch(p.k_gated, .{ .x = (nvals + 255) / 256 }, .{ p.gate, p.value, p.gated, r32 });
+        try d.launch(p.k_norm, .{ .x = @intCast(rows * S) }, .{ p.gated, p.w_nc, p.normed, ref.EPS });
+        try d.launch(p.k_conv, .{ .x = @intCast(rows), .y = @intCast(WIDE / 256) }, .{ p.tail, p.normed, p.w_conv, p.gated, p.branch, h, r32 });
+        try d.launch(p.k_tail, .{ .x = @intCast(NT), .y = @intCast(WIDE / 256) }, .{ p.tail, p.normed, p.tail_next, r32 });
+        try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, p.tail, p.tail_next, NT * WIDE * 2, null, 0, null));
         p.last_h = h;
     }
 

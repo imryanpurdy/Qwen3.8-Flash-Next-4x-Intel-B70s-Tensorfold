@@ -889,6 +889,35 @@ KERNEL(256) void ar_sum4(global const float *P0, global const float *P1, global 
   if (i >= n) return;
   OUT[i] = ((P0[i] + P1[i]) + P2[i]) + P3[i];
 }
+// ar_sum4r: the same sum rounded once to bf16, held as f32: the branch plane's convention (out_mode 3,
+// fn_moe_final), applied to the whole sum rather than to each card's partial.
+KERNEL(256) void ar_sum4r(global const float *P0, global const float *P1, global const float *P2, global const float *P3,
+                          global float *OUT, int n) {
+  const int i = get_global_id(0);
+  if (i >= n) return;
+  OUT[i] = rbf(((P0[i] + P1[i]) + P2[i]) + P3[i]);
+}
+// moe_fold: this card's MoE partial in place, PART = fma(wsh, SH, PART), with wsh the shared slot's gate
+// (WTS[row * slots + topk]); the gate scales the card's shared-expert slice before the cards are summed.
+KERNEL(256) void moe_fold(global float *PART, global const float *SH, global const float *WTS, int n, int slots, int topk) {
+  const int row = get_group_id(1);
+  const int c = get_global_id(0);
+  if (c >= n) return;
+  const long i = (long)row * n + c;
+  PART[i] = fma(WTS[row * slots + topk], SH[i], PART[i]);
+}
+// embed_gather4: row t of OUT = the embedding row of IDS[t], read from whichever card holds its quarter of
+// the vocab (E0..E3, PER rows each, through the peer mapping).
+KERNEL(256) void embed_gather4(global const int *IDS, global const ushort *E0, global const ushort *E1, global const ushort *E2,
+                               global const ushort *E3, int per, global ushort *OUT, int d) {
+  const int t = get_group_id(1);
+  const int c = get_global_id(0);
+  if (c >= d) return;
+  const int id = IDS[t];
+  const int q = id / per;
+  global const ushort *E = q == 0 ? E0 : q == 1 ? E1 : q == 2 ? E2 : E3;
+  OUT[(long)t * d + c] = E[(long)(id - q * per) * d + c];
+}
 // ar_step (probe only): the next round's partial from this round's sum, so the rounds depend on each other.
 KERNEL(256) void ar_step(global const float *IN, global float *PART, float r, int n) {
   const int i = get_global_id(0);

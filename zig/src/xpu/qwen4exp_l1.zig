@@ -23,25 +23,25 @@ pub const TMAX: usize = 1024;
 pub const D: usize = 2560;
 pub const WIDE: usize = 10240;
 pub const VOCAB: usize = 248320;
-const NE: usize = 512;
+pub const NE: usize = 512;
 const NL: usize = 8; // expert matrices the fixture materialises; picks >= NL use the shared expert
-const NEP: usize = 576;
-const TOPK: usize = 10;
-const SLOTS: usize = 11;
-const HID: usize = 2560;
-const MOE: usize = 640;
-const GDN_IN: usize = 16640;
+pub const NEP: usize = 576;
+pub const TOPK: usize = 10;
+pub const SLOTS: usize = 11;
+pub const HID: usize = 2560;
+pub const MOE: usize = 640;
+pub const GDN_IN: usize = 16640;
 /// The real projection width: qkv conv | z | a | b. GDN_IN pads it to 16640 for the gdn_pre grid,
 /// and the packed weight plane only has this many rows — projecting GDN_IN rows read 160 rows past
 /// the end of the plane, which is what reset the xe engine on the last column chunk.
-const GDN_W: usize = NCONV + VD + 2 * GV;
+pub const GDN_W: usize = NCONV + VD + 2 * GV;
 pub const NCONV: usize = 10240;
-const VD: usize = 6144;
+pub const VD: usize = 6144;
 const GA: usize = 16384;
 const GB: usize = 16432;
-const GK: usize = 16;
+pub const GK: usize = 16;
 pub const GV: usize = 48;
-const CK: usize = 64;
+pub const CK: usize = 64;
 const EPS: f64 = 1e-6;
 const LOW: usize = 320;
 const NDN: usize = 324;
@@ -55,18 +55,18 @@ const NG: usize = 2 * NLY + 1; // chain groups: attn-HC and mlp-HC per layer, th
 /// Key positions a slice of attn_decode covers (decode_q4's -DQ27_SPLIT) and the KV planes' length:
 /// a row at position p reads ceil((p + 1) / SPLIT_ATTN) slices, so ns_attn must cover ctx_len.
 /// (NS_ATTN used to be 2 with 32-key slices: every row read at most its first 64 keys.)
-const SPLIT_ATTN: usize = 256;
-var ctx_len: usize = 4096;
-var ns_attn: usize = 4096 / SPLIT_ATTN;
+pub const SPLIT_ATTN: usize = 256;
+pub var ctx_len: usize = 4096;
+pub var ns_attn: usize = 4096 / SPLIT_ATTN;
 pub fn setContext(n: usize) void {
     ctx_len = std.mem.alignForward(usize, @max(n, SPLIT_ATTN), SPLIT_ATTN);
     ns_attn = ctx_len / SPLIT_ATTN;
 }
 const CTX: usize = 4096; // the fixtures' own planes (64-row checks)
 const NS_ATTN: usize = CTX / SPLIT_ATTN; // the fixtures' slices over their CTX planes
-const AQW: usize = 12288; // q_proj rows: 24 heads x (256 q | 256 gate)
-const OD: usize = 6144; // attention output width: 24 heads x 256
-const ATT_IN: usize = AQW + 2 * 512; // 13312: (q|gate) a head, then k (2 heads), then v (2 heads)
+pub const AQW: usize = 12288; // q_proj rows: 24 heads x (256 q | 256 gate)
+pub const OD: usize = 6144; // attention output width: 24 heads x 256
+pub const ATT_IN: usize = AQW + 2 * 512; // 13312: (q|gate) a head, then k (2 heads), then v (2 heads)
 const GQA: usize = 12;
 
 pub fn isAttnLayer(li: usize) bool {
@@ -634,16 +634,16 @@ fn projLog(tag: []const u8, n: usize, k: usize, rows: usize, out_bytes: usize, t
     std.debug.print("  proj {s:<7} {d}x{d}x{d}  {d:.0} us  {d:.1} GB/s\n", .{ tag, rows, n, k, us, bytes / ns });
 }
 
-fn nm(comptime suffix: []const u8, layer: usize) ![]u8 {
+pub fn nm(comptime suffix: []const u8, layer: usize) ![]u8 {
     return std.fmt.allocPrint(gpa, "model.language_model.layers.{d}.{s}", .{ layer, suffix });
 }
 fn nme(layer: usize, e: usize, comptime suffix: []const u8) ![]u8 {
     return std.fmt.allocPrint(gpa, "model.language_model.layers.{d}.mlp.experts.{d}.{s}", .{ layer, e, suffix });
 }
 
-const HcHost = struct { down: []u16, up: []u16, inject: []u16, norm: []f32 };
+pub const HcHost = struct { down: []u16, up: []u16, inject: []u16, norm: []f32 };
 
-fn loadHc(c: *ck.Ck, name: []const u8, inject: bool) !HcHost {
+pub fn loadHc(c: *ck.Ck, name: []const u8, inject: bool) !HcHost {
     const w: HcHost = .{
         .down = try c.bf16(try std.fmt.allocPrint(gpa, "{s}.input_mix_weight_down.weight", .{name})),
         .up = try c.bf16(try std.fmt.allocPrint(gpa, "{s}.input_mix_weight_up.weight", .{name})),
@@ -663,7 +663,7 @@ fn loadHc(c: *ck.Ck, name: []const u8, inject: bool) !HcHost {
     return w;
 }
 
-fn uploadHc(d: *dv.Dev, w: HcHost) !dv.HcW {
+pub fn uploadHc(d: *dv.Dev, w: HcHost) !dv.HcW {
     const st = try gpa.alloc(u16, NDN * WIDE);
     defer gpa.free(st);
     @memcpy(st[0 .. LOW * WIDE], w.down);
@@ -767,7 +767,7 @@ fn uploadMx(c: *ck.Ck, d: *dv.Dev, name: []const u8, n: usize, k: usize) !dv.MxW
 /// The decode in mx16 is exact only where the scale term is a finite normal f32 power of two:
 /// e8m0 s in 1..246 (2^(s-127) * 2^8 stays below the f32 maximum), and an s = 0 block (read as 0)
 /// holds no nonzero code. Refuse a checkpoint that breaks either instead of serving it inexactly.
-fn checkMx(v: []const u8, sc: []const u8, k: usize) !void {
+pub fn checkMx(v: []const u8, sc: []const u8, k: usize) !void {
     for (sc, 0..) |s, b| {
         if (s >= 247) return error.MxScaleOverflow;
         if (s == 0) for (v[b * 32 ..][0..32]) |x| if (x & 0x7F != 0) return error.MxZeroScaleBlock;
@@ -1143,7 +1143,7 @@ fn devAttn(d: *dv.Dev, aa: dv.AttnA, mix: *anyopaque, l: *const Layer, br: *anyo
 }
 
 const MoeKernels = struct { log: ze.H, top: ze.H, plan: ze.H, gemm: ze.H, swi: ze.H };
-const MoeBuf = struct {
+pub const MoeBuf = struct {
     logits: *anyopaque,
     pick: *anyopaque,
     pick10: *anyopaque,
@@ -1164,7 +1164,7 @@ const MoeBuf = struct {
     br: *anyopaque,
 };
 
-fn moeAlloc(d: *dv.Dev, rows: usize, branch: *anyopaque) !MoeBuf {
+pub fn moeAlloc(d: *dv.Dev, rows: usize, branch: *anyopaque) !MoeBuf {
     const pairs = rows * TOPK;
     return .{
         .logits = try d.alloc(rows * NEP * 4),
@@ -1292,12 +1292,12 @@ fn devMoe(d: *dv.Dev, mb: *const MoeBuf, l: *const Layer, ks: MoeKernels, rows: 
     try dv.moeCombine(d, mb.ey, mb.wts, mb.br, rows, SLOTS);
 }
 
-fn readF32(d: *dv.Dev, p: *anyopaque, n: usize) ![]f32 {
+pub fn readF32(d: *dv.Dev, p: *anyopaque, n: usize) ![]f32 {
     const out = try gpa.alloc(f32, n);
     try d.read(p, std.mem.sliceAsBytes(out));
     return out;
 }
-fn readBf16Raw(d: *dv.Dev, p: *anyopaque, n: usize) ![]u16 {
+pub fn readBf16Raw(d: *dv.Dev, p: *anyopaque, n: usize) ![]u16 {
     const out = try gpa.alloc(u16, n);
     try d.read(p, std.mem.sliceAsBytes(out));
     return out;
@@ -2630,8 +2630,8 @@ pub fn run() !void {
 
 pub const NL512: usize = 48;
 const PACK_DIR = "/models/fn-s34-pack";
-const MODEL = "/data/hf/Qwen3.8-Flash-Next-FP4-Local";
-const VOCAB_PER: usize = VOCAB / 4; // 62080
+pub const MODEL = "/data/hf/Qwen3.8-Flash-Next-FP4-Local";
+pub const VOCAB_PER: usize = VOCAB / 4; // 62080
 
 pub const Rec = extern struct {
     blocks_off: u64,
@@ -2671,7 +2671,7 @@ fn preadAll(fd: c_int, bytes: []u8, off: u64) !void {
     }
 }
 
-fn readWhole(path: []const u8) ![]u8 {
+pub fn readWhole(path: []const u8) ![]u8 {
     const fd = try openR(path);
     defer _ = std.c.close(fd);
     const end = std.c.lseek(fd, 0, std.c.SEEK.END);
@@ -2684,7 +2684,7 @@ fn readWhole(path: []const u8) ![]u8 {
 
 // ---------------------------------------------------------------- the resident expert store
 
-const RankStore = struct {
+pub const RankStore = struct {
     base: *anyopaque,
     recs: [NL512 * 3]Rec,
     bytes: u64,
@@ -2718,7 +2718,7 @@ fn loadRankStore(d: *dv.Dev, r: usize) !RankStore {
     return store;
 }
 
-const ExpMat = struct {
+pub const ExpMat = struct {
     w: *anyopaque,
     bases: *anyopaque,
     abs_rows: *anyopaque,
@@ -2728,7 +2728,7 @@ const ExpMat = struct {
     k: usize,
 };
 
-fn viewOf(store: *const RankStore, layer: usize, m: usize) ExpMat {
+pub fn viewOf(store: *const RankStore, layer: usize, m: usize) ExpMat {
     const rec = store.recs[layer * 3 + m];
     const n = if (m == 2) HID else MOE;
     const k = if (m == 2) MOE else HID;
@@ -2743,7 +2743,7 @@ fn viewOf(store: *const RankStore, layer: usize, m: usize) ExpMat {
     };
 }
 
-fn launchExpert(d: *dv.Dev, k: ze.H, p: *const ExpMat, xdev: *anyopaque, x_stride: u32, members: *anyopaque,
+pub fn launchExpert(d: *dv.Dev, k: ze.H, p: *const ExpMat, xdev: *anyopaque, x_stride: u32, members: *anyopaque,
     items: *anyopaque, out_base: *anyopaque, out: *anyopaque, dlut: *anyopaque, item_count: u32) !void {
     const sgw: u32 = 8;
     const wgs: u32 = @intCast((p.n / 16 + sgw - 1) / sgw);
@@ -2835,11 +2835,11 @@ fn planGlobal512(picks: []const Pick, rank: usize, rows: usize) !Plan512 {
     return p;
 }
 
-const NLOC512: usize = NE / 4; // 128 a rank
+pub const NLOC512: usize = NE / 4; // 128 a rank
 
 // ---------------------------------------------------------------- the TP4 round on four cards
 
-const TP512 = struct {
+pub const TP512 = struct {
     devs: [4]dv.Dev,
     stores: [4]RankStore,
     kern: [4]ze.H,
@@ -2856,7 +2856,7 @@ const TP512 = struct {
     slotd: [4]*anyopaque,
     xb: *anyopaque, // rank 0: bf16 mixed plane, the shared expert's A operand
 
-    fn init(maxrows: usize) !TP512 {
+    pub fn init(maxrows: usize) !TP512 {
         var tp: TP512 = undefined;
         try dv.Dev.openPeers(4, tp.devs[0..]);
         const plane = maxrows * TOPK;
@@ -3036,7 +3036,7 @@ fn round512(tp: *TP512, c: *ck.Ck, layer: usize, l: *const Layer, mb: *const Moe
 }
 
 /// The device-resident round's per-rank planes and kernels (see round512d).
-const DevRound = struct {
+pub const DevRound = struct {
     swi16: [4]ze.H,
     part_k: [4]ze.H,
     part: [4]*anyopaque, // f32 [T][HID]: each rank's own slots' weighted sum
@@ -3060,7 +3060,7 @@ const DevRound = struct {
     ev0: [NLY]ze.H, // a layer's router done on rank 0 (x16, picks, weights ready)
     evr: [NLY][4]ze.H, // a layer's partial from rank 1..3 landed on rank 0
 
-    fn init(tp: *TP512, maxrows: usize) !DevRound {
+    pub fn init(tp: *TP512, maxrows: usize) !DevRound {
         var r: DevRound = undefined;
         const plane = maxrows * TOPK;
         for (0..4) |k| {
@@ -3295,7 +3295,7 @@ fn round512d(tp: *TP512, dr: *const DevRound, layer: usize, l: *const Layer, mb:
 
 // ---------------------------------------------------------------- the sharded vocab planes
 
-const VocabShard = struct {
+pub const VocabShard = struct {
     emb: [4]*anyopaque,
     lm: [4]*anyopaque,
     bytes: u64,
@@ -3307,7 +3307,7 @@ const VocabShard = struct {
     }
 };
 
-fn uploadVocabShards(c: *ck.Ck, devs: *[4]dv.Dev) !VocabShard {
+pub fn uploadVocabShards(c: *ck.Ck, devs: *[4]dv.Dev) !VocabShard {
     var vs: VocabShard = .{ .emb = undefined, .lm = undefined, .bytes = 0 };
     const per = VOCAB_PER;
     for (0..4) |r| {
@@ -3453,7 +3453,7 @@ pub const Qsa = struct {
     k_scores: ze.H = null,
     k_select: ze.H = null,
 
-    fn init(d: *dv.Dev) !Qsa {
+    pub fn init(d: *dv.Dev) !Qsa {
         var q: Qsa = .{};
         if (std.c.getenv("TF_QSA")) |v| q.on = !std.mem.eql(u8, std.mem.span(v), "0");
         q.maxblocks = ctx_len / 4;
@@ -3482,25 +3482,41 @@ pub const Qsa = struct {
     /// blocks) scores and selections. Returns whether attention reads the selections.
     fn run(q: *const Qsa, d: *dv.Dev, li: usize, l: *const Layer, mix: *anyopaque, invf: *anyopaque, rows: usize, pos0: usize) !bool {
         try denseMm(d, mix, l.m_iqk.?, l.d_iqk, q.ip, rows, 640, D, 1, 640, false);
+        return q.runAfterProj(d, li, l.d_gq orelse return error.NotLoaded, l.d_gk orelse return error.NotLoaded, invf, rows, pos0, null);
+    }
+
+    /// From the projection (q.ip) on: TP4 (qwen4exp_tp4) runs the projection itself, on every card.
+    /// `pos` (TP4's recorded decode step): the rows' positions as the device plane holds them. With it every
+    /// launch is position-free (keys at POS, the completed block found on the card, scores over a fixed
+    /// grid, selections always written: SPR = 0 for a dense row), and the result is always true.
+    pub fn runAfterProj(q: *const Qsa, d: *dv.Dev, li: usize, gq: *anyopaque, gk: *anyopaque, invf: *anyopaque, rows: usize, pos0: usize, pos: ?*anyopaque) !bool {
+        const ikc = q.ikc[li] orelse return error.NotLoaded;
+        const pooled = q.pooled[li] orelse return error.NotLoaded;
         const p0: i32 = @intCast(pos0);
-        try d.launch(q.k_iq, .{ .x = @intCast(rows * 4) }, .{ q.ip, l.d_gq.?, invf, q.iq, p0 });
-        try d.launch(q.k_ikc, .{ .x = @intCast((rows * 128 + 255) / 256) }, .{ q.ip, dv.off(q.ikc[li].?, pos0 * 128 * 2), @as(i32, @intCast(rows)) });
+        const np: ?*anyopaque = null;
+        try d.launch(q.k_iq, .{ .x = @intCast(rows * 4) }, .{ q.ip, gq, invf, q.iq, p0, pos });
+        try d.launch(q.k_ikc, .{ .x = @intCast((rows * 128 + 255) / 256) }, .{ q.ip, if (pos != null) ikc else dv.off(ikc, pos0 * 128 * 2), @as(i32, @intCast(rows)), pos });
         const b0 = pos0 / 4;
         const b1 = (pos0 + rows) / 4;
-        if (b1 > b0) try d.launch(q.k_pool, .{ .x = @intCast(b1 - b0) }, .{
-            dv.off(q.ikc[li].?, b0 * 4 * 128 * 2), l.d_gk.?, invf, dv.off(q.pooled[li].?, b0 * 128 * 2), @as(i32, @intCast(b0 * 4)),
+        if (pos != null and rows == 1) {
+            try d.launch(q.k_pool, .{ .x = 1 }, .{ ikc, gk, invf, pooled, @as(i32, 0), pos });
+        } else if (b1 > b0) try d.launch(q.k_pool, .{ .x = @intCast(b1 - b0) }, .{
+            dv.off(ikc, b0 * 4 * 128 * 2), gk, invf, dv.off(pooled, b0 * 128 * 2), @as(i32, @intCast(b0 * 4)), np,
         });
-        if (!q.on or b1 <= QSA_TOP) return false;
+        if (!q.on) return false;
+        if (pos == null and b1 <= QSA_TOP) return false;
         var r0: usize = 0;
         while (r0 < rows) : (r0 += T) {
             const n = @min(T, rows - r0);
             const p: i32 = @intCast(pos0 + r0);
             const blocks = (pos0 + r0 + n) / 4;
-            try d.launch(q.k_scores, .{ .x = @intCast(n), .y = @intCast((blocks + 7) / 8) }, .{
-                dv.off(q.iq, r0 * 4 * 128 * 2), q.pooled[li].?, q.sc, @as(i32, @intCast(q.maxblocks)), p,
+            const ys: usize = if (pos != null) @min(256, (q.maxblocks + 7) / 8) else (blocks + 7) / 8;
+            const po: ?*anyopaque = if (pos) |x| dv.off(x, r0 * 4) else null;
+            try d.launch(q.k_scores, .{ .x = @intCast(n), .y = @intCast(ys) }, .{
+                dv.off(q.iq, r0 * 4 * 128 * 2), pooled, q.sc, @as(i32, @intCast(q.maxblocks)), p, po,
             });
             try d.launch(q.k_select, .{ .x = @intCast(n) }, .{
-                q.sc, dv.off(q.ids, r0 * QSA_IDW * 4), dv.off(q.nkr, r0 * 4), dv.off(q.spr, r0 * 4), @as(i32, @intCast(q.maxblocks)), p,
+                q.sc, dv.off(q.ids, r0 * QSA_IDW * 4), dv.off(q.nkr, r0 * 4), dv.off(q.spr, r0 * 4), @as(i32, @intCast(q.maxblocks)), p, po,
             });
         }
         if (li == 3) if (std.c.getenv("Q4_QSA_DUMP")) |e| q.dump(d, li, std.mem.span(e), rows, pos0);
@@ -3800,7 +3816,7 @@ fn pleAdvance(g: *Gen, ids: []const i32, rows: usize) void {
     }
 }
 
-fn dumpFile(path: []const u8, bytes: []const u8) void {
+pub fn dumpFile(path: []const u8, bytes: []const u8) void {
     const z = gpa.allocSentinel(u8, path.len, 0) catch return;
     defer gpa.free(z);
     @memcpy(z[0..path.len], path);
@@ -4179,7 +4195,7 @@ fn logitStats(tag: []const u8, log: []const f32) void {
 }
 
 /// The live pid in flash-prod.sh's pidfile, if any.
-fn serverPid() ?i32 {
+pub fn serverPid() ?i32 {
     const fd = std.c.open(std.c.getenv("Q4_SERVER_PIDFILE") orelse return null, .{});
     if (fd < 0) return null;
     defer _ = std.c.close(fd);
@@ -4349,6 +4365,17 @@ pub fn runGen() !void {
         prompt_buf[0] = std.mem.span(v);
         prompts = prompt_buf[0..1];
     }
+    if (std.c.getenv("Q4_GEN_PROMPT_FILE")) |v| {
+        prompt_buf[0] = try readWhole(std.mem.span(v));
+        prompts = prompt_buf[0..1];
+    }
+    // Q4_GEN_LOGDUMP: the prompt's last row's logits, then every step's, f32 [VOCAB] each (the fidelity
+    // runs against tools/fn_ref/fn_ref2.py --logits-out); Q4_GEN_IDS_OUT: the generated ids as JSON
+    const tp4m = @import("qwen4exp_tp4.zig");
+    const logdump: ?std.c.fd_t = if (std.c.getenv("Q4_GEN_LOGDUMP")) |v| try tp4m.openOut(std.mem.span(v)) else null;
+    defer if (logdump) |fd| {
+        _ = std.c.close(fd);
+    };
     // Q4_PAD_TO=n left-pads the prompt with " " (id 220) so the prefill reaches n rows and takes the
     // chunk path (rows % CK == 0) instead of the rows<64 step path - the A/B for the text defect.
     var pad_to: usize = 0;
@@ -4418,15 +4445,33 @@ pub fn runGen() !void {
         }
         var steps: usize = 0;
         var dec_ns: i64 = 0;
+        var cur: []f32 = pl;
+        var cur_owned = false;
         while (steps < ngen) : (steps += 1) {
+            if (logdump) |fd| try tp4m.writeAll(fd, std.mem.sliceAsBytes(cur[0..VOCAB]));
             try out.append(gpa, next);
-            if (next == 248046 or next == 248044) break;
+            if (logdump == null and (next == 248046 or next == 248044)) break;
+            if (steps + 1 == ngen) break;
             ids32[0] = @intCast(next);
             const t1 = nowNs();
             const l1r = try forward(&g, ids32[0..1], 1, nrows + steps, null);
             dec_ns += nowNs() - t1;
-            defer gpa.free(l1r);
+            if (cur_owned) gpa.free(cur);
+            cur = l1r;
+            cur_owned = true;
             next = argmaxRow(l1r, 0, VOCAB);
+        }
+        if (cur_owned) gpa.free(cur);
+        if (std.c.getenv("Q4_GEN_IDS_OUT")) |v| {
+            var js = std.ArrayList(u8).empty;
+            defer js.deinit(gpa);
+            try js.append(gpa, '[');
+            for (out.items[pids.len..], 0..) |id, i| {
+                if (i > 0) try js.appendSlice(gpa, ", ");
+                try js.print(gpa, "{d}", .{id});
+            }
+            try js.append(gpa, ']');
+            dumpFile(std.mem.span(v), js.items);
         }
         std.debug.print("gen: generated ids {any}\n", .{out.items[pids.len..]});
         const txt = try tok.decode(gpa, out.items, false);

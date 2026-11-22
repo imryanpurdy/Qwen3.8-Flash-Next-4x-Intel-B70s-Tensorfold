@@ -355,6 +355,22 @@ kernel void fn_moe_partial(__global const float *ey, __global const uint *rs, __
   }
 }
 
+// fn_moe_partial with one output a work-item, grid (rows, n / 128): the same fma chain a column, so the
+// same bits, but 20 work-groups a decode row instead of one walking all 2560 columns.
+__attribute__((reqd_work_group_size(128, 1, 1)))
+kernel void fn_moe_partial_w(__global const float *ey, __global const uint *rs, __global const float *rw,
+                             __global float *part, uint n, uint topk) {
+  const uint row = get_group_id(0);
+  const uint c = get_group_id(1) * 128u + get_local_id(0);
+  if (c >= n) return;
+  float acc = 0.0f;
+  for (uint kk = 0; kk < topk; kk++) {
+    const uint s = rs[row * topk + kk];
+    if (s != 0xffffffffu) acc = fma(rw[row * topk + kk], ey[(ulong)s * n + c], acc);
+  }
+  part[(ulong)row * n + c] = acc;
+}
+
 // br[row][c] = bf16-rounded (p0 + p1 + p2 + p3 + wsh * sh) as f32, the branch plane
 // hc_writeback_norm reads. wsh is the shared slot's gate (wts[row * slots + topk]).
 __attribute__((reqd_work_group_size(128, 1, 1)))

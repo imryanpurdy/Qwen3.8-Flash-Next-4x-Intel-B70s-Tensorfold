@@ -73,7 +73,11 @@ pub const Kernels = struct {
     attn_decode: ze.H = null,
     attn_merge: ze.H = null,
     attn_prep27: ze.H = null,
+    gdn_step: ze.H = null,
 };
+
+/// Set before Dev.openPeers: every card loads the TP4 glue/decode images (qwen4exp_tp4).
+pub var tp4_images = false;
 
 pub const Dev = struct {
     g: ze.Gpu,
@@ -109,9 +113,10 @@ pub const Dev = struct {
     fn setup(d: *Dev) !void {
         d.list = try d.g.immediate(0, 0);
         const mhc = try d.g.module(&img.hc);
-        const mglue = try d.g.module(&img.glue);
+        // TP4 (qwen4exp_tp4): the shape-compiled GDN/attention kernels at a card's slice
+        const mglue = try d.g.module(if (tp4_images) &img.glue_tp4 else &img.glue);
         const mgdn = try d.g.module(&img.gdn);
-        const mdec = try d.g.module(&img.decode);
+        const mdec = try d.g.module(if (tp4_images) &img.decode_tp4 else &img.decode);
         const m27 = try d.g.module(&img.glue27);
         d.k = .{
             .hc_writeback_norm = try d.kern(mhc, "hc_writeback_norm", 256),
@@ -159,6 +164,7 @@ pub const Dev = struct {
             .attn_decode = try d.kern(mdec, "attn_decode", 16),
             .attn_merge = try d.kern(mdec, "attn_merge", 16),
             .attn_prep27 = try d.kern(m27, "attn_prep", 256),
+            .gdn_step = try d.kern(mdec, "gdn_step", 16),
         };
         for ([_]ze.H{ d.k.attn_prep, d.k.attn_decode, d.k.gdn_pre }) |k| try d.g.indirect(k);
     }
@@ -328,7 +334,7 @@ pub fn kprofEnd(d: *Dev) !void {
         }
     }.lt);
     std.debug.print("kprof card 0: {d} kernels, busy {d:.2} ms, span {d:.2} ms\n", .{ n, busy * 1e3, @as(f64, @floatFromInt(last -% first)) / res * 1e3 });
-    for (agg[0..@min(na, 24)]) |a| std.debug.print("  {s:<28} {d:>5} x  {d:>7.3} ms  ({d:.1} us each)\n", .{ kernelName(a.k), a.c, a.t * 1e3, a.t * 1e6 / @as(f64, @floatFromInt(a.c)) });
+    for (agg[0..@min(na, 40)]) |a| std.debug.print("  {s:<28} {d:>5} x  {d:>7.3} ms  ({d:.1} us each)\n", .{ kernelName(a.k), a.c, a.t * 1e3, a.t * 1e6 / @as(f64, @floatFromInt(a.c)) });
 }
 
 pub fn off(p: *anyopaque, bytes: usize) *anyopaque {

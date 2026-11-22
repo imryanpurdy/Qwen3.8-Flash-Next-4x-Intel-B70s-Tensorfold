@@ -130,31 +130,47 @@ static inline void attn_slices(global const ushort *Q, global const ushort *KC, 
     m[a] = -INFINITY;
     l[a] = 0.0f;
   }
-  for (int j = j0; j < j1; j++) {
+  // Software-pipelined: key j + 1's K and V rows are loaded while key j is scored and accumulated, so the
+  // loop waits on memory once a key instead of twice (K, then V). The arithmetic and its order are unchanged.
 #ifdef Q27_QSA
-    const long kr = sparse ? (long)IDS[(long)t * QSA_IDW + j] : (j < base ? j : base + ANC(t, j - base) - wf);
+#define KROW(j) (sparse ? (long)IDS[(long)t * QSA_IDW + (j)] : ((j) < base ? (j) : base + ANC(t, (j) - base) - wf))
 #else
-    const long kr = j < base ? j : base + ANC(t, j - base) - wf; // cache row of key j
+#define KROW(j) ((j) < base ? (j) : base + ANC(t, (j) - base) - wf) // cache row of key j
 #endif
-    float kv[16];
-    if (cap) {
-      const global char *k8 = (const global char *)KC + (kr * Q27_AKV + hk) * 256;
-      const float ks = ((const global float *)((const global char *)KC + (long)cap * Q27_KVROW))[kr * Q27_AKV + hk];
-      for (int i = 0; i < 16; i++) kv[i] = (float)k8[i * 16 + lane] * ks;
-    } else
-      for (int i = 0; i < 16; i++) kv[i] = bf2f(KC[(kr * Q27_AKV + hk) * 256 + i * 16 + lane]);
+#define LOADKV(j, KD, VD)                                                                                       \
+  do {                                                                                                          \
+    const long kr_ = KROW(j);                                                                                   \
+    if (cap) {                                                                                                  \
+      const global char *k8 = (const global char *)KC + (kr_ * Q27_AKV + hk) * 256;                              \
+      const float ks = ((const global float *)((const global char *)KC + (long)cap * Q27_KVROW))[kr_ * Q27_AKV + hk]; \
+      const global char *v8 = (const global char *)VC + (kr_ * Q27_AKV + hk) * 256;                              \
+      const float vs = ((const global float *)((const global char *)VC + (long)cap * Q27_KVROW))[kr_ * Q27_AKV + hk]; \
+      for (int i = 0; i < 16; i++) {                                                                            \
+        KD[i] = (float)k8[i * 16 + lane] * ks;                                                                  \
+        VD[i] = (float)v8[i * 16 + lane] * vs;                                                                  \
+      }                                                                                                         \
+    } else                                                                                                      \
+      for (int i = 0; i < 16; i++) {                                                                            \
+        KD[i] = bf2f(KC[(kr_ * Q27_AKV + hk) * 256 + i * 16 + lane]);                                           \
+        VD[i] = bf2f(VC[(kr_ * Q27_AKV + hk) * 256 + i * 16 + lane]);                                           \
+      }                                                                                                         \
+  } while (0)
+  float kn[16], vn[16];
+  if (j0 < j1) LOADKV(j0, kn, vn);
+  for (int j = j0; j < j1; j++) {
+    float kv[16], vv[16];
+    for (int i = 0; i < 16; i++) {
+      kv[i] = kn[i];
+      vv[i] = vn[i];
+    }
+    if (j + 1 < j1) LOADKV(j + 1, kn, vn);
     float sc[Q27_QPG];
     for (int a = 0; a < Q27_QPG; a++) {
       float d = 0.0f;
       for (int i = 0; i < 16; i++) d += q[a][i] * kv[i];
       sc[a] = sub_group_reduce_add(d) * scale;
     }
-    if (cap) {
-      const global char *v8 = (const global char *)VC + (kr * Q27_AKV + hk) * 256;
-      const float vs = ((const global float *)((const global char *)VC + (long)cap * Q27_KVROW))[kr * Q27_AKV + hk];
-      for (int i = 0; i < 16; i++) kv[i] = (float)v8[i * 16 + lane] * vs;
-    } else
-      for (int i = 0; i < 16; i++) kv[i] = bf2f(VC[(kr * Q27_AKV + hk) * 256 + i * 16 + lane]);
+    for (int i = 0; i < 16; i++) kv[i] = vv[i];
     for (int a = 0; a < Q27_QPG; a++) {
       const float mn = fmax(m[a], sc[a]);
       const float al = exp(m[a] - mn), p = exp(sc[a] - mn);
@@ -163,6 +179,8 @@ static inline void attn_slices(global const ushort *Q, global const ushort *KC, 
       m[a] = mn;
     }
   }
+#undef LOADKV
+#undef KROW
   for (int a = 0; a < Q27_QPG; a++) {
 #if Q27_QPARTS == 1
     const long base = ((long)t * Q27_AQ + hk * Q27_GQA + a) * NS + sp;

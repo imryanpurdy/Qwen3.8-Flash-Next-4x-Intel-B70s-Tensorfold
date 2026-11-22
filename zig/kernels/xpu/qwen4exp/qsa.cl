@@ -126,8 +126,9 @@ KERNEL(256) void qsa_proj_bf16(global const ushort *H, global const ushort *W, g
 //   xn = rbf(f32(x*rinv) * (1+gq))
 //   IQ = rbf(xn*c - xpn*s) on dims 0..31, rbf(xn*s + xpn*c) on 32..63, xn beyond (C1)
 // pos = pos0 + r.
+// POS (nullable, the recorded decode step): row r's position is POS[r] instead of pos0 + r.
 KERNEL(128) void qsa_iq(global const ushort *P, global const float *GQ, global const float *INV,
-                        global ushort *IQ, int pos0) {
+                        global ushort *IQ, int pos0, global const int *POS) {
   local float ssbuf[QSA_DI];
   local float xs[QSA_DI];
   local float total_l;
@@ -153,7 +154,7 @@ KERNEL(128) void qsa_iq(global const ushort *P, global const float *GQ, global c
   xs[tid] = xn;
   barrier(CLK_LOCAL_MEM_FENCE);
   float out = xn;
-  const int pos = pos0 + r;
+  const int pos = POS ? POS[r] : pos0 + r;
   if (tid < QSA_HALF) {
     const float ang = (float)pos * INV[tid];
     const float c = cos(ang), s = sin(ang);
@@ -172,11 +173,13 @@ KERNEL(128) void qsa_iq(global const ushort *P, global const float *GQ, global c
 
 // IKC is the key head of the projection copied verbatim: no norm, no rope (spec 2.2).
 // Launch ceil(rows * 128 / 256) work-groups of 256: the guard covers an odd row count.
-KERNEL(256) void qsa_ikc(global const ushort *P, global ushort *IKC, int rows) {
+// POS (nullable): IKC is the cache base and row r's key lands at cache row POS[r]; else IKC is already offset.
+KERNEL(256) void qsa_ikc(global const ushort *P, global ushort *IKC, int rows, global const int *POS) {
   const long g = (long)get_group_id(0) * 256 + get_local_id(0);
   if (g >= (long)rows * QSA_DI) return;
   const int r = (int)(g / QSA_DI), d = (int)(g % QSA_DI);
-  IKC[g] = P[(long)r * QSA_PW + QSA_HI * QSA_DI + d];
+  const long at = POS ? (long)POS[r] * QSA_DI + d : g;
+  IKC[at] = P[(long)r * QSA_PW + QSA_HI * QSA_DI + d];
 }
 
 // ------------------------------------------------------------------ pooling
@@ -185,12 +188,20 @@ KERNEL(256) void qsa_ikc(global const ushort *P, global ushort *IKC, int rows) {
 //   acc = ((ikc0 + ikc1) + ikc2) + ikc3, f32 in key order from the FIRST key (fn_qsa_pool_body
 //   starts at keys[0], not at 0.0f: a leading +0.0f add would turn a -0.0 key into +0.0);
 //   mean = rbf(acc / 4), then the same norm+rope as IQ, at pos = pos0 + 4b, with the k gamma.
+// POS (nullable, one decode row, one work-group): IKC/POOLED are the cache bases and the block is the one
+// that row completes, if any (POS[0] + 1 a multiple of 4); pos0 is then unused.
 KERNEL(128) void qsa_pool(global const ushort *IKC, global const float *GK, global const float *INV,
-                          global ushort *POOLED, int pos0) {
+                          global ushort *POOLED, int pos0, global const int *POS) {
   local float ssbuf[QSA_DI];
   local float xs[QSA_DI];
   local float total_l;
-  const int b = get_group_id(0);
+  int b = get_group_id(0);
+  if (POS) {
+    const int end = POS[0] + 1;
+    if (end % QSA_RATIO) return;
+    b = end / QSA_RATIO - 1;
+    pos0 = 0;
+  }
   const int tid = get_local_id(0), warp = tid >> 5, lane = tid & 31;
   const global ushort *k0 = IKC + (long)(b * QSA_RATIO + 0) * QSA_DI;
   float acc = bf2f(k0[tid]);
@@ -233,13 +244,16 @@ KERNEL(128) void qsa_pool(global const ushort *IKC, global const float *GK, glob
 // SC[r,b] for b < complete, only when complete > TOP. Eight blocks a work-group, 32 lanes a block:
 // per lane a 4-term FMA chain over the 128 dims, then the xor butterfly, fmax(.,0), the four heads
 // added in order 0..3 with fadd, then fdiv by sqrt(128).
+// A work-group scores 8 blocks a tile and strides over tiles by the grid's y size, so a recorded launch
+// covers any context; each block's sum is the same either way. POS (nullable): row's position POS[row].
 KERNEL(256) void qsa_scores(global const ushort *IQ, global const ushort *POOLED, global float *SC,
-                            int maxblocks, int pos0) {
+                            int maxblocks, int pos0, global const int *POS) {
   local float buf[8][QSA_HI][32];
   const int row = get_group_id(0);
   const int q = get_local_id(0) >> 5, lane = get_local_id(0) & 31;
-  const int b = get_group_id(1) * 8 + q;
-  const int complete = (pos0 + row + 1) / QSA_RATIO;
+  const int complete = ((POS ? POS[row] : pos0 + row) + 1) / QSA_RATIO;
+  for (int tile = get_group_id(1); tile * 8 < complete && complete > QSA_TOP; tile += get_num_groups(1)) {
+  const int b = tile * 8 + q;
   const bool live = (b < complete) && (complete > QSA_TOP);
   const global ushort *k = POOLED + (long)b * QSA_DI + lane * 4;
   const global ushort *iq = IQ + (long)row * QSA_HI * QSA_DI + lane * 4;
@@ -272,6 +286,8 @@ KERNEL(256) void qsa_scores(global const ushort *IQ, global const ushort *POOLED
     for (int h = 0; h < QSA_HI; ++h) total += fmax(buf[q][h][0], 0.0f);
     SC[(long)row * maxblocks + b] = total / sqrt((float)QSA_DI);
   }
+  barrier(CLK_LOCAL_MEM_FENCE); // the next tile reuses buf
+  }
 }
 
 // ------------------------------------------------------------------ selection
@@ -287,12 +303,12 @@ static inline uint qsa_key(float v) {
 // That is exactly a stable descending sort truncated at TOP (spec 2.4), and it is what makes the
 // tie band at the cut (mean 9.2 blocks, up to 43) resolve the way CUDA does.
 KERNEL(256) void qsa_select(global const float *SC, global int *IDS, global int *NKR, global int *SPR,
-                            int maxblocks, int pos0) {
+                            int maxblocks, int pos0, global const int *POS) {
   local uint hist[256];
   local uint prefix_l, need_l;
   const int row = get_group_id(0);
   const int tid = get_local_id(0);
-  const int end = pos0 + row + 1;
+  const int end = (POS ? POS[row] : pos0 + row) + 1;
   const int complete = end / QSA_RATIO;
   if (complete <= QSA_TOP) {
     if (tid == 0) {
@@ -329,21 +345,53 @@ KERNEL(256) void qsa_select(global const float *SC, global int *IDS, global int 
     need = need_l;
   }
   const uint cut = prefix;
+  // The picks in ascending block order, written in parallel: thread tid owns blocks [c0, c1), counts its
+  // above-cut and at-cut blocks, the counts are scanned, and a pick's slot is (above-cut blocks before it)
+  // + min(at-cut blocks before it, need). Exactly TOP - need blocks are above the cut, so this is the
+  // serial walk's output (it took every above-cut block and the first `need` at-cut ones), id for id.
+  local uint above_l[256], tie_l[256];
+  global int *ids = IDS + (long)row * QSA_IDW;
+  const int per = (complete + 255) / 256;
+  const int c0 = min(tid * per, complete), c1 = min(c0 + per, complete);
+  uint na = 0u, nt = 0u;
+  for (int b = c0; b < c1; ++b) {
+    const uint k = qsa_key(sc[b]);
+    if (k > cut) na++;
+    else if (k == cut) nt++;
+  }
+  above_l[tid] = na;
+  tie_l[tid] = nt;
+  barrier(CLK_LOCAL_MEM_FENCE);
   if (tid == 0) {
-    global int *ids = IDS + (long)row * QSA_IDW;
-    uint at = 0u, left = need;
-    for (int b = 0; b < complete; ++b) {
-      const uint k = qsa_key(sc[b]);
-      if (k > cut || (k == cut && left > 0u)) {
-        if (k == cut) left--;
-        ids[at * QSA_RATIO + 0] = b * QSA_RATIO + 0;
-        ids[at * QSA_RATIO + 1] = b * QSA_RATIO + 1;
-        ids[at * QSA_RATIO + 2] = b * QSA_RATIO + 2;
-        ids[at * QSA_RATIO + 3] = b * QSA_RATIO + 3;
-        at++;
-        if (at == QSA_TOP) break;
-      }
+    uint sa = 0u, st = 0u;
+    for (int i = 0; i < 256; ++i) {
+      const uint a = above_l[i], t = tie_l[i];
+      above_l[i] = sa;
+      tie_l[i] = st;
+      sa += a;
+      st += t;
     }
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  uint ab = above_l[tid], tb = tie_l[tid];
+  for (int b = c0; b < c1; ++b) {
+    const uint k = qsa_key(sc[b]);
+    int at = -1;
+    if (k > cut) {
+      at = (int)(ab + min(tb, need));
+      ab++;
+    } else if (k == cut) {
+      if (tb < need) at = (int)(ab + tb);
+      tb++;
+    }
+    if (at >= 0) {
+      ids[at * QSA_RATIO + 0] = b * QSA_RATIO + 0;
+      ids[at * QSA_RATIO + 1] = b * QSA_RATIO + 1;
+      ids[at * QSA_RATIO + 2] = b * QSA_RATIO + 2;
+      ids[at * QSA_RATIO + 3] = b * QSA_RATIO + 3;
+    }
+  }
+  if (tid == 0) {
     // the incomplete tail [4*complete, end), at most 3 ids, at IDS[TOP*4 ..]
     for (int t = QSA_RATIO * complete; t < end; ++t) ids[QSA_TOP * QSA_RATIO + (t - QSA_RATIO * complete)] = t;
     NKR[row] = QSA_TOP * QSA_RATIO + (end - QSA_RATIO * complete);

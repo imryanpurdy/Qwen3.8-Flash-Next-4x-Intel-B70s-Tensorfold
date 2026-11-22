@@ -155,7 +155,11 @@ KERNEL(16) void attn_pref8(global const ushort *Q, global const char *KC, global
 KERNEL(16) void attn_tail(global const ushort *Q, global const ushort *KC, global const ushort *VC, global float *PM,
                           global float *PL, global float *PO, int p0, int NS, float scale, global const int *TREE,
                           global const ulong *MT, global const int *POS, int cap, int PRE) {
+#ifdef Q27_QSA
+  attn_slices(Q, KC, VC, PM, PL, PO, p0, NS, scale, TREE, MT, POS, cap, PRE, 0, 0, 0); // dense: no selections
+#else
   attn_slices(Q, KC, VC, PM, PL, PO, p0, NS, scale, TREE, MT, POS, cap, PRE);
+#endif
 }
 
 // Merge of a row's prefix chunks then its slices, in order: O bf16 [T, Q27_AQ, 256]. One subgroup per (head, row).
