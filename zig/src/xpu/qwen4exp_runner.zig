@@ -193,6 +193,18 @@ pub const Runner = struct {
         return r;
     }
 
+    /// The least VRAM any card has left after load (its core total less what the engine allocated).
+    pub fn minFreeVram(r: *Runner) u64 {
+        const g4 = r.gen4 orelse return 0;
+        var least: u64 = std.math.maxInt(u64);
+        for (0..4) |k| {
+            const d = g4.dev(k);
+            const total = d.g.coreMemory() catch return 0;
+            least = @min(least, total -| d.g.deviceBytes());
+        }
+        return least;
+    }
+
     pub fn deinit(r: *Runner) void {
         r.d.dev.sync() catch {};
         // the process exits with the server; the cards' memory goes with the Level Zero context
@@ -325,26 +337,46 @@ pub const Runner = struct {
 
     // ---------------------------------------------------------------- the prompt cache's states
 
-    /// TP4: what card k keeps of layer li at `at` tokens. Each card's GDN heads are its own; an attention
-    /// layer's K/V head is the same bits on cards 0/1 and 2/3 and its indexer caches the same on all four, so
-    /// K/V is kept from cards 0 and 2 and the indexer from card 0, and the others restore from those copies
-    /// (63 -> 28 KB a token for the four cards together).
+    /// TP4: what card k keeps of layer li at `at` tokens. Each card's GDN heads are its own. An attention
+    /// layer's K/V head is the same bits on cards 0/1 and 2/3, and its indexer caches the same on all four, so
+    /// one copy of each is kept, on a card that rotates with the attention layer (K/V on the even or the odd
+    /// card of each pair, the indexer on card ai % 4) so every card holds the same share; the others restore
+    /// from it. 63 -> 28 KB a token for the four cards together.
+    fn kvKeeper(k: usize, ai: usize) usize {
+        return (k & ~@as(usize, 1)) + ai % 2;
+    }
+    fn idxKeeper(ai: usize) usize {
+        return ai % 4;
+    }
     fn layerBytes4(li: usize, at: usize, k: usize) usize {
         if (!l1.isAttnLayer(li)) return tp4.GV_L * 128 * 128 * 4 + 3 * tp4.NCONV_L * 2;
+        const ai = li / 4;
         var n: usize = 0;
-        if (k % 2 == 0) n += 2 * at * 512;
-        if (k == 0) n += at * IDX_ROW + at / 4 * IDX_ROW;
+        if (kvKeeper(k, ai) == k) n += 2 * at * 512;
+        if (idxKeeper(ai) == k) n += at * IDX_ROW + at / 4 * IDX_ROW;
         return n;
+    }
+
+    /// The four cards' bytes of a kept state together (the host tier's charge).
+    pub fn snapTotalBytes(r: *const Runner, at: u32) usize {
+        if (r.gen4 == null) return r.snapBytes(at) * r.tp;
+        var m: usize = PLE_TAIL;
+        for (0..NLY) |li| for (0..4) |k| {
+            m += layerBytes4(li, at, k);
+        };
+        return m;
     }
 
     pub fn snapBytes(r: *const Runner, at: u32) usize {
         if (r.gen4 != null) {
-            // the four cards' bytes over 4: the lane host charges snapBytes x tp
-            var m: usize = PLE_TAIL;
-            for (0..NLY) |li| for (0..4) |k| {
-                m += layerBytes4(li, at, k);
-            };
-            return m / 4;
+            // the fullest card's bytes: what --prompt-cache-gib (a card's budget) is checked against
+            var most: usize = 0;
+            for (0..4) |k| {
+                var m: usize = if (k == 0) PLE_TAIL else 0;
+                for (0..NLY) |li| m += layerBytes4(li, at, k);
+                most = @max(most, m);
+            }
+            return most;
         }
         var n: usize = PLE_TAIL;
         for (0..NLY) |li| n += if (l1.isAttnLayer(li)) attnBytes(at) else GDN_STATE + GDN_CONV;
@@ -376,11 +408,12 @@ pub const Runner = struct {
         const none: Piece = .{ .p = null, .n = 0 };
         if (!l1.isAttnLayer(li)) return .{ .{ .p = cd.s0[li], .n = tp4.GV_L * 128 * 128 * 4 }, .{ .p = cd.cin[li], .n = 3 * tp4.NCONV_L * 2 }, none, none };
         var out: [4]Piece = .{ none, none, none, none };
-        if (k % 2 == 0) {
+        const ai = li / 4;
+        if (kvKeeper(k, ai) == k) {
             out[0] = .{ .p = cd.kc[li], .n = at * 512 };
             out[1] = .{ .p = cd.vc[li], .n = at * 512 };
         }
-        if (k == 0) {
+        if (idxKeeper(ai) == k) {
             out[2] = .{ .p = cd.qsa.ikc[li], .n = at * IDX_ROW };
             out[3] = .{ .p = cd.qsa.pooled[li], .n = at / 4 * IDX_ROW };
         }
@@ -425,13 +458,18 @@ pub const Runner = struct {
                 try copyOn(d, cd.cin[li] orelse return error.NotLoaded, off(b, tp4.GV_L * 128 * 128 * 4), 3 * tp4.NCONV_L * 2);
                 continue;
             }
-            // K/V from the partner that kept them (card k itself for 0 and 2), the indexer from card 0's copy
-            const kv = s.card[li][k & ~@as(usize, 1)] orelse return error.BadSnap;
+            // K/V from whichever card of the pair kept them, the indexer from its keeper (a buffer holds K/V
+            // first when its card kept both)
+            const ai = li / 4;
+            const kk = kvKeeper(k, ai);
+            const kv = s.card[li][kk] orelse return error.BadSnap;
             try copyOn(d, cd.kc[li] orelse return error.NotLoaded, kv, at * 512);
             try copyOn(d, cd.vc[li] orelse return error.NotLoaded, off(kv, at * 512), at * 512);
-            const ix = s.card[li][0] orelse return error.BadSnap;
-            try copyOn(d, cd.qsa.ikc[li] orelse return error.NotLoaded, off(ix, 2 * at * 512), at * IDX_ROW);
-            try copyOn(d, cd.qsa.pooled[li] orelse return error.NotLoaded, off(ix, 2 * at * 512 + at * IDX_ROW), at / 4 * IDX_ROW);
+            const ik = idxKeeper(ai);
+            const ix = s.card[li][ik] orelse return error.BadSnap;
+            const io: usize = if (kvKeeper(ik, ai) == ik) 2 * at * 512 else 0;
+            try copyOn(d, cd.qsa.ikc[li] orelse return error.NotLoaded, off(ix, io), at * IDX_ROW);
+            try copyOn(d, cd.qsa.pooled[li] orelse return error.NotLoaded, off(ix, io + at * IDX_ROW), at / 4 * IDX_ROW);
         };
         if (g4.ple) |p| if (s.ple) |b| try copyOn(g4.dev(0), p.tail, b, PLE_TAIL);
         g4.hist = s.hist;

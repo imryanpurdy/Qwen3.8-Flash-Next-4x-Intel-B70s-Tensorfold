@@ -111,7 +111,18 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         problem.* = try std.fmt.allocPrint(a, "the XPU engine could not load {s}: {s}", .{ o.dir, @errorName(err) });
         return null;
     };
-    const budget = gib(o.prompt_cache_gib, 2.0);
+    var budget = gib(o.prompt_cache_gib, 2.0);
+    {
+        // kept states live beside the model on every card: past the VRAM a card has left, the driver evicts to
+        // system RAM (2026-11-22 02:44Z: --prompt-cache-gib 24 at 256K context pushed card 0 over, the xe
+        // eviction took host RAM until the OOM killer ran). Keep 2 GiB a card of headroom.
+        const free = runner.minFreeVram();
+        const room = free -| (2 << 30);
+        if (free > 0 and budget > room) {
+            std.log.warn("flash-next-xpu: --prompt-cache-gib {d:.1} passes the {d:.1} GiB a card has left after load (less 2 GiB headroom): kept states get {d:.1} GiB", .{ @as(f64, @floatFromInt(budget)) / (1 << 30), @as(f64, @floatFromInt(free)) / (1 << 30), @as(f64, @floatFromInt(room)) / (1 << 30) });
+            budget = room;
+        }
+    }
     const host_budget = gib(o.prompt_cache_host_gib, 0.0);
     const h = try gpa.create(Served);
     errdefer gpa.destroy(h);

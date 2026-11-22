@@ -549,6 +549,56 @@ static inline int8 mx_b_f16(local const float *lut, global const uchar *w, float
 Q4_GEMM_MX(bf16, intel_sub_group_bf16_bf16_matrix_mad_k16, mx_b_bf16)
 Q4_GEMM_MX(f16, intel_sub_group_f16_f16_matrix_mad_k16, mx_b_f16)
 
+// gemm_mx_r8_*: gemm_mx_*'s tile and k order for M <= 8 rows (a batched decode step): every sub-group takes the
+// one 8-row A tile and its own 64 output columns, so the XMX does the rows (gemm_mx at M <= 8 left seven of its
+// eight sub-groups on empty rows, each re-reading the weights). Not gemv_mx's bits: CPU-gated (Q4_MX_DPAS).
+#define Q4_GEMM_MXR8(SFX, MAD, BCVT)                                                               \
+  KERNEL(128) void gemm_mx_r8_##SFX(global const ushort *X, int ald, global const uchar *W, global const uchar *S, \
+                                 global void *Y, int M, int N, int K, int out_mode, int yld) {     \
+    local float lut[256];                                                                       \
+    mx_lut(lut);                                                                                \
+    const int sg = get_sub_group_id();                                                          \
+    const int lane = get_sub_group_local_id();                                                  \
+    const int m0 = 0;                                               \
+    const int n0 = (get_group_id(0) * 8 + sg) * (Q4G_NCOL * 16);                                           \
+    if (n0 >= N) return;                                                                        \
+    float8 acc[Q4G_NCOL];                                                                       \
+    _Pragma("unroll") for (int j = 0; j < Q4G_NCOL; ++j) acc[j] = (float8)(0.0f);               \
+    short8 a0, a1;                                                                              \
+    if (K >= 16) { Q4G_READ_A(a0, 0); a1 = a0; }                                                \
+    for (int k0 = 0; k0 + 16 <= K; k0 += 16) {                                                  \
+      if (k0 + 32 <= K) Q4G_READ_A(a1, k0 + 16);                                                \
+      _Pragma("unroll") for (int j = 0; j < Q4G_NCOL; ++j) {                                    \
+        const int col = min(n0 + j * 16 + lane, N - 1);                                         \
+        const int8 b = BCVT(lut, W + (long)col * K + k0, mx_scale(S[(long)col * (K / 32) + (k0 >> 5)])); \
+        acc[j] = MAD(a0, b, acc[j]);                                                            \
+      }                                                                                         \
+      a0 = a1;                                                                                  \
+    }                                                                                           \
+    _Pragma("unroll") for (int j = 0; j < Q4G_NCOL; ++j) {                                      \
+      const int col = n0 + j * 16;                                                              \
+      if (col >= N) continue;                                                                   \
+      if (out_mode == 0) {                                                                      \
+        uint8 h = as_uint8(acc[j]);                                                             \
+        intel_sub_group_2d_block_write_32b_8r16x1c(Y, yld * 4, M, yld * 4, (int2)(col, m0), (private uint *)&h); \
+      } else if (out_mode == 1) {                                                               \
+        ushort8 h = (ushort8)(f2bf(acc[j][0]), f2bf(acc[j][1]), f2bf(acc[j][2]), f2bf(acc[j][3]), \
+                              f2bf(acc[j][4]), f2bf(acc[j][5]), f2bf(acc[j][6]), f2bf(acc[j][7])); \
+        intel_sub_group_2d_block_write_16b_8r16x1c(Y, yld * 2, M, yld * 2, (int2)(col, m0), (private ushort *)&h); \
+      } else if (out_mode == 2) {                                                               \
+        half8 h = convert_half8_rte(acc[j]);                                                    \
+        intel_sub_group_2d_block_write_16b_8r16x1c(Y, yld * 2, M, yld * 2, (int2)(col, m0), (private ushort *)&h); \
+      } else {                                                                                  \
+        float8 h;                                                                               \
+        for (int r = 0; r < 8; ++r) h[r] = as_float((uint)f2bf(acc[j][r]) << 16);               \
+        uint8 u = as_uint8(h);                                                                  \
+        intel_sub_group_2d_block_write_32b_8r16x1c(Y, yld * 4, M, yld * 4, (int2)(col, m0), (private uint *)&u); \
+      }                                                                                         \
+    }                                                                                           \
+  }
+Q4_GEMM_MXR8(bf16, intel_sub_group_bf16_bf16_matrix_mad_k16, mx_b_bf16)
+Q4_GEMM_MXR8(f16, intel_sub_group_f16_f16_matrix_mad_k16, mx_b_f16)
+
 // ---- bandwidth probes (Q4_MODE=bw): the MXFP8 GEMV's read pattern without its math. bw_rows: a
 // sub-group a K-byte row, 16 B a lane a step (gemv_mx_*); bw_rows4: four rows a sub-group, their four
 // 16-B loads issued before any is used; bw_flat: 64 B a lane a step over the whole buffer.

@@ -298,7 +298,7 @@ pub const Lanes = struct {
     /// The bytes a kept state takes on every rank together: the prompt cache's charge for it.
     fn keptBytes(b: *Lanes, k: *const Kept) u64 {
         const ctx: u64 = if (b.drafter != null) Drafter.ctxBytes() * b.runner.tp else 0;
-        return b.runner.snapBytes(k.snap.at) * b.runner.tp + ctx;
+        return b.runner.snapTotalBytes(k.snap.at) + ctx;
     }
 
     /// VRAM -> pinned host, if the host budget takes it. False: the caller frees the state.

@@ -201,6 +201,7 @@ pub const Gen4 = struct {
         g.exp_ks = std.c.getenv("Q4_EXP_KS") != null;
         dv.hc_up2 = std.c.getenv("Q4_HC_UP1") == null;
         dv.mx_m4 = std.c.getenv("Q4_MX_M2") == null;
+        dv.mx_dpas = std.c.getenv("Q4_MX_DPAS") != null;
         if (std.c.getenv("Q4_GEN_HDUMP")) |e| g.hdump = std.mem.span(e);
         const t0 = l1.nowNs();
         g.tp = try l1.TP512.init(TMAX);
