@@ -16,7 +16,7 @@ const tp4 = @import("qwen4exp_tp4.zig");
 pub var engine_tp4 = true;
 
 
-pub const MAX_SLOTS = 1;
+pub const MAX_SLOTS = tp4.MAXS; // streams held at once (TP4; --parallel picks up to this many)
 pub const VOCAB: usize = l1.VOCAB;
 pub const D: usize = l1.D;
 pub const MASK_WORDS = (VOCAB + 31) / 32;
@@ -104,6 +104,7 @@ pub const Runner = struct {
     ck: *ck.Ck,
     d: RDev,
     tp: u32 = 4,
+    nslots: u32 = 1,
     pos: u32 = 0,
     last: u32 = 0,
     slot: u32 = 0,
@@ -146,6 +147,11 @@ pub const Runner = struct {
     }
 
     pub fn initFlash(dir: []const u8, context: u32, tp_arg: u32, ple_stream: bool) !*Runner {
+        return initFlashSlots(dir, context, tp_arg, ple_stream, 1);
+    }
+
+    /// `slots` streams, each with its own state at the full context (TP4 only).
+    pub fn initFlashSlots(dir: []const u8, context: u32, tp_arg: u32, ple_stream: bool, slots: u32) !*Runner {
         if (tp_arg != 4) return error.FlashNeedsTp4;
         const gpa = std.heap.c_allocator;
         l1.setContext(context);
@@ -155,10 +161,11 @@ pub const Runner = struct {
         errdefer gpa.destroy(c);
         c.* = try ck.Ck.open(std.heap.page_allocator, dir); // the engine frees the reader's buffers with page_allocator
         if (engine_tp4) {
-            const g4 = try tp4.Gen4.initOpts(c, true);
+            const g4 = try tp4.Gen4.initOpts(c, true, slots);
             const r = try gpa.create(Runner);
             r.* = .{
                 .gen4 = g4,
+                .nslots = slots,
                 .ck = c,
                 .d = .{ .dev = g4.dev(0) },
                 .context = context,
@@ -196,8 +203,15 @@ pub const Runner = struct {
     }
 
     pub fn select(r: *Runner, slot: u32) !void {
-        if (slot >= MAX_SLOTS) return error.BadSlot;
-        r.slot = slot;
+        if (slot >= r.nslots) return error.BadSlot;
+        if (slot != r.slot) {
+            r.store();
+            r.slot = slot;
+            r.pos = r.seqs[slot].pos;
+            r.last = r.seqs[slot].last;
+            r.nlog = 0;
+        }
+        if (r.gen4) |g4| try g4.select(slot);
     }
 
     pub fn store(r: *Runner) void {
@@ -248,10 +262,35 @@ pub const Runner = struct {
     }
 
     /// The lane round's windows: one slot, one row (no drafts), so the row is kept as it runs.
+    /// The lane round's windows: one row a stream. One stream: its recorded step. Several: one batched
+    /// forward (tp4.forwardMulti), row i's logits at row i.
     pub fn verifyMulti(r: *Runner, wins: []const Win) !void {
-        if (wins.len != 1 or wins[0].ids.len != 1 or wins[0].slot != r.slot) return error.FlashOneRowWindows;
-        try r.step(wins[0].ids[0]);
-        r.block[0] = r.last;
+        for (wins) |w| if (w.ids.len != 1) return error.FlashOneRowWindows;
+        if (wins.len == 1) {
+            try r.select(wins[0].slot);
+            try r.step(wins[0].ids[0]);
+            r.block[0] = r.last;
+            return;
+        }
+        const g4 = r.gen4 orelse return error.FlashOneRowWindows;
+        r.store();
+        var rows: [MAX_SLOTS]tp4.Row = undefined;
+        if (wins.len > MAX_SLOTS) return error.FlashOneRowWindows;
+        for (wins, 0..) |w, i| {
+            if (w.slot >= r.nslots) return error.BadSlot;
+            const p = r.seqs[w.slot].pos;
+            if (p + 1 > r.context) return error.ContextFull;
+            rows[i] = .{ .slot = w.slot, .id = @intCast(w.ids[0]), .pos = p };
+        }
+        try tp4.forwardMulti(g4, rows[0..wins.len], r.logit_rows[0 .. wins.len * VOCAB]);
+        r.nlog = wins.len;
+        for (wins, 0..) |w, i| {
+            r.seqs[w.slot].pos += 1;
+            r.seqs[w.slot].last = l1.argmaxRow(r.logit_rows, i, VOCAB);
+            r.block[i] = r.seqs[w.slot].last;
+        }
+        r.pos = r.seqs[r.slot].pos;
+        r.last = r.seqs[r.slot].last;
     }
 
     /// A 1-row window keeps its row (verify already advanced the slot).
@@ -400,6 +439,7 @@ pub const Runner = struct {
     }
 
     pub fn saveSlot(r: *Runner, slot: u32, at: u32) !Snap {
+        if (r.gen4 != null) try r.select(slot);
         if (slot != r.slot or at != r.pos) return error.SnapNotAtPosition;
         if (r.gen4) |g4| return r.saveSlot4(g4, at);
         const g = r.gen orelse return error.NotLoaded;
@@ -433,6 +473,7 @@ pub const Runner = struct {
 
     /// A kept state back into `slot`: the prompt pass goes on from its `at`.
     pub fn restoreSlot(r: *Runner, slot: u32, s: *Snap) !void {
+        if (r.gen4 != null) try r.select(slot);
         if (slot != r.slot) return error.BadSlot;
         if (r.gen4) |g4| return r.restoreSlot4(g4, s);
         if (s.tier != .device) return error.SnapOnHost;

@@ -33,6 +33,10 @@ pub const Kernels = struct {
     gemv_c8_bf16: ze.H = null,
     gemv_c8_f16: ze.H = null,
     gemv_c2d4_f16: ze.H = null,
+    gemv_mx_m4d2_f16: ze.H = null,
+    gemv_mx_m2d4_f16: ze.H = null,
+    gemv_mx_m4d2_bf16: ze.H = null,
+    gemv_mx_m2d4_bf16: ze.H = null,
     hc_wb_norm: ze.H = null,
     hc_down: ze.H = null,
     hc_reduce_act: ze.H = null,
@@ -84,6 +88,8 @@ pub var tp4_images = false;
 pub var hc_up2 = true;
 /// TP4: attention over 64-key slices (decode_q4tp4s64), set before openPeers.
 pub var attn_split64 = false;
+/// gemmMx at 3..8 rows: 4 columns a sub-group (Q4_MX_M2=1: 2).
+pub var mx_m4 = true;
 
 pub const Dev = struct {
     g: ze.Gpu,
@@ -130,6 +136,10 @@ pub const Dev = struct {
             .gemv_c8_bf16 = try d.kern(mhc, "gemv_c8_bf16", 256),
             .gemv_c8_f16 = try d.kern(mhc, "gemv_c8_f16", 256),
             .gemv_c2d4_f16 = try d.kern(mhc, "gemv_c2d4_f16", 256),
+            .gemv_mx_m4d2_f16 = try d.kern(mhc, "gemv_mx_m4d2_f16", 256),
+            .gemv_mx_m2d4_f16 = try d.kern(mhc, "gemv_mx_m2d4_f16", 256),
+            .gemv_mx_m4d2_bf16 = try d.kern(mhc, "gemv_mx_m4d2_bf16", 256),
+            .gemv_mx_m2d4_bf16 = try d.kern(mhc, "gemv_mx_m2d4_bf16", 256),
             .hc_wb_norm = try d.kern(mhc, "hc_wb_norm", 256),
             .hc_down = try d.kern(mhc, "hc_down", 256),
             .hc_reduce_act = try d.kern(mhc, "hc_reduce_act", 512),
@@ -406,14 +416,16 @@ const hc_dense_rows = 16;
 
 pub fn hcReadout(d: *Dev, a: HcA, w: HcW, rows: usize, has_inj: bool) !void {
     if (rows > hc_dense_rows and w.injp != null) return hcReadoutDense(d, a, w, rows, has_inj);
-    if (rows == 1 and std.c.getenv("Q4_HC_OLD") == null) {
+    if ((rows == 1 or (rows <= 8 and hc_up2)) and std.c.getenv("Q4_HC_OLD") == null) {
+        // up to 8 rows (a batched decode step): each row through the one-row kernels, so each row's bits are
+        // its one-row readout's (hc_down at several rows re-read the weights a row: 556 us at 8 rows)
         // one decode row: hc_down's and hc_upmix's sums in the same order with wide loads (same bits), then the mix
         const nsg: u32 = @intCast(rows * NDN * S);
         try d.launch(d.k.hc_down_v, .{ .x = (nsg + 15) / 16 }, .{ a.normed, w.down, a.part, @as(i32, NDN), @as(i32, @intCast(rows)) });
         try d.launch(d.k.hc_reduce_act, .{ .x = @intCast(rows) }, .{
             a.part, a.act, a.xs, a.inj, @as(i32, @intFromBool(has_inj)), @as(i32, @intCast(rows)),
         });
-        try d.launch(if (hc_up2) d.k.hc_up_v2 else d.k.hc_up_v, .{ .x = @intCast(WIDE / 256) }, .{ a.act, w.up, a.g });
+        try d.launch(if (hc_up2) d.k.hc_up_v2 else d.k.hc_up_v, .{ .x = @intCast(WIDE / 256), .y = @intCast(rows) }, .{ a.act, w.up, a.g });
         try d.launch(d.k.hc_mix_dense, .{ .x = @intCast(rows), .y = D / 256 }, .{ a.g, a.normed, a.mixed });
         return;
     }
@@ -504,6 +516,11 @@ pub fn gemmMx(d: *Dev, x: *anyopaque, w: MxW, y: *anyopaque, rows: usize, n: usi
             if (n < 512) return d.launch(if (x_f16) d.k.gemv_mx_c1d8_f16 else d.k.gemv_mx_c1d8_bf16, .{ .x = @intCast((n + 15) / 16) }, args);
             if (n < 2048) return d.launch(if (x_f16) d.k.gemv_mx_c2d8_f16 else d.k.gemv_mx_c2d8_bf16, .{ .x = @intCast((n + 31) / 32) }, args);
             if (n <= 4096 and k >= 4096) return d.launch(if (x_f16) d.k.gemv_mx_c1d8_f16 else d.k.gemv_mx_c1d8_bf16, .{ .x = @intCast((n + 15) / 16) }, args);
+        }
+        // 3..8 rows (a batched decode step): several columns a sub-group, gemv_mx's per-(row, column) bits
+        if (rows >= 3 and std.c.getenv("Q4_MX_M1") == null) {
+            const c4 = mx_m4;
+            return d.launch(if (x_f16) (if (c4) d.k.gemv_mx_m4d2_f16 else d.k.gemv_mx_m2d4_f16) else (if (c4) d.k.gemv_mx_m4d2_bf16 else d.k.gemv_mx_m2d4_bf16), .{ .x = @intCast((n + (if (c4) @as(usize, 63) else 31)) / (if (c4) @as(usize, 64) else 32)) }, args);
         }
         return if (rows == 1 and std.c.getenv("Q4_MX_C8") == null) // Q4_MX_C8=0 (set): the 4-column kernel
             d.launch(if (x_f16) d.k.gemv_mx_c8_f16 else d.k.gemv_mx_c8_bf16, .{ .x = @intCast((n + 127) / 128) }, args)

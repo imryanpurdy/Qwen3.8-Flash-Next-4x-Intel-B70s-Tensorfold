@@ -106,7 +106,8 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         return null;
     }
     const resident = if (std.c.getenv("TF_FLASH_PLE")) |v| std.mem.eql(u8, std.mem.span(v), "resident") else false;
-    const runner = fq.Runner.initFlash(o.dir, context, 4, !resident) catch |err| {
+    const slots: u32 = @intCast(@min(@max(o.lanes, 1), fq.MAX_SLOTS));
+    const runner = fq.Runner.initFlashSlots(o.dir, context, 4, !resident, slots) catch |err| {
         problem.* = try std.fmt.allocPrint(a, "the XPU engine could not load {s}: {s}", .{ o.dir, @errorName(err) });
         return null;
     };
@@ -119,14 +120,14 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     gpa_box.* = gpa;
     h.gpa = gpa;
     h.cache = null;
-    h.back = .{ .gpa = gpa, .runner = runner, .drafter = null, .pick = pickCtx, .pick_ctx = gpa_box, .slots = fq.MAX_SLOTS };
+    h.back = .{ .gpa = gpa, .runner = runner, .drafter = null, .pick = pickCtx, .pick_ctx = gpa_box, .slots = slots };
     h.back.ledger = @import("xpu_qwen27").snap_host.Ledger.init(host_budget);
     h.cfg = try lanes.Config.init(gpa, h.back.facts(), 16, 15);
     errdefer h.cfg.deinit(gpa);
     h.wall = .{ .io = io };
     h.core = lanes.Engine.init(gpa, &h.cfg, h.back.backend(), h.wall.clock());
     errdefer h.core.deinit();
-    h.host = api.LaneHost.init(gpa, io, &h.core, .{ .name = "flash-next-xpu", .draft_sources = .{ .drafter = null }, .lanes = fq.MAX_SLOTS, .context_window = context, .prefill_step = 0, .structures = true });
+    h.host = api.LaneHost.init(gpa, io, &h.core, .{ .name = "flash-next-xpu", .draft_sources = .{ .drafter = null }, .lanes = slots, .context_window = context, .prefill_step = 0, .structures = true });
     if (budget > 0) {
         h.cache = api.prompt_cache.Store.init(gpa, .{ .ptr = h, .vtable = &.{ .bytes = Snaps.bytes, .save = Snaps.save, .restore = Snaps.restore, .drop = Snaps.drop } }, .{ .planned = true, .grid = 64 }, budget);
         h.host.cache = &h.cache.?;

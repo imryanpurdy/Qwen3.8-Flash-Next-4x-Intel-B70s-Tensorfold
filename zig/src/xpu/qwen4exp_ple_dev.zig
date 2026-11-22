@@ -363,6 +363,33 @@ pub const Ple = struct {
         p.last_h = h;
     }
 
+    /// appendBlock for `rows` rows of different streams (a batched decode step): the rows' shared stages at
+    /// once, then each row's conv and window advance on its own stream's window `tins[r]` (one row each,
+    /// so each stream's bits are its one-row block's). Same kernels.
+    pub fn appendBlockRows(p: *Ple, rows: usize, h: *anyopaque, tins: []const *anyopaque) !void {
+        const d = p.d0;
+        const n = rows * HEADS;
+        try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, p.stage, p.hstage, n * ROW_BYTES, null, 0, null));
+        const nvals: u32 = @intCast(rows * WIDE);
+        const nemb: u32 = @intCast(rows * D);
+        const r32: i32 = @intCast(rows);
+        try d.launch(p.k_embed, .{ .x = (nemb + 255) / 256 }, .{ p.stage, p.embed, r32, p.gscale });
+        try dv.gemmBf16(d, p.embed, p.w_key, p.key_raw, rows, WIDE, D, 1, WIDE);
+        try dv.gemmBf16(d, p.embed, p.w_val, p.value, rows, D, D, 1, D);
+        try d.launch(p.k_norm, .{ .x = @intCast(rows * S) }, .{ h, p.w_nq, p.query, ref.EPS });
+        try d.launch(p.k_norm, .{ .x = @intCast(rows * S) }, .{ p.key_raw, p.w_nk, p.key, ref.EPS });
+        try d.launch(p.k_dot, .{ .x = @intCast(rows * S) }, .{ p.key, p.query, p.gate });
+        try d.launch(p.k_gated, .{ .x = (nvals + 255) / 256 }, .{ p.gate, p.value, p.gated, r32 });
+        try d.launch(p.k_norm, .{ .x = @intCast(rows * S) }, .{ p.gated, p.w_nc, p.normed, ref.EPS });
+        for (0..rows) |r| {
+            const o = r * WIDE * 2;
+            try d.launch(p.k_conv, .{ .x = 1, .y = @intCast(WIDE / 256) }, .{ tins[r], dv.off(p.normed, o), p.w_conv, dv.off(p.gated, o), dv.off(p.branch, o), dv.off(h, o), @as(i32, 1) });
+            try d.launch(p.k_tail, .{ .x = @intCast(NT), .y = @intCast(WIDE / 256) }, .{ tins[r], dv.off(p.normed, o), p.tail_next, @as(i32, 1) });
+            try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, tins[r], p.tail_next, NT * WIDE * 2, null, 0, null));
+        }
+        p.last_h = h;
+    }
+
     /// The live path: the window advances a step.
     pub fn run(p: *Ple, ids: []const [HEADS]usize, rows: usize, h: *anyopaque) !void {
         try p.launch(ids, rows, h, p.tail, p.tail_next);

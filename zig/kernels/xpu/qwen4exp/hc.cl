@@ -713,9 +713,12 @@ KERNEL(256) void hc_up_v(global const ushort *ACT, global const ushort *W, globa
 
 // hc_up_v2: hc_up_v with the column's 20 weight loads (and the 20 act loads) issued before any is used;
 // the products and the sum are hc_up_v's, in its order: the same bits.
+// Grid (WIDE / 256, rows): row get_group_id(1)'s act and G rows (one row: the decode readout).
 KERNEL(256) void hc_up_v2(global const ushort *ACT, global const ushort *W, global float *G) {
   const int c = get_global_id(0);
   if (c >= Q4_HC_WIDE) return;
+  ACT += (long)get_group_id(1) * Q4_HC_LOW;
+  G += (long)get_group_id(1) * Q4_HC_WIDE;
   const global ushort *wr = W + (long)c * Q4_HC_LOW;
   ushort16 wv[Q4_HC_LOW / 16];
 #pragma unroll
@@ -933,6 +936,64 @@ Q4_GEMV_CD(2, 8, f16, Q4V_F16)
 Q4_GEMV_CD(2, 4, f16, Q4V_F16)
 Q4_GEMV_CD(4, 4, f16, Q4V_F16)
 
+// gemv_mx_m{C}d{D}_*: gemv_mx_* for M <= 8 rows (a batched decode step) with C output columns a sub-group and
+// D k-steps of weight loads in flight: every (row, column) sum runs k ascending in gemv_mx's expression and
+// reduce, so each row gets the bits it gets alone.
+#define Q4_GEMV_MXM(C, DD, SFX, XCVT)                                                            \
+  KERNEL(256) void gemv_mx_m##C##d##DD##_##SFX(global const ushort *X, int ald, global const uchar *W, global const uchar *S, \
+                                    global void *Y, int M, int N, int K, int out_mode, int yld) { \
+    const int lane = get_sub_group_local_id();                                                  \
+    const int n0 = (get_group_id(0) * 16 + get_sub_group_id()) * C;                             \
+    if (n0 >= N) return;                                                                        \
+    float4 acc[8][C];                                                                           \
+    _Pragma("unroll") for (int m = 0; m < 8; ++m)                                               \
+      _Pragma("unroll") for (int c = 0; c < C; ++c) acc[m][c] = (float4)(0.0f);                 \
+    for (int kb = lane * 16; kb < K; kb += 256 * DD) {                                          \
+      uchar16 wb[DD][C];                                                                        \
+      float sc[DD][C];                                                                          \
+      _Pragma("unroll") for (int u = 0; u < DD; ++u) {                                          \
+        const int k0 = min(kb + 256 * u, K - 16);                                               \
+        _Pragma("unroll") for (int c = 0; c < C; ++c) {                                         \
+          const int n = min(n0 + c, N - 1);                                                     \
+          wb[u][c] = vload16(0, W + (long)n * K + k0);                                          \
+          sc[u][c] = mx_scale(S[(long)n * (K / 32) + (k0 >> 5)]);                               \
+        }                                                                                       \
+      }                                                                                         \
+      _Pragma("unroll") for (int u = 0; u < DD; ++u) {                                          \
+        const int k0 = kb + 256 * u;                                                            \
+        if (k0 < K) {                                                                           \
+          float16 wf[C];                                                                        \
+          _Pragma("unroll") for (int c = 0; c < C; ++c) wf[c] = mx16(0, wb[u][c], sc[u][c]);    \
+          _Pragma("unroll") for (int m = 0; m < 8; ++m) {                                       \
+            if (m < M) {                                                                        \
+              const float16 xf = XCVT(vload16(0, X + (long)m * ald + k0));                      \
+              _Pragma("unroll") for (int c = 0; c < C; ++c) {                                   \
+                const float16 p = xf * wf[c];                                                   \
+                acc[m][c] += (p.s0123 + p.s4567) + (p.s89ab + p.scdef);                         \
+              }                                                                                 \
+            }                                                                                   \
+          }                                                                                     \
+        }                                                                                       \
+      }                                                                                         \
+    }                                                                                           \
+    _Pragma("unroll") for (int m = 0; m < 8; ++m) {                                             \
+      if (m >= M) break;                                                                        \
+      _Pragma("unroll") for (int c = 0; c < C; ++c) {                                           \
+        const float s = sub_group_reduce_add((acc[m][c].x + acc[m][c].y) + (acc[m][c].z + acc[m][c].w)); \
+        if (lane != 0 || n0 + c >= N) continue;                                                 \
+        const long at = (long)m * yld + n0 + c;                                                 \
+        if (out_mode == 0) ((global float *)Y)[at] = s;                                         \
+        else if (out_mode == 1) ((global ushort *)Y)[at] = f2bf(s);                             \
+        else if (out_mode == 2) ((global half *)Y)[at] = convert_half_rte(s);                   \
+        else ((global float *)Y)[at] = rbf(s);                                                  \
+      }                                                                                         \
+    }                                                                                           \
+  }
+Q4_GEMV_MXM(2, 4, bf16, Q4V_BF)
+Q4_GEMV_MXM(4, 2, bf16, Q4V_BF)
+Q4_GEMV_MXM(2, 4, f16, Q4V_F16)
+Q4_GEMV_MXM(4, 2, f16, Q4V_F16)
+
 // ---- TP exchange (allreduce over the peer mapping). Every rank ends with the same bits: the four
 // partials are always summed in rank order, ((p0 + p1) + p2) + p3, whoever arrived first.
 // ar_push3: this rank's partial into its slot on the three other cards (peer stores).
@@ -992,4 +1053,12 @@ KERNEL(256) void ar_step(global const float *IN, global float *PART, float r, in
   const int i = get_global_id(0);
   if (i >= n) return;
   PART[i] = IN[i] * 0.25f + r;
+}
+
+// gdn_conv_commit: a batched decode step's post-window conv states (SCR, one 3 x NCONV plane a row) into
+// each row's stream (MT[8 row + 2], the conv-in pointer gdn_pre read). Grid (rows, n / 256).
+KERNEL(256) void gdn_conv_commit(global const ulong *MT, global const half *SCR, int n) {
+  const int row = get_group_id(0), i = get_group_id(1) * 256 + get_local_id(0);
+  if (i >= n) return;
+  ((global half *)MT[row * 8 + 2])[i] = SCR[(long)row * n + i];
 }

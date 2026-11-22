@@ -119,6 +119,21 @@ pub const Card = struct {
     mt: [NLY]?*anyopaque = @splat(null),
 };
 
+/// Streams the engine holds at once (B rows of a batched decode step: the one-row kernel family keeps every
+/// row's sums at B <= 8, so a stream's output does not depend on how many share the step).
+pub const MAXS: usize = 8;
+
+/// One stream's state on one card; Card's s0..mt and qsa.ikc/pooled are views of the selected slot's.
+const SlotSt = struct {
+    s0: [NLY]?*anyopaque = @splat(null),
+    cin: [NLY]?*anyopaque = @splat(null),
+    kc: [NLY]?*anyopaque = @splat(null),
+    vc: [NLY]?*anyopaque = @splat(null),
+    mt: [NLY]?*anyopaque = @splat(null),
+    ikc: [NLY]?*anyopaque = @splat(null),
+    pooled: [NLY]?*anyopaque = @splat(null),
+};
+
 pub const Gen4 = struct {
     c: *ck.Ck,
     tp: l1.TP512,
@@ -136,7 +151,19 @@ pub const Gen4 = struct {
     hdump: ?[]const u8 = null,
     hostpos: bool = false, // Q4_TP_HOSTPOS: the position-as-argument path (the A/B for the recorded one)
     plerun: bool = false, // Q4_PLE_RUN: Ple.run (host syncs, pointer swap) instead of gatherHost + appendBlock
-    graph: ?Graph = null, // the recorded decode step (Q4_TP_GRAPH)
+    graphs: [MAXS]?Graph = @splat(null), // each slot's recorded decode step (Q4_TP_GRAPH)
+    queues: [R]ze.H = @splat(null), // the replays' command queues, one a card
+    nslots: usize = 1,
+    active: usize = 0,
+    st: [R][MAXS]SlotSt = undefined,
+    tails: [MAXS][2]?*anyopaque = @splat(.{ null, null }), // each slot's PLE window pair (card 0)
+    hists: [MAXS][2]u32 = @splat(.{ pleref.eos, pleref.eos }),
+    mtab: [R]?*anyopaque = @splat(null), // a batched step's per-layer stream tables, [NLY][MAXS][8] u64
+    convscr: [R]?*anyopaque = @splat(null), // a batched step's post-window conv states, [MAXS][3][NCONV_L] f16
+    kcommit: [R]ze.H = @splat(null),
+    bgraphs: [NBG]?GraphB = @splat(null), // recorded batched steps, keyed by their rows' slots in order
+    bclock: u64 = 0,
+    cur_mtab: ?*const [R]*anyopaque = null, // the tables a batched step being recorded reads
     recording: bool = false,
     ple_ev: ze.H = null, // host-signalled when a replayed step's PLE rows are in the pinned plane
     gpu_ns: i64 = 0, // replays: execute to drained, summed
@@ -151,11 +178,14 @@ pub const Gen4 = struct {
     }
 
     pub fn init(c: *ck.Ck) !*Gen4 {
-        return initOpts(c, std.c.getenv("Q4_TP_GRAPH") != null);
+        const ns: usize = if (std.c.getenv("Q4_SLOTS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 1 else 1;
+        return initOpts(c, std.c.getenv("Q4_TP_GRAPH") != null, ns);
     }
 
-    /// `graph`: one-row decode steps replay the recorded step (the server always does).
-    pub fn initOpts(c: *ck.Ck, graph: bool) !*Gen4 {
+    /// `graph`: one-row decode steps replay the recorded step (the server always does). `nslots`: streams
+    /// held at once (1..MAXS), each with its own state at the full context.
+    pub fn initOpts(c: *ck.Ck, graph: bool, nslots: usize) !*Gen4 {
+        if (nslots == 0 or nslots > MAXS) return error.BadSlots;
         dv.tp4_images = true;
         dv.attn_split64 = std.c.getenv("Q4_ATTN_S64") != null;
         const g = try gpa.create(Gen4);
@@ -164,11 +194,13 @@ pub const Gen4 = struct {
         g.hostpos = std.c.getenv("Q4_TP_HOSTPOS") != null;
         g.plerun = std.c.getenv("Q4_PLE_RUN") != null;
         g.want_graph = graph;
+        g.nslots = nslots;
         g.nofence = std.c.getenv("Q4_TP_NOFENCE") != null;
         g.plepush = std.c.getenv("Q4_PLE_PUSH") != null;
         g.split_gu = std.c.getenv("Q4_EXP_SPLIT") != null;
         g.exp_ks = std.c.getenv("Q4_EXP_KS") != null;
         dv.hc_up2 = std.c.getenv("Q4_HC_UP1") == null;
+        dv.mx_m4 = std.c.getenv("Q4_MX_M2") == null;
         if (std.c.getenv("Q4_GEN_HDUMP")) |e| g.hdump = std.mem.span(e);
         const t0 = l1.nowNs();
         g.tp = try l1.TP512.init(TMAX);
@@ -208,10 +240,57 @@ pub const Gen4 = struct {
             const p = try gpa.create(plem.Ple);
             p.* = try plem.Ple.init(c, g.dev(0), &g.tp.devs, TMAX, want);
             g.ple = p;
+            g.tails[0] = .{ p.tail, p.tail_next };
+            const z = try gpa.alloc(u8, pleref.NT * WIDE * 2);
+            defer gpa.free(z);
+            @memset(z, 0);
+            for (1..nslots) |sl| for (0..2) |k| {
+                const t = try g.dev(0).alloc(pleref.NT * WIDE * 2);
+                try g.dev(0).copyIn(t, z);
+                g.tails[sl][k] = t;
+            };
         }
+        for (0..R) |r| {
+            g.queues[r] = try g.dev(r).g.queue(0);
+            const d = g.dev(r);
+            g.mtab[r] = try d.alloc(NLY * MAXS * 8 * 8);
+            g.convscr[r] = try d.alloc(MAXS * 3 * NCONV_L * 2);
+            g.kcommit[r] = try d.kernel(try d.module(img.hc[0..]), "gdn_conv_commit", 256);
+            for (1..nslots) |sl| try allocSlot(g, r, sl);
+        }
+        for (1..nslots) |sl| {
+            try g.select(sl);
+            try g.resetStates();
+        }
+        try g.select(0);
         for (0..R) |r| std.debug.print("tp4: card {d} allocated {d:.2} GiB (context {d})\n", .{ r, @as(f64, @floatFromInt(g.dev(r).g.deviceBytes())) / (1 << 30), l1.ctx_len });
         std.debug.print("tp4: model resident, {d:.1} s\n", .{@as(f64, @floatFromInt(l1.nowNs() - t0)) / 1e9});
         return g;
+    }
+
+    /// Slot `sl`'s state behind the single-stream paths (prompt, step, snapshots, its recorded step).
+    pub fn select(g: *Gen4, sl: usize) !void {
+        if (sl >= g.nslots) return error.BadSlot;
+        if (sl == g.active and g.cd[0].s0[0] != null) return;
+        g.hists[g.active] = g.hist;
+        if (g.ple) |p| g.tails[g.active] = .{ p.tail, p.tail_next }; // Ple.run swaps them (resident mode)
+        for (0..R) |r| {
+            const cd = &g.cd[r];
+            const st = &g.st[r][sl];
+            cd.s0 = st.s0;
+            cd.cin = st.cin;
+            cd.kc = st.kc;
+            cd.vc = st.vc;
+            cd.mt = st.mt;
+            cd.qsa.ikc = st.ikc;
+            cd.qsa.pooled = st.pooled;
+        }
+        if (g.ple) |p| {
+            p.tail = g.tails[sl][0] orelse return error.NotLoaded;
+            p.tail_next = g.tails[sl][1] orelse return error.NotLoaded;
+        }
+        g.hist = g.hists[sl];
+        g.active = sl;
     }
 
     /// A fresh sequence: GDN states, conv histories and the PLE history to zero.
@@ -511,6 +590,7 @@ fn initCard(g: *Gen4, r: usize) !void {
         }
     }
     g.cd[r] = cd;
+    g.st[r][0] = .{ .s0 = cd.s0, .cin = cd.cin, .kc = cd.kc, .vc = cd.vc, .mt = cd.mt, .ikc = cd.qsa.ikc, .pooled = cd.qsa.pooled };
 }
 
 /// attn_decode's slices of SPLIT_ATTN keys a row can use. With the indexer on, a row attends to at most
@@ -522,6 +602,33 @@ fn attnSlices(q: *const l1.Qsa) usize {
     const all = (l1.ctx_len + split - 1) / split;
     if (!q.on) return all;
     return @min(all, (l1.QSA_TOP * 4 + 3 + split - 1) / split);
+}
+
+/// Slot `sl`'s own state on card r: GDN state and conv window a GDN layer; K/V, the MT table and the indexer
+/// caches an attention layer, all at the full context.
+fn allocSlot(g: *Gen4, r: usize, sl: usize) !void {
+    const d = g.dev(r);
+    var st: SlotSt = .{};
+    for (0..NLY) |li| {
+        if (l1.isAttnLayer(li)) {
+            st.kc[li] = try d.alloc(l1.ctx_len * 256 * 2);
+            st.vc[li] = try d.alloc(l1.ctx_len * 256 * 2);
+            const mt = try gpa.alloc(u64, TMAX * 8);
+            defer gpa.free(mt);
+            @memset(mt, 0);
+            for (0..TMAX) |t| {
+                mt[t * 8] = @intFromPtr(st.kc[li].?);
+                mt[t * 8 + 1] = @intFromPtr(st.vc[li].?);
+            }
+            st.mt[li] = try d.upload(std.mem.sliceAsBytes(mt));
+            st.ikc[li] = try d.alloc(l1.ctx_len * 128 * 2);
+            st.pooled[li] = try d.alloc((l1.ctx_len / 4) * 128 * 2);
+        } else {
+            st.s0[li] = try d.alloc(GV_L * 128 * 128 * 4);
+            st.cin[li] = try d.alloc(3 * NCONV_L * 2);
+        }
+    }
+    g.st[r][sl] = st;
 }
 
 // ---------------------------------------------------------------- the exchange
@@ -780,7 +887,7 @@ pub fn forwardRows(g: *Gen4, ids: []const i32, rows: usize, pos0: usize, want: u
     if (rows > TMAX or want > T or want > rows) return error.TooManyRows;
     if (pos0 + rows > l1.ctx_len) return error.ContextFull;
     if (rows == 1 and want == 1 and g.want_graph) {
-        if (g.graph == null) try record(g);
+        if (g.graphs[g.active] == null) try record(g);
         try pleIds(g, ids, 1);
         return replay(g, ids[0], pos0, out);
     }
@@ -804,7 +911,6 @@ pub fn forwardRows(g: *Gen4, ids: []const i32, rows: usize, pos0: usize, want: u
 /// quarter comes down into a pinned plane at its tail. Valid at any position (the position-free path).
 const Graph = struct {
     regs: [R]ze.H,
-    queues: [R]ze.H,
     hin: [R]*anyopaque, // pinned: [0] the id, [1] the position (i32)
     hout: [R]*anyopaque, // pinned: f32 [VOCAB_PER]
     used: usize, // exchange rounds the step uses (their events are reset after every replay)
@@ -820,7 +926,6 @@ fn record(g: *Gen4) !void {
     var imms: [R]ze.H = undefined;
     for (0..R) |r| {
         const d = g.dev(r);
-        gr.queues[r] = try d.g.queue(0);
         gr.regs[r] = try d.g.regularList(0);
         gr.hin[r] = try d.g.hostAlloc(64);
         gr.hout[r] = try d.g.hostAlloc(VOCAB_PER * 4);
@@ -852,12 +957,12 @@ fn record(g: *Gen4) !void {
     gr.used = g.xr;
     gr.launches = (dv.launch_count - l0) / R;
     g.xr = 0;
-    g.graph = gr;
-    std.debug.print("tp4: decode step recorded, {d} launches a card, {d} exchange rounds\n", .{ gr.launches, gr.used });
+    g.graphs[g.active] = gr;
+    std.debug.print("tp4: slot {d}'s decode step recorded, {d} launches a card, {d} exchange rounds\n", .{ g.active, gr.launches, gr.used });
 }
 
 fn replay(g: *Gen4, id: i32, pos: usize, out: []f32) !void {
-    const gr = &(g.graph orelse return error.NotLoaded);
+    const gr = &(g.graphs[g.active] orelse return error.NotLoaded);
     for (0..R) |r| {
         const w: [*]i32 = @ptrCast(@alignCast(gr.hin[r]));
         w[0] = id;
@@ -869,7 +974,7 @@ fn replay(g: *Gen4, id: i32, pos: usize, out: []f32) !void {
     const t0 = l1.nowNs();
     for (0..R) |r| {
         var one = [1]ze.H{gr.regs[r]};
-        try ze.check(g.dev(r).g.api.zeCommandQueueExecuteCommandLists(gr.queues[r], 1, &one, null));
+        try ze.check(g.dev(r).g.api.zeCommandQueueExecuteCommandLists(g.queues[r], 1, &one, null));
     }
     // the PLE rows are read while embed and layer 0 run; card 0 waits for this signal at layer 1. It is
     // signalled even if the read fails, so a submitted step always drains.
@@ -878,7 +983,7 @@ fn replay(g: *Gen4, id: i32, pos: usize, out: []f32) !void {
         try ze.check(g.dev(0).g.api.zeEventHostSignal(g.ple_ev));
         try gathered;
     }
-    for (0..R) |r| try ze.check(g.dev(r).g.api.zeCommandQueueSynchronize(gr.queues[r], std.math.maxInt(u64)));
+    for (0..R) |r| try ze.check(g.dev(r).g.api.zeCommandQueueSynchronize(g.queues[r], std.math.maxInt(u64)));
     if (g.ple != null) try ze.check(g.dev(0).g.api.zeEventHostReset(g.ple_ev));
     g.gpu_ns += l1.nowNs() - t0;
     gr.replays += 1;
@@ -908,6 +1013,13 @@ fn setInputs(g: *Gen4, ids: []const i32, rows: usize, pos0: usize) !void {
 /// Every launch of a forward, appended to each card's current list (no host sync in here unless PLE,
 /// xcheck or a dump asks for one).
 fn body(g: *Gen4, ids: []const i32, rows: usize, pos0: usize, want: usize) !void {
+    return bodyB(g, ids, rows, pos0, want, null);
+}
+
+/// `batch` (forwardMulti): the rows are one-row windows of different streams; else consecutive rows of the
+/// selected slot's stream from pos0.
+fn bodyB(g: *Gen4, ids: []const i32, rows: usize, pos0: usize, want: usize, batch: ?[]const Row) !void {
+    _ = ids;
     // embed: each card gathers the rows from the vocab quarter that holds them
     for (0..R) |r| {
         const d = g.dev(r);
@@ -919,13 +1031,15 @@ fn body(g: *Gen4, ids: []const i32, rows: usize, pos0: usize, want: usize) !void
         try dv.hcInit(d, cd.a, g.layers[0][r].dA, rows);
     }
     for (0..NLY) |li| {
-        if (li == 1) if (g.ple) |p| try pleLayer1(g, p, ids, rows);
+        if (li == 1) if (g.ple) |p| try pleLayer1B(g, p, rows, batch);
         try dumpCard0(g, li, "hIn", g.cd[0].a.h, rows * WIDE, 2);
         try xcheck(g, li, "hIn", pickH, rows * WIDE * 2);
         for (0..R) |r| try dv.hcReadout(g.dev(r), g.cd[r].a, g.layers[li][r].dA, rows, true);
         try dumpCard0(g, li, "mixedA", g.cd[0].a.mixed, rows * D, 2);
         for (0..R) |r| {
-            if (l1.isAttnLayer(li)) try attnCard(g, r, li, rows, pos0) else try gdnCard(g, r, li, rows);
+            if (batch) |bt| {
+                if (l1.isAttnLayer(li)) try attnMulti(g, r, li, bt) else try gdnMulti(g, r, li, bt.len);
+            } else if (l1.isAttnLayer(li)) try attnCard(g, r, li, rows, pos0) else try gdnCard(g, r, li, rows);
         }
         try exchange(g, rows, true, allCards(g));
         try dumpCard0(g, li, "br", g.cd[0].a.branch, rows * D, 4);
@@ -1015,6 +1129,284 @@ fn replayProbe(g: *Gen4, id: i32, pos: usize, n: usize) !void {
     });
 }
 
+/// One row of a batched decode step: stream `slot`'s next token `id` at position `pos`.
+pub const Row = struct { slot: usize, id: i32, pos: usize };
+
+/// One decode row for each of up to MAXS distinct streams, in one forward on the immediate lists: GDN and
+/// attention read each row's stream through a per-layer table (the 27B multi-stream MT form), the indexer
+/// and the PLE window run a row at a time on the row's own caches; everything else is per row already. The
+/// rows' logits into out ([rows][VOCAB]). Each row's sums are the ones it gets alone (the one-row kernel
+/// family at B <= 8), so a stream's tokens don't depend on who it shares the step with.
+pub fn forwardMulti(g: *Gen4, rows: []const Row, out: []f32) !void {
+    const B = rows.len;
+    if (B == 0 or B > MAXS or B > g.nslots) return error.TooManyRows;
+    for (rows, 0..) |row, i| {
+        if (row.slot >= g.nslots or row.pos + 1 > l1.ctx_len) return error.ContextFull;
+        for (rows[0..i]) |o| if (o.slot == row.slot) return error.SlotTwice;
+    }
+    errdefer endForward(g) catch {};
+    var ids: [MAXS]i32 = undefined;
+    var pos: [MAXS]i32 = undefined;
+    for (rows, 0..) |row, b| {
+        ids[b] = row.id;
+        pos[b] = @intCast(row.pos);
+    }
+    // PLE: each row's n-gram ids from its own stream's history (the selected slot's lives in g.hist)
+    if (g.ple) |p| {
+        g.hists[g.active] = g.hist;
+        for (rows, 0..) |row, b| {
+            const h = g.hists[row.slot];
+            pleref.idsFor(@intCast(row.id), h[1], h[0], &g.pleIdsBuf[b]);
+            g.hists[row.slot] = .{ h[1], @intCast(row.id) };
+        }
+        g.hist = g.hists[g.active];
+        if (!g.want_graph) try p.gatherHost(g.pleIdsBuf[0..B], B);
+    }
+    if (g.want_graph) return replayB(g, rows, ids[0..B], pos[0..B], out);
+    // the streams' tables: [layer][row] = K, V, conv in, conv out (a scratch row), state in, state out, row, 1
+    const tab = try gpa.alloc(u64, NLY * MAXS * 8);
+    defer gpa.free(tab);
+    for (0..R) |r| {
+        try fillTables(g, r, rows, tab);
+        const d = g.dev(r);
+        try d.copyIn(g.mtab[r].?, std.mem.sliceAsBytes(tab));
+        try d.copyIn(g.cd[r].ids, std.mem.sliceAsBytes(ids[0..B]));
+        try d.copyIn(g.cd[r].aa.pos, std.mem.sliceAsBytes(pos[0..B]));
+    }
+    try bodyB(g, ids[0..B], B, 0, B, rows);
+    try endForward(g);
+    const q = try gpa.alloc(f32, B * VOCAB_PER);
+    defer gpa.free(q);
+    for (0..R) |r| {
+        try g.dev(r).read(g.cd[r].logq, std.mem.sliceAsBytes(q));
+        for (0..B) |w| @memcpy(out[w * VOCAB + r * VOCAB_PER ..][0..VOCAB_PER], q[w * VOCAB_PER ..][0..VOCAB_PER]);
+    }
+}
+
+/// forwardMulti through the recorded step for these slots (recorded on first use).
+fn replayB(g: *Gen4, rows: []const Row, ids: []const i32, pos: []const i32, out: []f32) !void {
+    const B = rows.len;
+    var key: [MAXS]u8 = @splat(0xff);
+    for (rows, 0..) |row, b| key[b] = @intCast(row.slot);
+    var gr: ?*GraphB = null;
+    for (&g.bgraphs) |*e| if (e.*) |*x| if (x.n == B and std.mem.eql(u8, &x.key, &key)) {
+        gr = x;
+    };
+    const G = gr orelse try recordB(g, rows, key);
+    g.bclock += 1;
+    G.last = g.bclock;
+    const kcard: ?usize = if (std.c.getenv("Q4_KPROF")) |v| (std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0) % R else null;
+    const prof = kcard != null and g.bclock == 12 and dv.kp.dev != null;
+    if (prof) for (dv.kp.ev[0..dv.kp.n]) |e| try ze.check(g.dev(kcard.?).g.api.zeEventHostReset(e));
+    defer if (prof) {
+        std.debug.print("tp4: batched replay ({d} rows), kernel profile of card {d}:\n", .{ B, kcard.? });
+        dv.kprofEnd(g.dev(kcard.?)) catch {};
+    };
+    for (0..R) |r| {
+        const w: [*]i32 = @ptrCast(@alignCast(G.hin[r]));
+        @memcpy(w[0..B], ids);
+        @memcpy(w[MAXS..][0..B], pos);
+    }
+    for (0..R) |r| {
+        var one = [1]ze.H{G.regs[r]};
+        try ze.check(g.dev(r).g.api.zeCommandQueueExecuteCommandLists(g.queues[r], 1, &one, null));
+    }
+    if (g.ple) |p| {
+        const gathered = p.gatherHost(g.pleIdsBuf[0..B], B);
+        try ze.check(g.dev(0).g.api.zeEventHostSignal(g.ple_ev));
+        try gathered;
+    }
+    for (0..R) |r| try ze.check(g.dev(r).g.api.zeCommandQueueSynchronize(g.queues[r], std.math.maxInt(u64)));
+    if (g.ple != null) try ze.check(g.dev(0).g.api.zeEventHostReset(g.ple_ev));
+    for (0..R) |r| {
+        const q: [*]const f32 = @ptrCast(@alignCast(G.hout[r]));
+        for (0..B) |w| @memcpy(out[w * VOCAB + r * VOCAB_PER ..][0..VOCAB_PER], q[w * VOCAB_PER ..][0..VOCAB_PER]);
+    }
+    for (g.evs[0 .. G.used * R]) |e| try ze.check(g.dev(0).g.api.zeEventHostReset(e));
+}
+
+fn mtOf(g: *Gen4, r: usize, li: usize) *anyopaque {
+    const base = if (g.cur_mtab) |t| t[r] else g.mtab[r].?;
+    return dv.off(base, li * MAXS * 8 * 8);
+}
+
+const NBG: usize = 16;
+
+/// A batched decode step recorded for one ordered set of slots: its own stream tables (they depend only on
+/// the slots), the ids and positions up from pinned words at the head, each card's logits rows down.
+const GraphB = struct {
+    key: [MAXS]u8,
+    n: usize,
+    regs: [R]ze.H,
+    mtab: [R]*anyopaque,
+    hin: [R]*anyopaque, // pinned: B ids then B positions (i32)
+    hout: [R]*anyopaque, // pinned: f32 [B][VOCAB_PER]
+    used: usize,
+    last: u64,
+};
+
+/// The stream tables of `rows` on card r, [NLY][MAXS][8] u64.
+fn fillTables(g: *Gen4, r: usize, rows: []const Row, tab: []u64) !void {
+    @memset(tab, 0);
+    for (0..NLY) |li| for (rows, 0..) |row, b| {
+        const st = &g.st[r][row.slot];
+        const e = tab[(li * MAXS + b) * 8 ..][0..8];
+        if (l1.isAttnLayer(li)) {
+            e[0] = @intFromPtr(st.kc[li] orelse return error.NotLoaded);
+            e[1] = @intFromPtr(st.vc[li] orelse return error.NotLoaded);
+        } else {
+            e[2] = @intFromPtr(st.cin[li] orelse return error.NotLoaded);
+            e[3] = @intFromPtr(dv.off(g.convscr[r].?, b * 3 * NCONV_L * 2));
+            e[4] = @intFromPtr(st.s0[li] orelse return error.NotLoaded);
+            e[5] = e[4];
+        }
+        e[6] = b;
+        e[7] = 1;
+    };
+}
+
+fn recordB(g: *Gen4, rows: []const Row, key: [MAXS]u8) !*GraphB {
+    if (g.xcheck or g.hdump != null) return error.GraphNeedsPlainPath;
+    // a free entry, else the least recently used
+    var at: usize = 0;
+    for (g.bgraphs, 0..) |e, i| {
+        if (e == null) {
+            at = i;
+            break;
+        }
+        if (e.?.last < g.bgraphs[at].?.last) at = i;
+    }
+    var gr: GraphB = if (g.bgraphs[at]) |old| old else undefined;
+    const fresh = g.bgraphs[at] == null;
+    const tab = try gpa.alloc(u64, NLY * MAXS * 8);
+    defer gpa.free(tab);
+    var imms: [R]ze.H = undefined;
+    for (0..R) |r| {
+        const d = g.dev(r);
+        if (fresh) {
+            gr.regs[r] = try d.g.regularList(0);
+            gr.mtab[r] = try d.alloc(NLY * MAXS * 8 * 8);
+            gr.hin[r] = try d.g.hostAlloc(MAXS * 8);
+            gr.hout[r] = try d.g.hostAlloc(MAXS * VOCAB_PER * 4);
+        } else try ze.check(d.g.api.zeCommandListReset(gr.regs[r]));
+        try fillTables(g, r, rows, tab);
+        try d.copyIn(gr.mtab[r], std.mem.sliceAsBytes(tab));
+        imms[r] = d.list;
+        d.list = gr.regs[r];
+    }
+    defer for (0..R) |r| {
+        g.dev(r).list = imms[r];
+    };
+    const B = rows.len;
+    for (0..R) |r| {
+        const d = g.dev(r);
+        try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, g.cd[r].ids, gr.hin[r], B * 4, null, 0, null));
+        try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, g.cd[r].aa.pos, dv.off(gr.hin[r], MAXS * 4), B * 4, null, 0, null));
+    }
+    if (std.c.getenv("Q4_KPROF")) |v| try dv.kprofBegin(g.dev((std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0) % R));
+    g.cur_mtab = &gr.mtab;
+    g.recording = true;
+    defer {
+        g.cur_mtab = null;
+        g.recording = false;
+    }
+    var ids: [MAXS]i32 = @splat(0);
+    try bodyB(g, ids[0..B], B, 0, B, rows);
+    for (0..R) |r| {
+        const d = g.dev(r);
+        try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, gr.hout[r], g.cd[r].logq, B * VOCAB_PER * 4, null, 0, null));
+        try ze.check(d.g.api.zeCommandListClose(gr.regs[r]));
+    }
+    gr.used = g.xr;
+    g.xr = 0;
+    gr.key = key;
+    gr.n = B;
+    g.bgraphs[at] = gr;
+    return &(g.bgraphs[at].?);
+}
+
+/// gdnCard for a batch: gdn_pre and gdn_step take each row's conv window and state from the table, the
+/// post-window conv states land in scratch rows and gdn_conv_commit puts each into its stream.
+fn gdnMulti(g: *Gen4, r: usize, li: usize, B: usize) !void {
+    const d = g.dev(r);
+    const cd = &g.cd[r];
+    const L = &g.layers[li][r];
+    const w = L.dw orelse return error.NotLoaded;
+    var a = cd.ga;
+    a.p = cd.pout;
+    const mt = mtOf(g, r, li);
+    try dv.gemmMx(d, cd.a.mixed, L.wq orelse return error.NotLoaded, cd.pout, B, GDN_W_L, D, 2, GDN_IN_L, false);
+    try d.launch(d.k.gdn_pre, .{ .x = @intCast(B), .y = NCONV_L / 256 }, .{
+        a.p, a.cin, a.cout, w.conv, w.alog, w.dt, a.q, a.k, a.v, a.g, a.beta,
+        @as(i32, @intCast(B)), @as(?*anyopaque, null), mt,
+    });
+    try d.launch(d.k.gdn_step, .{ .x = 16, .y = GV_L, .z = @intCast(B) }, .{
+        a.q, a.k, a.v, a.g, a.beta, a.s0, a.s0, a.y, @as(i32, @intCast(B)),
+        @as(?*anyopaque, null), @as(?*anyopaque, null), @as(?*anyopaque, null), mt,
+    });
+    try d.launch(d.k.gated_norm, .{ .x = @intCast(B) }, .{
+        a.y, a.p, w.gnorm, a.h, a.ahi, a.alo, dv.EPS, @as(i32, 64), @as(i32, 0),
+        @as(?*anyopaque, null), @as(?*anyopaque, null), @as(i32, 0),
+    });
+    try dv.gemmMx(d, a.h, L.wout orelse return error.NotLoaded, sendBuf(g, r), B, D, VD_L, 0, D, true);
+    const n: i32 = @intCast(3 * NCONV_L);
+    try d.launch(g.kcommit[r], .{ .x = @intCast(B), .y = @intCast((3 * NCONV_L + 255) / 256) }, .{ mt, g.convscr[r].?, n });
+}
+
+/// attnCard for a batch: the indexer a row at a time against the row's stream's caches, then attention over
+/// the table (K/V where each row's stream keeps them, positions from POS).
+fn attnMulti(g: *Gen4, r: usize, li: usize, bt: []const Row) !void {
+    const d = g.dev(r);
+    const cd = &g.cd[r];
+    const L = &g.layers[li][r];
+    const B = bt.len;
+    const q = &cd.qsa;
+    const mt = mtOf(g, r, li);
+    try dv.gemmMx(d, cd.a.mixed, L.iqk orelse return error.NotLoaded, q.ip, B, 640, D, 1, 640, false);
+    const gq = L.gq orelse return error.NotLoaded;
+    const gk = L.gk orelse return error.NotLoaded;
+    const ys: usize = @min(256, (q.maxblocks + 7) / 8);
+    if (q.on) for (bt, 0..) |row, b| {
+        const st = &g.st[r][row.slot];
+        const ikc = st.ikc[li] orelse return error.NotLoaded;
+        const pooled = st.pooled[li] orelse return error.NotLoaded;
+        const po = dv.off(cd.aa.pos, b * 4);
+        const ip = dv.off(q.ip, b * 640 * 2);
+        const iq = dv.off(q.iq, b * 4 * 128 * 2);
+        try d.launch(q.k_iq, .{ .x = 4 }, .{ ip, gq, cd.aa.invf, iq, @as(i32, 0), po });
+        try d.launch(q.k_ikc, .{ .x = 1 }, .{ ip, ikc, @as(i32, 1), po });
+        try d.launch(q.k_pool, .{ .x = 1 }, .{ ikc, gk, cd.aa.invf, pooled, @as(i32, 0), po });
+        try d.launch(q.k_scores, .{ .x = 1, .y = @intCast(ys) }, .{ iq, pooled, q.sc, @as(i32, @intCast(q.maxblocks)), @as(i32, 0), po });
+        try d.launch(q.k_select, .{ .x = 1 }, .{
+            q.sc, dv.off(q.ids, b * l1.QSA_IDW * 4), dv.off(q.nkr, b * 4), dv.off(q.spr, b * 4), @as(i32, @intCast(q.maxblocks)), @as(i32, 0), po,
+        });
+    };
+    try dv.gemmMx(d, cd.a.mixed, L.aq orelse return error.NotLoaded, cd.aa.p, B, AQW_L, D, 2, ATT_IN_L, false);
+    try dv.gemmMx(d, cd.a.mixed, L.ak orelse return error.NotLoaded, dv.off(cd.aa.p, AQW_L * 2), B, 256, D, 2, ATT_IN_L, false);
+    try dv.gemmMx(d, cd.a.mixed, L.av orelse return error.NotLoaded, dv.off(cd.aa.p, (AQW_L + 256) * 2), B, 256, D, 2, ATT_IN_L, false);
+    var a = cd.aa;
+    a.qn = L.qn orelse return error.NotLoaded;
+    a.kn = L.kn orelse return error.NotLoaded;
+    try d.launch(d.k.attn_prep, .{ .x = @intCast(B) }, .{
+        a.p, a.qn, a.kn, a.invf, a.q, a.p, a.p, @as(i32, 0), dv.EPS,
+        @as(?*anyopaque, null), mt, a.pos, @as(i32, 0), @as(i32, 0),
+    });
+    const ns = attnSlices(q);
+    const ids: ?*anyopaque = if (q.on) q.ids else null;
+    const nkr: ?*anyopaque = if (q.on) q.nkr else null;
+    const spr: ?*anyopaque = if (q.on) q.spr else null;
+    try d.launch(d.k.attn_decode, .{ .x = @intCast(ns), .y = ATT_QPARTS, .z = @intCast(B) }, .{
+        a.q, a.p, a.p, a.pm, a.pl, a.po, @as(i32, 0), @as(i32, @intCast(ns)), @as(f32, 1.0 / 16.0),
+        @as(?*anyopaque, null), mt, a.pos, @as(i32, 0), ids, nkr, spr,
+    });
+    try d.launch(d.k.attn_merge, .{ .x = AQ_L, .y = @intCast(B) }, .{
+        a.pm, a.pl, a.po, a.y, @as(i32, 0), @as(i32, @intCast(ns)),
+        @as(?*anyopaque, null), a.pos, ids, nkr, spr,
+    });
+    try dv.attnGate(d, a, B);
+    try dv.gemmMx(d, a.h, L.awo orelse return error.NotLoaded, sendBuf(g, r), B, D, OD_L, 0, D, true);
+}
+
 /// The PLE block's host half, before any launch of the forward: the rows' n-gram ids (from the history),
 /// the streamed table rows into the pinned plane, the history advanced.
 fn pleHost(g: *Gen4, ids: []const i32, rows: usize) !void {
@@ -1038,8 +1430,7 @@ fn pleIds(g: *Gen4, ids: []const i32, rows: usize) !void {
 
 /// PLE on card 0 (the NVMe stream lives there), then its h to the other three. Cards 1-3 first say their
 /// h is free (their layer-0 writeback done), card 0 waits for that before it overwrites them.
-fn pleLayer1(g: *Gen4, p: *plem.Ple, ids: []const i32, rows: usize) !void {
-    _ = ids;
+fn pleLayer1B(g: *Gen4, p: *plem.Ple, rows: usize, batch: ?[]const Row) !void {
     const i = g.xr;
     if (i + 2 > NEX) return error.TooManyExchanges;
     g.xr += 2;
@@ -1052,7 +1443,12 @@ fn pleLayer1(g: *Gen4, p: *plem.Ple, ids: []const i32, rows: usize) !void {
         var we = [1]ze.H{g.ple_ev};
         try ze.check(d0.g.api.zeCommandListAppendWaitOnEvents(d0.list, 1, &we));
     }
-    if (p.mode == .stream and !g.plerun) try p.appendBlock(rows, g.cd[0].a.h) else try p.run(g.pleIdsBuf[0..rows], rows, g.cd[0].a.h);
+    if (batch) |bt| {
+        if (p.mode != .stream) return error.BatchNeedsStreamedPle;
+        var tins: [MAXS]*anyopaque = undefined;
+        for (bt, 0..) |row, b| tins[b] = g.tails[row.slot][0] orelse return error.NotLoaded;
+        try p.appendBlockRows(bt.len, g.cd[0].a.h, tins[0..bt.len]);
+    } else if (p.mode == .stream and !g.plerun) try p.appendBlock(rows, g.cd[0].a.h) else try p.run(g.pleIdsBuf[0..rows], rows, g.cd[0].a.h);
     if (g.plepush) for (1..R) |r| try ze.check(d0.g.api.zeCommandListAppendMemoryCopy(d0.list, g.cd[r].a.h, g.cd[0].a.h, rows * WIDE * 2, null, 0, null));
     try ze.check(d0.g.api.zeCommandListAppendSignalEvent(d0.list, g.evs[(i + 1) * R]));
     for (1..R) |r| {
@@ -1072,6 +1468,93 @@ fn pleLayer1(g: *Gen4, p: *plem.Ple, ids: []const i32, rows: usize) !void {
 /// The TP4 counterpart of Q4_MODE=gen: a prompt (Q4_GEN_PROMPT or Q4_GEN_PROMPT_FILE), prefilled in
 /// Q4_CHUNK-row chunks, then Q4_GEN_TOKENS greedy steps. Q4_GEN_LOGDUMP=path writes the prompt's last
 /// row's logits and every step's, f32 [VOCAB] each, in order; Q4_GEN_IDS_OUT=path the generated ids.
+/// Q4_MULTI=K (with Q4_SLOTS=N): N prompts, each decoded alone (its slot selected, the recorded step) for K
+/// greedy tokens, then all N prefilled again and decoded together through forwardMulti. Every stream's
+/// logits must be the same bytes both ways; prints the per-step times of both.
+fn runMulti(g: *Gen4, tok: anytype, base: []const u8, k: usize) !void {
+    const N = g.nslots;
+    const words = [_][]const u8{ " Answer briefly.", " Explain step by step.", " Use a short list.", " Be precise.", " Give an example.", " Use one paragraph.", " Mention a caveat.", " End with a question." };
+    var pids: [MAXS][]u32 = undefined;
+    for (0..N) |sl| {
+        const txt = try std.fmt.allocPrint(gpa, "{s}{s}", .{ base, words[sl] });
+        defer gpa.free(txt);
+        pids[sl] = try tok.encode(gpa, txt);
+    }
+    const alone = try gpa.alloc(f32, N * k * VOCAB);
+    defer gpa.free(alone);
+    const together = try gpa.alloc(f32, N * k * VOCAB);
+    defer gpa.free(together);
+    var toks: [MAXS][64]u32 = undefined;
+    const pl = try gpa.alloc(f32, MAXS * VOCAB);
+    defer gpa.free(pl);
+    var nxt: [MAXS]u32 = undefined;
+    var pos: [MAXS]usize = undefined;
+    for (0..2) |phase| {
+        for (0..N) |sl| {
+            try g.select(sl);
+            try g.resetStates();
+            const ids = try gpa.alloc(i32, pids[sl].len);
+            defer gpa.free(ids);
+            for (pids[sl], 0..) |id, i| ids[i] = @intCast(id);
+            var at: usize = 0;
+            while (at < ids.len) {
+                const end = l1.chunkEnd(at, ids.len);
+                try forwardRows(g, ids[at..end], end - at, at, if (end == ids.len) 1 else 0, pl[sl * VOCAB ..][0..VOCAB]);
+                at = end;
+            }
+            nxt[sl] = l1.argmaxRow(pl[sl * VOCAB ..][0..VOCAB], 0, VOCAB);
+            pos[sl] = ids.len;
+        }
+        var ns: i64 = 0;
+        for (0..k) |step| {
+            if (phase == 0) {
+                for (0..N) |sl| {
+                    try g.select(sl);
+                    var one = [1]i32{@intCast(nxt[sl])};
+                    toks[sl][step] = nxt[sl];
+                    const t0 = l1.nowNs();
+                    try forwardRows(g, &one, 1, pos[sl], 1, pl[0..VOCAB]);
+                    ns += l1.nowNs() - t0;
+                    @memcpy(alone[(sl * k + step) * VOCAB ..][0..VOCAB], pl[0..VOCAB]);
+                    nxt[sl] = l1.argmaxRow(pl[0..VOCAB], 0, VOCAB);
+                    pos[sl] += 1;
+                }
+            } else {
+                var rows: [MAXS]Row = undefined;
+                for (0..N) |sl| {
+                    rows[sl] = .{ .slot = sl, .id = @intCast(nxt[sl]), .pos = pos[sl] };
+                    if (toks[sl][step] != nxt[sl]) std.debug.print("multi: stream {d} step {d}: token {d} vs {d} alone\n", .{ sl, step, nxt[sl], toks[sl][step] });
+                }
+                const t0 = l1.nowNs();
+                try forwardMulti(g, rows[0..N], pl[0 .. N * VOCAB]);
+                ns += l1.nowNs() - t0;
+                for (0..N) |sl| {
+                    @memcpy(together[(sl * k + step) * VOCAB ..][0..VOCAB], pl[sl * VOCAB ..][0..VOCAB]);
+                    nxt[sl] = l1.argmaxRow(pl[sl * VOCAB ..][0..VOCAB], 0, VOCAB);
+                    pos[sl] += 1;
+                }
+            }
+        }
+        const per = @as(f64, @floatFromInt(ns)) / 1e6 / @as(f64, @floatFromInt(k));
+        std.debug.print("multi: {s}: {d:.1} ms a step for {d} streams ({d:.1} tok/s together)\n", .{ if (phase == 0) "alone, one stream after another" else "together (forwardMulti)", per, N, @as(f64, @floatFromInt(N)) * 1e3 / per });
+    }
+    var bad: usize = 0;
+    for (0..N) |sl| {
+        var first: ?usize = null;
+        for (0..k) |step| {
+            const a = alone[(sl * k + step) * VOCAB ..][0..VOCAB];
+            const b = together[(sl * k + step) * VOCAB ..][0..VOCAB];
+            if (!std.mem.eql(u8, std.mem.sliceAsBytes(a), std.mem.sliceAsBytes(b))) {
+                if (first == null) first = step;
+                bad += 1;
+            }
+        }
+        std.debug.print("multi: stream {d}: {s}\n", .{ sl, if (first) |f| try std.fmt.allocPrint(gpa, "logits differ from step {d}", .{f}) else "logits byte-identical alone and together" });
+        gpa.free(pids[sl]);
+    }
+    std.debug.print("MULTI {s}: {d} streams x {d} steps\n", .{ if (bad == 0) "PASS" else "FAIL", N, k });
+}
+
 pub fn runGen4() !void {
     if (l1.serverPid()) |pid| {
         std.debug.print("gen4: the :8022 server (pid {d}) holds the cards; stop it first (flash-stop.sh)\n", .{pid});
@@ -1099,6 +1582,7 @@ pub fn runGen4() !void {
     // the server's chunking by default (l1.chunkEnd); Q4_CHUNK=n: fixed n-row chunks
     var chunk: usize = 0;
     if (std.c.getenv("Q4_CHUNK")) |v| chunk = @min(TMAX, std.fmt.parseInt(usize, std.mem.span(v), 10) catch TMAX);
+    if (std.c.getenv("Q4_MULTI")) |v| return runMulti(g, &tok, ptxt, @min(64, std.fmt.parseInt(usize, std.mem.span(v), 10) catch 16));
     const pids = try tok.encode(gpa, ptxt);
     defer gpa.free(pids);
     if (pids.len == 0 or pids.len + ngen >= l1.ctx_len) return error.PromptTooLong;
@@ -1164,7 +1648,7 @@ pub fn runGen4() !void {
     }
     if (std.c.getenv("Q4_TP_REPLAY")) |v| try replayProbe(g, @intCast(next), pids.len + steps, std.fmt.parseInt(usize, std.mem.span(v), 10) catch 20);
     const ms = @as(f64, @floatFromInt(dec_ns)) / 1e6 / @as(f64, @floatFromInt(@max(steps, 1)));
-    if (g.graph) |gr| std.debug.print("gen4: replays {d}, execute-to-drained {d:.2} ms a step\n", .{ gr.replays, @as(f64, @floatFromInt(g.gpu_ns)) / 1e6 / @as(f64, @floatFromInt(@max(gr.replays, 1))) });
+    if (g.graphs[g.active]) |gr| std.debug.print("gen4: replays {d}, execute-to-drained {d:.2} ms a step\n", .{ gr.replays, @as(f64, @floatFromInt(g.gpu_ns)) / 1e6 / @as(f64, @floatFromInt(@max(gr.replays, 1))) });
     std.debug.print("gen4: generated ids {any}\n", .{out.items});
     if (std.c.getenv("Q4_GEN_IDS_OUT")) |v| {
         var s = std.ArrayList(u8).empty;
