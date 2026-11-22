@@ -40,6 +40,8 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         .{ "glue_q4tp4", "zig/kernels/xpu/qwen27/glue.cl", " -DQ27_GATE_SIGMOID -DQ27_TP=4 -DQ27_D=2560 -DQ27_D512=5 -DQ27_AQ=6 -DQ27_AKV=1 -DQ27_GQA=6 -DQ27_QPG=6 -DQ27_QPARTS=1" },
         // QPG 2: a slice's 6 heads over 3 sub-groups (each head's sums are its own, so the bits do not move; QPG 1 and a 4-key-deep prefetch both measured slower)
         .{ "decode_q4tp4", "zig/kernels/xpu/qwen27/decode.cl", " -DQ27_QSA -DQ27_SPLIT=256 -DQ27_TP=4 -DQ27_D=2560 -DQ27_D512=5 -DQ27_AQ=6 -DQ27_AKV=1 -DQ27_GQA=6 -DQ27_QPG=2 -DQ27_QPARTS=3" },
+        // the same at 64-key slices (Q4_ATTN_S64: shorter serial chains, a different merge: CPU-gated)
+        .{ "decode_q4tp4s64", "zig/kernels/xpu/qwen27/decode.cl", " -DQ27_QSA -DQ27_SPLIT=64 -DQ27_TP=4 -DQ27_D=2560 -DQ27_D512=5 -DQ27_AQ=6 -DQ27_AKV=1 -DQ27_GQA=6 -DQ27_QPG=2 -DQ27_QPARTS=3" },
         .{ "tp", "zig/kernels/xpu/tp.cl", "" },
         .{ "glue_g4s", "zig/kernels/xpu/gemma4/glue_g4.cl", " -I zig/kernels/xpu/gemma4" },
         .{ "glue_g4g", "zig/kernels/xpu/gemma4/glue_g4.cl", " -DHD=512 -I zig/kernels/xpu/gemma4" },
@@ -128,6 +130,7 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         \\pub const qsa align(8) = @embedFile("qsa_q4.bin").*;
         \\pub const glue_tp4 align(8) = @embedFile("glue_q4tp4.bin").*;
         \\pub const decode_tp4 align(8) = @embedFile("decode_q4tp4.bin").*;
+        \\pub const decode_tp4s64 align(8) = @embedFile("decode_q4tp4s64.bin").*;
         \\
     ) });
     const ze_mod = zeModule(b, target, optimize);

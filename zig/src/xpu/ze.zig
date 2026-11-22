@@ -39,6 +39,7 @@ pub const Api = struct {
     zeEventCreate: *const fn (H, *const EventDesc, *H) callconv(.c) u32,
     zeEventHostSynchronize: *const fn (H, u64) callconv(.c) u32,
     zeEventHostReset: *const fn (H) callconv(.c) u32,
+    zeEventHostSignal: *const fn (H) callconv(.c) u32,
     zeEventQueryKernelTimestamp: *const fn (H, *KernelTimestampResult) callconv(.c) u32,
     zeEventDestroy: *const fn (H) callconv(.c) u32,
     zeEventPoolDestroy: *const fn (H) callconv(.c) u32,

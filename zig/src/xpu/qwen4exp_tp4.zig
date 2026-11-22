@@ -93,6 +93,7 @@ pub const Card = struct {
     ktop: ze.H,
     kpart: ze.H,
     kgu: ze.H, // fn_expert_gemv1_gu: a decode row's gate and up in one launch
+    kks: ze.H, // fn_expert_ks: K split over 4 sub-groups (Q4_EXP_KS; reorders the K sum)
     a: dv.HcA,
     ga: dv.GdnA,
     aa: dv.AttnA,
@@ -136,11 +137,14 @@ pub const Gen4 = struct {
     hostpos: bool = false, // Q4_TP_HOSTPOS: the position-as-argument path (the A/B for the recorded one)
     plerun: bool = false, // Q4_PLE_RUN: Ple.run (host syncs, pointer swap) instead of gatherHost + appendBlock
     graph: ?Graph = null, // the recorded decode step (Q4_TP_GRAPH)
+    recording: bool = false,
+    ple_ev: ze.H = null, // host-signalled when a replayed step's PLE rows are in the pinned plane
     gpu_ns: i64 = 0, // replays: execute to drained, summed
     want_graph: bool = false,
     nofence: bool = false, // Q4_TP_NOFENCE: the exchange without its read-back fence (the A/B)
     plepush: bool = false, // Q4_PLE_PUSH: card 0 pushes the PLE'd h (the A/B for the pull)
     split_gu: bool = false, // Q4_EXP_SPLIT: gate and up as two launches (the A/B for fn_expert_gemv1_gu)
+    exp_ks: bool = false, // Q4_EXP_KS: decode experts with K split (fn_expert_ks), gated on the CPU reference
 
     pub fn dev(g: *Gen4, r: usize) *dv.Dev {
         return &g.tp.devs[r];
@@ -153,6 +157,7 @@ pub const Gen4 = struct {
     /// `graph`: one-row decode steps replay the recorded step (the server always does).
     pub fn initOpts(c: *ck.Ck, graph: bool) !*Gen4 {
         dv.tp4_images = true;
+        dv.attn_split64 = std.c.getenv("Q4_ATTN_S64") != null;
         const g = try gpa.create(Gen4);
         g.* = .{ .c = c, .tp = undefined, .dr = undefined, .vs = undefined, .layers = undefined, .mixW = undefined, .cd = undefined, .evs = undefined };
         g.xcheck = std.c.getenv("Q4_TP_XCHECK") != null;
@@ -162,6 +167,8 @@ pub const Gen4 = struct {
         g.nofence = std.c.getenv("Q4_TP_NOFENCE") != null;
         g.plepush = std.c.getenv("Q4_PLE_PUSH") != null;
         g.split_gu = std.c.getenv("Q4_EXP_SPLIT") != null;
+        g.exp_ks = std.c.getenv("Q4_EXP_KS") != null;
+        dv.hc_up2 = std.c.getenv("Q4_HC_UP1") == null;
         if (std.c.getenv("Q4_GEN_HDUMP")) |e| g.hdump = std.mem.span(e);
         const t0 = l1.nowNs();
         g.tp = try l1.TP512.init(TMAX);
@@ -191,6 +198,11 @@ pub const Gen4 = struct {
         var gs: [R]ze.Gpu = undefined;
         for (0..R) |r| gs[r] = g.dev(r).g;
         try ze.Gpu.sharedEventsScope(gs[0..], g.evs[0..], 4);
+        {
+            var one: [1]ze.H = undefined;
+            try ze.Gpu.sharedEventsScope(gs[0..], one[0..], 4);
+            g.ple_ev = one[0];
+        }
         if (!plePresent()) {} else {
             const want: plem.Mode = if (pleStream()) .stream else .resident;
             const p = try gpa.create(plem.Ple);
@@ -423,6 +435,7 @@ fn initCard(g: *Gen4, r: usize) !void {
         .ktop = try d.kernel(mr, "fn_route_topk", 128),
         .kpart = try d.kernel(mr, "fn_moe_partial_w", 128),
         .kgu = try d.kernel(try d.module(kb.expert8[0..]), "fn_expert_gemv1_gu", 128),
+        .kks = try d.kernel(try d.module(kb.expert8[0..]), "fn_expert_ks", 128),
         .a = try dv.hcAlloc(d, TMAX),
         .ga = try dv.gdnAlloc(d, TMAX),
         .aa = undefined,
@@ -456,7 +469,7 @@ fn initCard(g: *Gen4, r: usize) !void {
         cd.rid = try d.upload(std.mem.sliceAsBytes(rid));
     }
     // attention planes at the slice's width (dv.attnAlloc sizes them for 24 heads)
-    const ns = l1.ns_attn;
+    const ns = attnSlices(&cd.qsa);
     cd.aa = .{
         .p = try d.alloc(TMAX * ATT_IN_L * 2),
         .q = try d.alloc(TMAX * AQ_L * 256 * 2),
@@ -498,6 +511,17 @@ fn initCard(g: *Gen4, r: usize) !void {
         }
     }
     g.cd[r] = cd;
+}
+
+/// attn_decode's slices of SPLIT_ATTN keys a row can use. With the indexer on, a row attends to at most
+/// TOP blocks of 4 keys plus a 3-key tail (dense rows stop below that too), at any context: 9 slices, not
+/// ctx / 256 (1,024 at 256K, all but 9 exiting at once). Slices past a row's last are never merged, so
+/// the values are the same. TF_QSA=0 keeps every key: the whole context.
+fn attnSlices(q: *const l1.Qsa) usize {
+    const split: usize = if (dv.attn_split64) 64 else l1.SPLIT_ATTN;
+    const all = (l1.ctx_len + split - 1) / split;
+    if (!q.on) return all;
+    return @min(all, (l1.QSA_TOP * 4 + 3 + split - 1) / split);
 }
 
 // ---------------------------------------------------------------- the exchange
@@ -611,7 +635,7 @@ fn attnCard(g: *Gen4, r: usize, li: usize, rows: usize, pos0: usize) !void {
         a.p, a.qn, a.kn, a.invf, a.q, a.kc, a.vc, @as(i32, 0), dv.EPS,
         @as(?*anyopaque, null), (cd.mt[li] orelse return error.NotLoaded), a.pos, @as(i32, 0), @as(i32, 0),
     });
-    const ns = l1.ns_attn;
+    const ns = attnSlices(q);
     var r0: usize = 0;
     while (r0 < rows) : (r0 += T) {
         const n = @min(T, rows - r0);
@@ -656,7 +680,16 @@ fn moeCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
     const um = l1.viewOf(&tp.stores[r], li, 1);
     const dm_ = l1.viewOf(&tp.stores[r], li, 2);
     const ek = if (rows == 1) tp.kern1[r] else tp.kern[r];
-    if (rows == 1 and !g.split_gu) {
+    if (rows == 1 and g.exp_ks) {
+        // K split: gate and up in one launch, then down; 2 row blocks x 4 K slices a work-group
+        const wgs_gu: u32 = @intCast((gm.n / 16 + 1) / 2);
+        try d.launch(cd.kks, .{ .x = maxitems * 2 * wgs_gu }, .{
+            tp.x16[r], @as(u32, @intCast(HID)), tp.members[r], tp.items[r], tp.obd[r],
+            gm.w, gm.bases, gm.abs_rows, gm.abs_bytes, gm.gsc, tp.gbuf[r],
+            um.w, um.bases, um.abs_rows, um.abs_bytes, um.gsc, tp.ubuf[r],
+            tp.dlut[r], @as(u32, @intCast(gm.n)), @as(u32, @intCast(gm.k)), @as(u32, @intCast(gm.k / 32)), wgs_gu, @as(u32, 2), maxitems,
+        });
+    } else if (rows == 1 and !g.split_gu) {
         const wgs: u32 = @intCast((gm.n / 16 + 7) / 8);
         try d.launch(cd.kgu, .{ .x = maxitems * 2 * wgs }, .{
             tp.x16[r], @as(u32, @intCast(HID)), tp.members[r], tp.items[r], tp.obd[r],
@@ -671,7 +704,15 @@ fn moeCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
     }
     const na: u32 = @intCast(plane * MOE);
     try d.launch(dr.swi16[r], .{ .x = (na + 127) / 128 }, .{ tp.gbuf[r], tp.ubuf[r], tp.actd[r], na });
-    try l1.launchExpert(d, ek, &dm_, tp.actd[r], @intCast(MOE), tp.slotd[r], tp.items[r], tp.obd[r], tp.ey[r], tp.dlut[r], maxitems);
+    if (rows == 1 and g.exp_ks) {
+        const wgs_d: u32 = @intCast((dm_.n / 16 + 1) / 2);
+        try d.launch(cd.kks, .{ .x = maxitems * wgs_d }, .{
+            tp.actd[r], @as(u32, @intCast(MOE)), tp.slotd[r], tp.items[r], tp.obd[r],
+            dm_.w, dm_.bases, dm_.abs_rows, dm_.abs_bytes, dm_.gsc, tp.ey[r],
+            dm_.w, dm_.bases, dm_.abs_rows, dm_.abs_bytes, dm_.gsc, tp.ey[r],
+            tp.dlut[r], @as(u32, @intCast(dm_.n)), @as(u32, @intCast(dm_.k)), @as(u32, @intCast(dm_.k / 32)), wgs_d, @as(u32, 1), maxitems,
+        });
+    } else try l1.launchExpert(d, ek, &dm_, tp.actd[r], @intCast(MOE), tp.slotd[r], tp.items[r], tp.obd[r], tp.ey[r], tp.dlut[r], maxitems);
     const part = sendBuf(g, r);
     try d.launch(cd.kpart, .{ .x = @intCast(rows), .y = HID / 128 }, .{ tp.ey[r], dr.rs[r], dr.rw[r], part, @as(u32, HID), @as(u32, TOPK) });
     // the shared expert's slice: 160 gate/up rows, the matching 160 columns of down
@@ -740,7 +781,7 @@ pub fn forwardRows(g: *Gen4, ids: []const i32, rows: usize, pos0: usize, want: u
     if (pos0 + rows > l1.ctx_len) return error.ContextFull;
     if (rows == 1 and want == 1 and g.want_graph) {
         if (g.graph == null) try record(g);
-        try pleHost(g, ids, 1);
+        try pleIds(g, ids, 1);
         return replay(g, ids[0], pos0, out);
     }
     errdefer endForward(g) catch {};
@@ -800,6 +841,8 @@ fn record(g: *Gen4) !void {
         try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, g.cd[r].aa.pos, dv.off(gr.hin[r], 4), 4, null, 0, null));
     }
     const ids = [1]i32{0};
+    g.recording = true;
+    defer g.recording = false;
     try body(g, &ids, 1, 0, 1);
     for (0..R) |r| {
         const d = g.dev(r);
@@ -828,7 +871,15 @@ fn replay(g: *Gen4, id: i32, pos: usize, out: []f32) !void {
         var one = [1]ze.H{gr.regs[r]};
         try ze.check(g.dev(r).g.api.zeCommandQueueExecuteCommandLists(gr.queues[r], 1, &one, null));
     }
+    // the PLE rows are read while embed and layer 0 run; card 0 waits for this signal at layer 1. It is
+    // signalled even if the read fails, so a submitted step always drains.
+    if (g.ple) |p| {
+        const gathered = p.gatherHost(g.pleIdsBuf[0..1], 1);
+        try ze.check(g.dev(0).g.api.zeEventHostSignal(g.ple_ev));
+        try gathered;
+    }
     for (0..R) |r| try ze.check(g.dev(r).g.api.zeCommandQueueSynchronize(gr.queues[r], std.math.maxInt(u64)));
+    if (g.ple != null) try ze.check(g.dev(0).g.api.zeEventHostReset(g.ple_ev));
     g.gpu_ns += l1.nowNs() - t0;
     gr.replays += 1;
     if (prof) {
@@ -967,13 +1018,19 @@ fn replayProbe(g: *Gen4, id: i32, pos: usize, n: usize) !void {
 /// The PLE block's host half, before any launch of the forward: the rows' n-gram ids (from the history),
 /// the streamed table rows into the pinned plane, the history advanced.
 fn pleHost(g: *Gen4, ids: []const i32, rows: usize) !void {
+    try pleIds(g, ids, rows);
     const p = g.ple orelse return;
+    if (p.mode == .stream and !g.plerun) try p.gatherHost(g.pleIdsBuf[0..rows], rows);
+}
+
+/// The rows' n-gram ids from the history, and the history advanced (no table reads).
+fn pleIds(g: *Gen4, ids: []const i32, rows: usize) !void {
+    if (g.ple == null) return;
     for (0..rows) |r| {
         const h1: u32 = if (r >= 1) @intCast(ids[r - 1]) else g.hist[1];
         const h0: u32 = if (r >= 2) @intCast(ids[r - 2]) else if (r == 1) g.hist[1] else g.hist[0];
         pleref.idsFor(@intCast(ids[r]), h1, h0, &g.pleIdsBuf[r]);
     }
-    if (p.mode == .stream and !g.plerun) try p.gatherHost(g.pleIdsBuf[0..rows], rows);
     if (rows >= 2) {
         g.hist = .{ @intCast(ids[rows - 2]), @intCast(ids[rows - 1]) };
     } else g.hist = .{ g.hist[1], @intCast(ids[0]) };
@@ -990,6 +1047,11 @@ fn pleLayer1(g: *Gen4, p: *plem.Ple, ids: []const i32, rows: usize) !void {
     const d0 = g.dev(0);
     var w = [3]ze.H{ g.evs[i * R + 1], g.evs[i * R + 2], g.evs[i * R + 3] };
     try ze.check(d0.g.api.zeCommandListAppendWaitOnEvents(d0.list, 3, &w));
+    if (g.recording) {
+        // the replayed step is submitted before its PLE rows are read: the host signals this once they are in
+        var we = [1]ze.H{g.ple_ev};
+        try ze.check(d0.g.api.zeCommandListAppendWaitOnEvents(d0.list, 1, &we));
+    }
     if (p.mode == .stream and !g.plerun) try p.appendBlock(rows, g.cd[0].a.h) else try p.run(g.pleIdsBuf[0..rows], rows, g.cd[0].a.h);
     if (g.plepush) for (1..R) |r| try ze.check(d0.g.api.zeCommandListAppendMemoryCopy(d0.list, g.cd[r].a.h, g.cd[0].a.h, rows * WIDE * 2, null, 0, null));
     try ze.check(d0.g.api.zeCommandListAppendSignalEvent(d0.list, g.evs[(i + 1) * R]));

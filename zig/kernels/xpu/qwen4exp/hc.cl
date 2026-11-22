@@ -711,6 +711,25 @@ KERNEL(256) void hc_up_v(global const ushort *ACT, global const ushort *W, globa
   G[c] = acc;
 }
 
+// hc_up_v2: hc_up_v with the column's 20 weight loads (and the 20 act loads) issued before any is used;
+// the products and the sum are hc_up_v's, in its order: the same bits.
+KERNEL(256) void hc_up_v2(global const ushort *ACT, global const ushort *W, global float *G) {
+  const int c = get_global_id(0);
+  if (c >= Q4_HC_WIDE) return;
+  const global ushort *wr = W + (long)c * Q4_HC_LOW;
+  ushort16 wv[Q4_HC_LOW / 16];
+#pragma unroll
+  for (int i = 0; i < Q4_HC_LOW / 16; ++i) wv[i] = vload16(0, wr + i * 16);
+  float acc = 0.0f;
+#pragma unroll
+  for (int i = 0; i < Q4_HC_LOW / 16; ++i) {
+    const float16 p = Q4V_BF(wv[i]) * Q4V_BF(vload16(0, ACT + i * 16));
+    acc += p.s0; acc += p.s1; acc += p.s2; acc += p.s3; acc += p.s4; acc += p.s5; acc += p.s6; acc += p.s7;
+    acc += p.s8; acc += p.s9; acc += p.sa; acc += p.sb; acc += p.sc; acc += p.sd; acc += p.se; acc += p.sf;
+  }
+  G[c] = acc;
+}
+
 // Y[n] = X . W[n] for one bf16 row, eight bf16 weight rows a sub-group.
 KERNEL(256) void gemv_bf16_c8(global const ushort *X, global const ushort *W, global float *Y, int N, int K) {
   const int lane = get_sub_group_local_id();

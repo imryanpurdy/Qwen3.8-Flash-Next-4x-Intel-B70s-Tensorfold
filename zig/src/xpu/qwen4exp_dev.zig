@@ -41,6 +41,7 @@ pub const Kernels = struct {
     hc_down_v: ze.H = null,
     gemv_bf16_c8: ze.H = null,
     hc_up_v: ze.H = null,
+    hc_up_v2: ze.H = null,
     hc_mix_dense: ze.H = null,
     embed_streams: ze.H = null,
     gemv: ze.H = null,
@@ -79,6 +80,10 @@ pub const Kernels = struct {
 
 /// Set before Dev.openPeers: every card loads the TP4 glue/decode images (qwen4exp_tp4).
 pub var tp4_images = false;
+/// The decode readout's up projection with its loads issued ahead (hc_up_v2, the same bits; Q4_HC_UP1=1: hc_up_v).
+pub var hc_up2 = true;
+/// TP4: attention over 64-key slices (decode_q4tp4s64), set before openPeers.
+pub var attn_split64 = false;
 
 pub const Dev = struct {
     g: ze.Gpu,
@@ -117,7 +122,7 @@ pub const Dev = struct {
         // TP4 (qwen4exp_tp4): the shape-compiled GDN/attention kernels at a card's slice
         const mglue = try d.g.module(if (tp4_images) &img.glue_tp4 else &img.glue);
         const mgdn = try d.g.module(&img.gdn);
-        const mdec = try d.g.module(if (tp4_images) &img.decode_tp4 else &img.decode);
+        const mdec = try d.g.module(if (tp4_images) (if (attn_split64) &img.decode_tp4s64 else &img.decode_tp4) else &img.decode);
         const m27 = try d.g.module(&img.glue27);
         d.k = .{
             .hc_writeback_norm = try d.kern(mhc, "hc_writeback_norm", 256),
@@ -133,6 +138,7 @@ pub const Dev = struct {
             .hc_down_v = try d.kern(mhc, "hc_down_v", 256),
             .gemv_bf16_c8 = try d.kern(mhc, "gemv_bf16_c8", 256),
             .hc_up_v = try d.kern(mhc, "hc_up_v", 256),
+            .hc_up_v2 = try d.kern(mhc, "hc_up_v2", 256),
             .hc_mix_dense = try d.kern(mhc, "hc_mix_dense", 256),
             .embed_streams = try d.kern(mhc, "embed_streams", 256),
             .gemv = try d.kern(mhc, "gemv", 256),
@@ -407,7 +413,7 @@ pub fn hcReadout(d: *Dev, a: HcA, w: HcW, rows: usize, has_inj: bool) !void {
         try d.launch(d.k.hc_reduce_act, .{ .x = @intCast(rows) }, .{
             a.part, a.act, a.xs, a.inj, @as(i32, @intFromBool(has_inj)), @as(i32, @intCast(rows)),
         });
-        try d.launch(d.k.hc_up_v, .{ .x = @intCast(WIDE / 256) }, .{ a.act, w.up, a.g });
+        try d.launch(if (hc_up2) d.k.hc_up_v2 else d.k.hc_up_v, .{ .x = @intCast(WIDE / 256) }, .{ a.act, w.up, a.g });
         try d.launch(d.k.hc_mix_dense, .{ .x = @intCast(rows), .y = D / 256 }, .{ a.g, a.normed, a.mixed });
         return;
     }

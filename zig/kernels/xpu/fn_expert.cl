@@ -432,3 +432,98 @@ kernel void fn_expert_gemv1_gu(__global const ushort *x, uint x_stride, __global
     gemv1_block(it, cb, x, x_stride, members, items, out_base, wg, bases_g, abs_rows_g, abs_bytes_g, lut, out_g, n, k,
                 groups, 0.0f, gsc_g, item_count);
 }
+
+// fn_expert_ks: the decode row's expert GEMV with K split over sub-groups. A work-group of SGW = 8 sub-groups
+// holds 8 / KS row blocks x KS slices of K; each sub-group runs gemv1's per-tile fma chain over its slice,
+// then the KS partials of a block are added in slice order, ((p0 + p1) + p2) + p3, and scaled once. A
+// launch covers `mats` matrices of the same shape (gate and up: 2, down: 1), mat-major. Not the bits of
+// fn_expert_gemv1 (the K sum is split): the CPU reference gates it.
+#define KSPLIT 4
+__attribute__((intel_reqd_sub_group_size(SG))) __attribute__((reqd_work_group_size(WGL, 1, 1)))
+kernel void fn_expert_ks(__global const ushort *x, uint x_stride, __global const uint *members,
+                         __global const uint *items, __global const uint *out_base,
+                         __global const uchar *w0, __global const uchar *bases0, __global const ushort *abs_rows0,
+                         __global const uchar *abs_bytes0, __global const float *gsc0, __global float *out0,
+                         __global const uchar *w1, __global const uchar *bases1, __global const ushort *abs_rows1,
+                         __global const uchar *abs_bytes1, __global const float *gsc1, __global float *out1,
+                         __global const float *lut, uint n, uint k, uint groups, uint wgs, uint mats, uint item_count) {
+  local float part[SGW][SG];
+  const uint lane = get_sub_group_local_id(), sg = get_sub_group_id();
+  const uint per_mat = item_count * wgs;
+  const uint mat = get_group_id(0) / per_mat;
+  const uint rest = get_group_id(0) % per_mat;
+  const uint it = rest / wgs;
+  const uint bpw = SGW / KSPLIT;                                          // row blocks a work-group
+  const uint cb = (rest % wgs) * bpw + sg / KSPLIT, slice = sg % KSPLIT;
+  const uint nblk = n / 16u;
+  const bool live = mat < mats && it < item_count && cb < nblk && items[3 * it + 2] != 0u;
+  __global const uchar *w = mat ? w1 : w0;
+  __global const uchar *bases = mat ? bases1 : bases0;
+  __global const ushort *abs_rows = mat ? abs_rows1 : abs_rows0;
+  __global const uchar *abs_bytes = mat ? abs_bytes1 : abs_bytes0;
+  __global const float *gscales = mat ? gsc1 : gsc0;
+  __global float *out = mat ? out1 : out0;
+  // the item's row count is the same for every sub-group of the work-group (same item, same matrix): the
+  // loop below, and its barriers, run the same number of times on every lane
+  const uint cnt_wg = (mat < mats && it < item_count) ? items[3 * it + 2] : 0u;
+  const uint cnt = live ? cnt_wg : 0u;
+  const uint e = live ? items[3 * it] : 0u, first = live ? items[3 * it + 1] : 0u;
+  const uint cols = k / 16u;
+  const uint gper = groups / KSPLIT, gbeg = slice * gper, gend = gbeg + gper;
+  __global const uchar *wp = w + ((ulong)e * nblk + cb) * (ulong)groups * 272u;
+  const uchar base = live ? intel_sub_group_block_read_uc((__global uchar *)(bases + (ulong)e * n + cb * 16u)) : 0;
+  const uint ord = (live && base == ABS_BASE) ? abs_rows[(ulong)e * n + cb * 16u + lane] : 0u;
+  for (uint r = 0; r < cnt_wg; r++) {
+    float acc = 0.0f;
+    if (r < cnt) {
+      __global const ushort *xp = x + (ulong)members[first + r] * x_stride;
+      for (uint g0 = gbeg; g0 < gend; g0 += G1T) {
+        uint4 wv[G1T];
+        uchar nb[G1T];
+        ushort xv[G1T][2];
+#pragma unroll
+        for (uint gg = 0; gg < G1T; gg++) {
+          if (g0 + gg < gend) {
+            const __global uchar *tp = wp + (ulong)(g0 + gg) * 272u;
+            wv[gg] = vload4(0, (__global const uint *)(tp + lane * 16u));
+            nb[gg] = intel_sub_group_block_read_uc((__global uchar *)(tp + 256u));
+            xv[gg][0] = xp[(g0 + gg) * 32u + lane];
+            xv[gg][1] = xp[(g0 + gg) * 32u + 16u + lane];
+          }
+        }
+#pragma unroll
+        for (uint gg = 0; gg < G1T; gg++) {
+          if (g0 + gg < gend) {
+            const uint g = g0 + gg;
+            float s0, s1;
+            if (base == ABS_BASE) {
+              s0 = lut[abs_bytes[(ulong)ord * cols + 2u * g]];
+              s1 = lut[abs_bytes[(ulong)ord * cols + 2u * g + 1u]];
+            } else {
+              s0 = lut[base + (nb[gg] & 15u)];
+              s1 = lut[base + (nb[gg] >> 4)];
+            }
+#pragma unroll
+            for (uint t = 0; t < 2; t++) {
+              const int8 b = t ? dec16(wv[gg].z, wv[gg].w) : dec16(wv[gg].x, wv[gg].y);
+              const short8 a = (short8)((short)xv[gg][t], 0, 0, 0, 0, 0, 0, 0);
+              const float8 p = intel_sub_group_f16_f16_matrix_mad_k16(a, b, (float8)(0.0f));
+              acc = fma(p.s0, t ? s1 : s0, acc);
+            }
+          }
+        }
+      }
+    }
+    part[sg][lane] = acc;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (slice == 0 && r < cnt) {
+      const uint s0i = sg;
+      float tot = part[s0i][lane];
+      for (uint q = 1; q < KSPLIT; q++) tot += part[s0i + q][lane];
+      const float gs = gscales[(ulong)e * nblk + cb];
+      out[(ulong)(out_base[it] + r) * n + cb * 16u + lane] = tot * gs;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+}
+
