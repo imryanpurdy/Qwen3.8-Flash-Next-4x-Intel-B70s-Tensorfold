@@ -84,6 +84,7 @@ const TLayer = struct {
 pub const Card = struct {
     kpush: ze.H,
     kfence: ze.H,
+    kpushf: ze.H, // ar_push3f: the push with its read-back fence
     ksum: ze.H,
     ksumr: ze.H,
     kfold: ze.H,
@@ -92,6 +93,7 @@ pub const Card = struct {
     kswi: ze.H,
     ktop: ze.H,
     kpart: ze.H,
+    kpfold: ze.H, // fn_moe_partial_fold
     kgu: ze.H, // fn_expert_gemv1_gu: a decode row's gate and up in one launch
     kks: ze.H, // fn_expert_ks: K split over 4 sub-groups (Q4_EXP_KS; reorders the K sum)
     a: dv.HcA,
@@ -171,6 +173,7 @@ pub const Gen4 = struct {
     nofence: bool = false, // Q4_TP_NOFENCE: the exchange without its read-back fence (the A/B)
     plepush: bool = false, // Q4_PLE_PUSH: card 0 pushes the PLE'd h (the A/B for the pull)
     split_gu: bool = false, // Q4_EXP_SPLIT: gate and up as two launches (the A/B for fn_expert_gemv1_gu)
+    unfused_moe: bool = false, // Q4_MOE_UNFUSED: partial and fold as two kernels (the A/B)
     exp_ks: bool = false, // Q4_EXP_KS: decode experts with K split (fn_expert_ks), gated on the CPU reference
 
     pub fn dev(g: *Gen4, r: usize) *dv.Dev {
@@ -199,7 +202,9 @@ pub const Gen4 = struct {
         g.plepush = std.c.getenv("Q4_PLE_PUSH") != null;
         g.split_gu = std.c.getenv("Q4_EXP_SPLIT") != null;
         g.exp_ks = std.c.getenv("Q4_EXP_KS") != null;
+        g.unfused_moe = std.c.getenv("Q4_MOE_UNFUSED") != null;
         dv.hc_up2 = std.c.getenv("Q4_HC_UP1") == null;
+        dv.hc_fuse = std.c.getenv("Q4_HC_UNFUSED") == null;
         dv.mx_m4 = std.c.getenv("Q4_MX_M2") == null;
         dv.mx_dpas = if (std.c.getenv("Q4_MX_DPAS")) |v| std.fmt.parseInt(u8, std.mem.span(v), 10) catch 1 else 0;
         if (std.c.getenv("Q4_GEN_HDUMP")) |e| g.hdump = std.mem.span(e);
@@ -506,6 +511,7 @@ fn initCard(g: *Gen4, r: usize) !void {
     var cd: Card = .{
         .kpush = try d.kernel(mh, "ar_push3", 256),
         .kfence = try d.kernel(mh, "ar_fence3", 16),
+        .kpushf = try d.kernel(mh, "ar_push3f", 256),
         .ksum = try d.kernel(mh, "ar_sum4", 256),
         .ksumr = try d.kernel(mh, "ar_sum4r", 256),
         .kfold = try d.kernel(mh, "moe_fold", 256),
@@ -514,6 +520,7 @@ fn initCard(g: *Gen4, r: usize) !void {
         .kswi = try d.kernel(mr, "fn_swiglu", 128),
         .ktop = try d.kernel(mr, "fn_route_topk", 128),
         .kpart = try d.kernel(mr, "fn_moe_partial_w", 128),
+        .kpfold = try d.kernel(mr, "fn_moe_partial_fold", 128),
         .kgu = try d.kernel(try d.module(kb.expert8[0..]), "fn_expert_gemv1_gu", 128),
         .kks = try d.kernel(try d.module(kb.expert8[0..]), "fn_expert_ks", 128),
         .a = try dv.hcAlloc(d, TMAX),
@@ -532,7 +539,7 @@ fn initCard(g: *Gen4, r: usize) !void {
         .rid = undefined,
         .e = try d.alloc(TMAX * D * 2),
         .logq = try d.alloc(T * VOCAB_PER * 4),
-        .sink = try d.alloc(64),
+        .sink = try d.alloc(TMAX * D / 256 * 4 + 64),
         .slot = undefined,
     };
     for (0..2) |b| for (0..R) |q| {
@@ -655,8 +662,9 @@ fn exchange(g: *Gen4, rows: usize, round_bf: bool, out: [R]*anyopaque) !void {
             dst[k] = g.cd[q].slot[b][r];
             k += 1;
         };
-        try d.launch(g.cd[r].kpush, grid, .{ g.cd[r].slot[b][r], dst[0], dst[1], dst[2], n });
-        if (!g.nofence) try d.launch(g.cd[r].kfence, .{ .x = 1 }, .{ dst[0], dst[1], dst[2], n, g.cd[r].sink });
+        if (g.nofence) {
+            try d.launch(g.cd[r].kpush, grid, .{ g.cd[r].slot[b][r], dst[0], dst[1], dst[2], n });
+        } else try d.launch(g.cd[r].kpushf, grid, .{ g.cd[r].slot[b][r], dst[0], dst[1], dst[2], n, g.cd[r].sink });
         try ze.check(d.g.api.zeCommandListAppendSignalEvent(d.list, g.evs[i * R + r]));
     }
     for (0..R) |r| {
@@ -777,7 +785,7 @@ fn moeCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
     const maxitems: u32 = @intCast(@min(plane, NLOC512));
     const n32: u32 = @intCast(rows * HID);
     // the router, replicated: the same picks and weights on every card
-    try d.launch(cd.kcvt, .{ .x = (n32 + 127) / 128 }, .{ cd.a.mixed, tp.x16[r], n32 });
+    if (!dv.hcWritesX16(rows)) try d.launch(cd.kcvt, .{ .x = (n32 + 127) / 128 }, .{ cd.a.mixed, tp.x16[r], n32 });
     try dv.gemmF16(d, tp.x16[r], L.gate, cd.logits, rows, NEP, HID, 0, NEP);
     try d.launch(cd.ktop, .{ .x = @intCast(rows) }, .{ cd.logits, @as(u32, NEP), @as(u32, NE), @as(u32, TOPK), @as(u32, SLOTS), cd.pick, cd.wts, @as(u32, 1) });
     try d.launch(dr.plan[r], .{ .x = 1 }, .{
@@ -822,15 +830,20 @@ fn moeCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
         });
     } else try l1.launchExpert(d, ek, &dm_, tp.actd[r], @intCast(MOE), tp.slotd[r], tp.items[r], tp.obd[r], tp.ey[r], tp.dlut[r], maxitems);
     const part = sendBuf(g, r);
-    try d.launch(cd.kpart, .{ .x = @intCast(rows), .y = HID / 128 }, .{ tp.ey[r], dr.rs[r], dr.rw[r], part, @as(u32, HID), @as(u32, TOPK) });
     // the shared expert's slice: 160 gate/up rows, the matching 160 columns of down
     try dv.gemmMx(d, cd.a.mixed, L.shg, cd.shg, rows, SH_L, HID, 0, SH_L, false);
     try dv.gemmMx(d, cd.a.mixed, L.shu, cd.shu, rows, SH_L, HID, 0, SH_L, false);
     const ns: u32 = @intCast(rows * SH_L);
     try d.launch(cd.kswi, .{ .x = (ns + 127) / 128 }, .{ cd.shg, cd.shu, cd.shact, ns });
     try dv.gemmMx(d, cd.shact, L.shd, cd.shp, rows, HID, SH_L, 0, HID, false);
-    try d.launch(cd.kfold, .{ .x = @intCast((HID + 255) / 256), .y = @intCast(rows) }, .{
-        part, cd.shp, cd.wts, @as(i32, HID), @as(i32, SLOTS), @as(i32, TOPK),
+    // the experts' weighted sum with the gated shared slice folded in (fn_moe_partial_w then moe_fold, one pass)
+    if (g.unfused_moe) {
+        try d.launch(cd.kpart, .{ .x = @intCast(rows), .y = HID / 128 }, .{ tp.ey[r], dr.rs[r], dr.rw[r], part, @as(u32, HID), @as(u32, TOPK) });
+        try d.launch(cd.kfold, .{ .x = @intCast((HID + 255) / 256), .y = @intCast(rows) }, .{
+            part, cd.shp, cd.wts, @as(i32, HID), @as(i32, SLOTS), @as(i32, TOPK),
+        });
+    } else try d.launch(cd.kpfold, .{ .x = @intCast(rows), .y = HID / 128 }, .{
+        tp.ey[r], dr.rs[r], dr.rw[r], part, @as(u32, HID), @as(u32, TOPK), cd.shp, cd.wts, @as(u32, SLOTS),
     });
 }
 
@@ -1047,7 +1060,7 @@ fn bodyB(g: *Gen4, ids: []const i32, rows: usize, pos0: usize, want: usize, batc
         for (0..R) |r| {
             const d = g.dev(r);
             try dv.hcWriteback(d, g.cd[r].a, g.layers[li][r].dM, rows);
-            try dv.hcReadout(d, g.cd[r].a, g.layers[li][r].dM, rows, true);
+            try dv.hcReadoutX(d, g.cd[r].a, g.layers[li][r].dM, rows, true, g.tp.x16[r]);
         }
         try dumpCard0(g, li, "mixedM", g.cd[0].a.mixed, rows * D, 2);
         try xcheck(g, li, "mixedM", pickMixed, rows * D * 2);

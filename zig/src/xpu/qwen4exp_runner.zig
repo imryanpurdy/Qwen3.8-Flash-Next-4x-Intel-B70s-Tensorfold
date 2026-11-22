@@ -117,6 +117,10 @@ pub const Runner = struct {
     logit_rows: []f32, // [16][VOCAB]: the last forward's wanted rows
     nlog: usize = 0,
     ids32: [l1.TMAX]i32 = @splat(0),
+    // TF_FLASH_TIMING (diagnostic): one-row forwards' time inside the engine, logged every 256
+    t_ns: i64 = 0,
+    t_n: u64 = 0,
+    timing: bool = false,
 
     pub const Win = struct { slot: u32, ids: []const u32, parents: ?[]const i32 = null };
 
@@ -173,6 +177,7 @@ pub const Runner = struct {
                 .logit_rows = try gpa.alloc(f32, 16 * VOCAB),
             };
             try g4.resetStates();
+            r.timing = std.c.getenv("TF_FLASH_TIMING") != null;
             for (0..4) |k| std.debug.print("flash: card {d} allocated {d:.2} GiB after load (context {d}, TP4)\n", .{ k, @as(f64, @floatFromInt(g4.dev(k).g.deviceBytes())) / (1 << 30), context });
             return r;
         }
@@ -245,6 +250,12 @@ pub const Runner = struct {
 
     fn run(r: *Runner, ids: []const u32, want: usize) !void {
         if (r.pos + ids.len > r.context) return error.ContextFull;
+        const t0 = l1.nowNs();
+        defer if (r.timing and ids.len == 1) {
+            r.t_ns += l1.nowNs() - t0;
+            r.t_n += 1;
+            if (r.t_n % 256 == 0) std.log.info("flash: one-row forwards {d}, {d:.2} ms each inside the engine", .{ r.t_n, @as(f64, @floatFromInt(r.t_ns)) / 1e6 / @as(f64, @floatFromInt(r.t_n)) });
+        };
         for (ids, 0..) |t, i| r.ids32[i] = @intCast(t);
         if (r.gen4) |g4| {
             try tp4.forwardRows(g4, r.ids32[0..ids.len], ids.len, r.pos, want, r.logit_rows);

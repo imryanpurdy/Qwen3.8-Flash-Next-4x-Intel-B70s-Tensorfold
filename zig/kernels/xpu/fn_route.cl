@@ -371,6 +371,23 @@ kernel void fn_moe_partial_w(__global const float *ey, __global const uint *rs, 
   part[(ulong)row * n + c] = acc;
 }
 
+// fn_moe_partial_fold: fn_moe_partial_w then moe_fold in one pass: part = fma(wsh, SH, the experts' chain), wsh the
+// shared slot's gate (WTS[row * slots + topk]). The same two roundings in the same order, one launch.
+__attribute__((reqd_work_group_size(128, 1, 1)))
+kernel void fn_moe_partial_fold(__global const float *ey, __global const uint *rs, __global const float *rw,
+                                __global float *part, uint n, uint topk, __global const float *sh,
+                                __global const float *wts, uint slots) {
+  const uint row = get_group_id(0);
+  const uint c = get_group_id(1) * 128u + get_local_id(0);
+  if (c >= n) return;
+  float acc = 0.0f;
+  for (uint kk = 0; kk < topk; kk++) {
+    const uint s = rs[row * topk + kk];
+    if (s != 0xffffffffu) acc = fma(rw[row * topk + kk], ey[(ulong)s * n + c], acc);
+  }
+  part[(ulong)row * n + c] = fma(wts[row * slots + topk], sh[(ulong)row * n + c], acc);
+}
+
 // br[row][c] = bf16-rounded (p0 + p1 + p2 + p3 + wsh * sh) as f32, the branch plane
 // hc_writeback_norm reads. wsh is the shared slot's gate (wts[row * slots + topk]).
 __attribute__((reqd_work_group_size(128, 1, 1)))

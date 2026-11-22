@@ -845,6 +845,73 @@ KERNEL(256) void hc_up_v2(global const ushort *ACT, global const ushort *W, glob
   G[c] = acc;
 }
 
+// hc_upmix_f: a decode readout's hc_reduce_act + hc_up_v2 + hc_mix_dense in one kernel (rows <= 8), the same
+// arithmetic: a work-group of 256 = 4 streams x 64 output columns recomputes the 320 activations from the four
+// down partials in hc_reduce_act's order (work-group 0 also writes ACT, INJ and XS as it did), each work-item
+// makes its column's gate as hc_up_v2 does (into local memory), and 64 of them mix the 4 streams as
+// hc_mix_dense does. X16 (nullable): the mixed row as fp16 too (fn_bf16_to_f16's, for the router and experts).
+// Grid (D / 64, rows).
+KERNEL(256) void hc_upmix_f(global const float *PART, global ushort *ACT, global float *XS, global ushort *INJ, int HAS_INJ,
+                            int M, global const ushort *W, global const ushort *NORMED, global ushort *MIXED, global half *X16) {
+  local float a_s[Q4_HC_LOW];
+  local float g_s[Q4_HC_S][64];
+  const int r = get_group_id(1), i = get_local_id(0);
+  const bool first = get_group_id(0) == 0;
+  const int n = Q4_HC_LOW + (HAS_INJ ? Q4_HC_S : 0);
+  for (int j = i; j < n; j += 256) {
+    float v = PART[(long)r * Q4_HC_NDN + j];
+#pragma unroll
+    for (int s = 1; s < Q4_HC_S; ++s) v += PART[((long)s * M + r) * Q4_HC_NDN + j];
+    v = rbf(rbf(v) / (float)Q4_HC_S);
+    if (j < Q4_HC_LOW) {
+      const float a = rbf(silu_f(v));
+      a_s[j] = a;
+      if (first) ACT[(long)r * Q4_HC_LOW + j] = f2bf(a);
+    } else if (first) {
+      INJ[(long)r * Q4_HC_S + (j - Q4_HC_LOW)] = f2bf(2.0f * rbf(sigmoid_f(v)));
+    }
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (first && i < Q4_HC_XS) {
+    float sum = 0.0f;
+    for (int k = 0; k < 32; ++k) { const float a2 = a_s[i * 32 + k]; sum += a2 * a2; }
+    XS[(long)r * Q4_HC_XS + i] = sum;
+  }
+  const int s = i / 64, dl = i % 64, d = get_group_id(0) * 64 + dl;
+  {
+    const global ushort *wr = W + (long)(s * Q4_HC_D + d) * Q4_HC_LOW;
+    ushort16 wv[Q4_HC_LOW / 16];
+#pragma unroll
+    for (int q = 0; q < Q4_HC_LOW / 16; ++q) wv[q] = vload16(0, wr + q * 16);
+    float acc = 0.0f;
+#pragma unroll
+    for (int q = 0; q < Q4_HC_LOW / 16; ++q) {
+      float16 av;
+      av.s0 = a_s[q * 16 + 0]; av.s1 = a_s[q * 16 + 1]; av.s2 = a_s[q * 16 + 2]; av.s3 = a_s[q * 16 + 3];
+      av.s4 = a_s[q * 16 + 4]; av.s5 = a_s[q * 16 + 5]; av.s6 = a_s[q * 16 + 6]; av.s7 = a_s[q * 16 + 7];
+      av.s8 = a_s[q * 16 + 8]; av.s9 = a_s[q * 16 + 9]; av.sa = a_s[q * 16 + 10]; av.sb = a_s[q * 16 + 11];
+      av.sc = a_s[q * 16 + 12]; av.sd = a_s[q * 16 + 13]; av.se = a_s[q * 16 + 14]; av.sf = a_s[q * 16 + 15];
+      const float16 p = Q4V_BF(wv[q]) * av;
+      acc += p.s0; acc += p.s1; acc += p.s2; acc += p.s3; acc += p.s4; acc += p.s5; acc += p.s6; acc += p.s7;
+      acc += p.s8; acc += p.s9; acc += p.sa; acc += p.sb; acc += p.sc; acc += p.sd; acc += p.se; acc += p.sf;
+    }
+    g_s[s][dl] = acc;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (i < 64) {
+    float total = 0.0f;
+#pragma unroll
+    for (int t = 0; t < Q4_HC_S; ++t) {
+      const float gated = rbf(sigmoid_f(rbf(g_s[t][i])));
+      const float nv = bf2f(NORMED[((long)r * Q4_HC_S + t) * Q4_HC_D + d]);
+      total += rbf(gated * nv);
+    }
+    const ushort m = f2bf(rbf(total / (float)Q4_HC_S));
+    MIXED[(long)r * Q4_HC_D + d] = m;
+    if (X16) X16[(long)r * Q4_HC_D + d] = convert_half_rte(bf2f(m));
+  }
+}
+
 // Y[n] = X . W[n] for one bf16 row, eight bf16 weight rows a sub-group.
 KERNEL(256) void gemv_bf16_c8(global const ushort *X, global const ushort *W, global float *Y, int N, int K) {
   const int lane = get_sub_group_local_id();
@@ -1116,6 +1183,24 @@ KERNEL(256) void ar_push3(global const float *SRC, global float *D0, global floa
   D0[i] = v;
   D1[i] = v;
   D2[i] = v;
+}
+// ar_push3f: ar_push3 with the fence folded in: after a work-group's stores (a global barrier, so they are issued),
+// its first lane loads the work-group's last stored value back from each peer, which PCIe keeps behind them; the
+// kernel completes, and its event signals, only after every work-group's read-back.
+KERNEL(256) void ar_push3f(global const float *SRC, global float *D0, global float *D1, global float *D2, int n,
+                           global float *SINK) {
+  const int i = get_global_id(0);
+  if (i < n) {
+    const float v = SRC[i];
+    D0[i] = v;
+    D1[i] = v;
+    D2[i] = v;
+  }
+  barrier(CLK_GLOBAL_MEM_FENCE);
+  if (get_local_id(0) == 0) {
+    const int last = min((int)(get_group_id(0) + 1) * 256, n) - 1;
+    SINK[get_group_id(0)] = ((volatile global float *)D0)[last] + ((volatile global float *)D1)[last] + ((volatile global float *)D2)[last];
+  }
 }
 // ar_fence3: one load from the end of each slot this card just pushed into. PCIe keeps a read behind the
 // posted writes ahead of it on the same path, so when this kernel completes (and the event after it signals)

@@ -52,6 +52,7 @@ pub const Kernels = struct {
     gemv_bf16_c8: ze.H = null,
     hc_up_v: ze.H = null,
     hc_up_v2: ze.H = null,
+    hc_upmix_f: ze.H = null,
     hc_mix_dense: ze.H = null,
     embed_streams: ze.H = null,
     gemv: ze.H = null,
@@ -92,6 +93,8 @@ pub const Kernels = struct {
 pub var tp4_images = false;
 /// The decode readout's up projection with its loads issued ahead (hc_up_v2, the same bits; Q4_HC_UP1=1: hc_up_v).
 pub var hc_up2 = true;
+/// The decode readout (<= 8 rows) as hc_down_v + hc_upmix_f (Q4_HC_UNFUSED=1: the four kernels).
+pub var hc_fuse = true;
 /// TP4: attention over 64-key slices (decode_q4tp4s64), set before openPeers.
 pub var attn_split64 = false;
 /// gemmMx at 3..8 rows: 4 columns a sub-group (Q4_MX_M2=1: 2).
@@ -163,6 +166,7 @@ pub const Dev = struct {
             .gemv_bf16_c8 = try d.kern(mhc, "gemv_bf16_c8", 256),
             .hc_up_v = try d.kern(mhc, "hc_up_v", 256),
             .hc_up_v2 = try d.kern(mhc, "hc_up_v2", 256),
+            .hc_upmix_f = try d.kern(mhc, "hc_upmix_f", 256),
             .hc_mix_dense = try d.kern(mhc, "hc_mix_dense", 256),
             .embed_streams = try d.kern(mhc, "embed_streams", 256),
             .gemv = try d.kern(mhc, "gemv", 256),
@@ -429,7 +433,26 @@ pub fn hcInit(d: *Dev, a: HcA, w: HcW, rows: usize) !void {
 const hc_dense_rows = 16;
 
 pub fn hcReadout(d: *Dev, a: HcA, w: HcW, rows: usize, has_inj: bool) !void {
+    return hcReadoutX(d, a, w, rows, has_inj, null);
+}
+
+/// Whether hcReadoutX writes the fp16 copy of mixed itself at this row count (the fused decode readout).
+pub fn hcWritesX16(rows: usize) bool {
+    return hc_fuse and rows <= 8 and std.c.getenv("Q4_HC_OLD") == null;
+}
+
+/// `x16` (nullable): with the fused decode readout (hcWritesX16), mixed's fp16 copy is written there too.
+pub fn hcReadoutX(d: *Dev, a: HcA, w: HcW, rows: usize, has_inj: bool, x16: ?*anyopaque) !void {
     if (rows > hc_dense_rows and w.injp != null) return hcReadoutDense(d, a, w, rows, has_inj);
+    if (hcWritesX16(rows)) {
+        // hc_down_v, then reduce + up + mix in one kernel (hc_upmix_f, the same arithmetic)
+        const nsg: u32 = @intCast(rows * NDN * S);
+        try d.launch(d.k.hc_down_v, .{ .x = (nsg + 15) / 16 }, .{ a.normed, w.down, a.part, @as(i32, NDN), @as(i32, @intCast(rows)) });
+        try d.launch(d.k.hc_upmix_f, .{ .x = @intCast(D / 64), .y = @intCast(rows) }, .{
+            a.part, a.act, a.xs, a.inj, @as(i32, @intFromBool(has_inj)), @as(i32, @intCast(rows)), w.up, a.normed, a.mixed, x16,
+        });
+        return;
+    }
     if ((rows == 1 or (rows <= 8 and hc_up2)) and std.c.getenv("Q4_HC_OLD") == null) {
         // up to 8 rows (a batched decode step): each row through the one-row kernels, so each row's bits are
         // its one-row readout's (hc_down at several rows re-read the weights a row: 556 us at 8 rows)

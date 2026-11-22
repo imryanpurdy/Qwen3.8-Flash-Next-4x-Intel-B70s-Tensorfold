@@ -14,7 +14,17 @@ fn pickCtx(ctx: *anyopaque, row: []const f32, position: u64, s: api.Sampling) !u
 }
 
 fn pickRow(gpa: Allocator, row: []const f32, position: u64, s: api.Sampling) !u32 {
-    if (s.temperature <= 0 or s.top_k == 0 or s.top_k > 256) return pickAll(gpa, row, position, s);
+    // greedy: the first maximum (ties to the lower id), as sampling.choose takes it, without copying the
+    // 248K-entry row into f64 values and ids first (4 MB a token)
+    if (s.temperature <= 0) {
+        var best: usize = 0;
+        for (row, 0..) |v, i| {
+            if (!std.math.isFinite(v)) return error.NonfiniteLogits;
+            if (v > row[best]) best = i;
+        }
+        return @intCast(best);
+    }
+    if (s.top_k == 0 or s.top_k > 256) return pickAll(gpa, row, position, s);
     const k: usize = s.top_k;
     var vals: [256]f64 = undefined;
     var ids: [256]u64 = undefined;
