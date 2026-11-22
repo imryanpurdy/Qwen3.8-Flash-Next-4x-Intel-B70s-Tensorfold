@@ -82,6 +82,7 @@ const TLayer = struct {
 
 const Card = struct {
     kpush: ze.H,
+    kfence: ze.H,
     ksum: ze.H,
     ksumr: ze.H,
     kfold: ze.H,
@@ -106,6 +107,7 @@ const Card = struct {
     rid: *anyopaque,
     e: *anyopaque,
     logq: *anyopaque,
+    sink: *anyopaque,
     slot: [2][R]*anyopaque, // [parity][rank]: rank q's partial as this card holds it (its own: the send plane)
     s0: [NLY]?*anyopaque = @splat(null),
     cin: [NLY]?*anyopaque = @splat(null),
@@ -134,6 +136,8 @@ pub const Gen4 = struct {
     graph: ?Graph = null, // the recorded decode step (Q4_TP_GRAPH)
     gpu_ns: i64 = 0, // replays: execute to drained, summed
     want_graph: bool = false,
+    nofence: bool = false, // Q4_TP_NOFENCE: the exchange without its read-back fence (the A/B)
+    plepush: bool = false, // Q4_PLE_PUSH: card 0 pushes the PLE'd h (the A/B for the pull)
 
     fn dev(g: *Gen4, r: usize) *dv.Dev {
         return &g.tp.devs[r];
@@ -147,6 +151,8 @@ pub const Gen4 = struct {
         g.hostpos = std.c.getenv("Q4_TP_HOSTPOS") != null;
         g.plerun = std.c.getenv("Q4_PLE_RUN") != null;
         g.want_graph = std.c.getenv("Q4_TP_GRAPH") != null;
+        g.nofence = std.c.getenv("Q4_TP_NOFENCE") != null;
+        g.plepush = std.c.getenv("Q4_PLE_PUSH") != null;
         if (std.c.getenv("Q4_GEN_HDUMP")) |e| g.hdump = std.mem.span(e);
         const t0 = l1.nowNs();
         g.tp = try l1.TP512.init(TMAX);
@@ -171,6 +177,7 @@ pub const Gen4 = struct {
             for (0..2) |b| try dr.g.makeResident(g.cd[q].slot[b][r], TMAX * D * 4);
             try dr.g.makeResident(g.vs.emb[q], VOCAB_PER * D * 2);
             if (r == 0) try dr.g.makeResident(g.cd[q].a.h, TMAX * WIDE * 2);
+            if (q == 0) try dr.g.makeResident(g.cd[0].a.h, TMAX * WIDE * 2);
         };
         var gs: [R]ze.Gpu = undefined;
         for (0..R) |r| gs[r] = g.dev(r).g;
@@ -397,6 +404,7 @@ fn initCard(g: *Gen4, r: usize) !void {
     const mr = try d.module(img2.route[0..]);
     var cd: Card = .{
         .kpush = try d.kernel(mh, "ar_push3", 256),
+        .kfence = try d.kernel(mh, "ar_fence3", 16),
         .ksum = try d.kernel(mh, "ar_sum4", 256),
         .ksumr = try d.kernel(mh, "ar_sum4r", 256),
         .kfold = try d.kernel(mh, "moe_fold", 256),
@@ -421,6 +429,7 @@ fn initCard(g: *Gen4, r: usize) !void {
         .rid = undefined,
         .e = try d.alloc(TMAX * D * 2),
         .logq = try d.alloc(T * VOCAB_PER * 4),
+        .sink = try d.alloc(64),
         .slot = undefined,
     };
     for (0..2) |b| for (0..R) |q| {
@@ -505,6 +514,7 @@ fn exchange(g: *Gen4, rows: usize, round_bf: bool, out: [R]*anyopaque) !void {
             k += 1;
         };
         try d.launch(g.cd[r].kpush, grid, .{ g.cd[r].slot[b][r], dst[0], dst[1], dst[2], n });
+        if (!g.nofence) try d.launch(g.cd[r].kfence, .{ .x = 1 }, .{ dst[0], dst[1], dst[2], n, g.cd[r].sink });
         try ze.check(d.g.api.zeCommandListAppendSignalEvent(d.list, g.evs[i * R + r]));
     }
     for (0..R) |r| {
@@ -960,11 +970,15 @@ fn pleLayer1(g: *Gen4, p: *plem.Ple, ids: []const i32, rows: usize) !void {
     var w = [3]ze.H{ g.evs[i * R + 1], g.evs[i * R + 2], g.evs[i * R + 3] };
     try ze.check(d0.g.api.zeCommandListAppendWaitOnEvents(d0.list, 3, &w));
     if (p.mode == .stream and !g.plerun) try p.appendBlock(rows, g.cd[0].a.h) else try p.run(g.pleIdsBuf[0..rows], rows, g.cd[0].a.h);
-    for (1..R) |r| try ze.check(d0.g.api.zeCommandListAppendMemoryCopy(d0.list, g.cd[r].a.h, g.cd[0].a.h, rows * WIDE * 2, null, 0, null));
+    if (g.plepush) for (1..R) |r| try ze.check(d0.g.api.zeCommandListAppendMemoryCopy(d0.list, g.cd[r].a.h, g.cd[0].a.h, rows * WIDE * 2, null, 0, null));
     try ze.check(d0.g.api.zeCommandListAppendSignalEvent(d0.list, g.evs[(i + 1) * R]));
     for (1..R) |r| {
+        const dr = g.dev(r);
         var w1 = [1]ze.H{g.evs[(i + 1) * R]};
-        try ze.check(g.dev(r).g.api.zeCommandListAppendWaitOnEvents(g.dev(r).list, 1, &w1));
+        try ze.check(dr.g.api.zeCommandListAppendWaitOnEvents(dr.list, 1, &w1));
+        // each card pulls card 0's PLE'd h: a read completes only with the data, so no write can trail the
+        // event (card 0's next write to its h is layer 1's writeback, after the mixer exchange these cards join)
+        if (!g.plepush) try ze.check(dr.g.api.zeCommandListAppendMemoryCopy(dr.list, g.cd[r].a.h, g.cd[0].a.h, rows * WIDE * 2, null, 0, null));
     }
     // layer 0's writeback normalized the pre-PLE h for this readout: normalize the new h again
     for (0..R) |r| try dv.hcInit(g.dev(r), g.cd[r].a, g.layers[1][r].dA, rows);

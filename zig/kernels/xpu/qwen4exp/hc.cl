@@ -882,6 +882,13 @@ KERNEL(256) void ar_push3(global const float *SRC, global float *D0, global floa
   D1[i] = v;
   D2[i] = v;
 }
+// ar_fence3: one load from the end of each slot this card just pushed into. PCIe keeps a read behind the
+// posted writes ahead of it on the same path, so when this kernel completes (and the event after it signals)
+// every pushed value has reached the peer: without it the event, a write to host memory, can overtake them.
+KERNEL(16) void ar_fence3(global const volatile float *D0, global const volatile float *D1, global const volatile float *D2,
+                          int n, global float *SINK) {
+  if (get_global_id(0) == 0) SINK[0] = D0[n - 1] + D1[n - 1] + D2[n - 1];
+}
 // ar_sum4: OUT = ((P0 + P1) + P2) + P3; the P are local slots (push) or peer partials (pull).
 KERNEL(256) void ar_sum4(global const float *P0, global const float *P1, global const float *P2, global const float *P3,
                          global float *OUT, int n) {
