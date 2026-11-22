@@ -1633,6 +1633,53 @@ fn runMulti(g: *Gen4, tok: anytype, base: []const u8, k: usize) !void {
     std.debug.print("MULTI {s}: {d} streams x {d} steps\n", .{ if (bad == 0) "PASS" else "FAIL", N, k });
 }
 
+/// Q4_MULTI_FORCE=ids.json (with Q4_SLOTS=N, Q4_GEN_PROMPT_FILE, Q4_GEN_LOGDUMP): stream 0 is the prompt file
+/// teacher-forced on the ids, inside a batch of N streams whose others decode short prompts freely; stream 0's
+/// logits each step go to the dump, so a batched path (gemm_mx_t1, Q4_MX_DPAS=3) is scored against the CPU
+/// reference like a solo run (tools/fn_ref/fid_gate.py).
+fn runMultiForced(g: *Gen4, tok: anytype, ptxt: []const u8, force: []const u32, dump: std.c.fd_t) !void {
+    const N = g.nslots;
+    const pl = try gpa.alloc(f32, MAXS * VOCAB);
+    defer gpa.free(pl);
+    var nxt: [MAXS]u32 = undefined;
+    var pos: [MAXS]usize = undefined;
+    for (0..N) |sl| {
+        const txt = if (sl == 0) try gpa.dupe(u8, ptxt) else try std.fmt.allocPrint(gpa, "Write a short story about a lighthouse keeper, version {d}.", .{sl});
+        defer gpa.free(txt);
+        const pids = try tok.encode(gpa, txt);
+        defer gpa.free(pids);
+        try g.select(sl);
+        try g.resetStates();
+        const ids = try gpa.alloc(i32, pids.len);
+        defer gpa.free(ids);
+        for (pids, 0..) |id, i| ids[i] = @intCast(id);
+        var at: usize = 0;
+        while (at < ids.len) {
+            const end = l1.chunkEnd(at, ids.len);
+            try forwardRows(g, ids[at..end], end - at, at, if (end == ids.len) 1 else 0, pl[sl * VOCAB ..][0..VOCAB]);
+            at = end;
+        }
+        nxt[sl] = l1.argmaxRow(pl[sl * VOCAB ..][0..VOCAB], 0, VOCAB);
+        pos[sl] = ids.len;
+    }
+    try writeAll(dump, std.mem.sliceAsBytes(pl[0..VOCAB]));
+    var ns: i64 = 0;
+    for (0..force.len - 1) |step| {
+        var rows: [MAXS]Row = undefined;
+        nxt[0] = force[step];
+        for (0..N) |sl| rows[sl] = .{ .slot = sl, .id = @intCast(nxt[sl]), .pos = pos[sl] };
+        const t0 = l1.nowNs();
+        try forwardMulti(g, rows[0..N], pl[0 .. N * VOCAB]);
+        ns += l1.nowNs() - t0;
+        try writeAll(dump, std.mem.sliceAsBytes(pl[0..VOCAB]));
+        for (0..N) |sl| {
+            nxt[sl] = l1.argmaxRow(pl[sl * VOCAB ..][0..VOCAB], 0, VOCAB);
+            pos[sl] += 1;
+        }
+    }
+    std.debug.print("multi-forced: {d} streams, stream 0 forced {d} steps, {d:.1} ms a batched step\n", .{ N, force.len, @as(f64, @floatFromInt(ns)) / 1e6 / @as(f64, @floatFromInt(force.len - 1)) });
+}
+
 pub fn runGen4() !void {
     if (l1.serverPid()) |pid| {
         std.debug.print("gen4: the :8022 server (pid {d}) holds the cards; stop it first (flash-stop.sh)\n", .{pid});
@@ -1661,6 +1708,17 @@ pub fn runGen4() !void {
     var chunk: usize = 0;
     if (std.c.getenv("Q4_CHUNK")) |v| chunk = @min(TMAX, std.fmt.parseInt(usize, std.mem.span(v), 10) catch TMAX);
     if (std.c.getenv("Q4_MULTI")) |v| return runMulti(g, &tok, ptxt, @min(64, std.fmt.parseInt(usize, std.mem.span(v), 10) catch 16));
+    if (std.c.getenv("Q4_MULTI_FORCE")) |v| {
+        const js = try l1.readWhole(std.mem.span(v));
+        defer gpa.free(js);
+        var list = std.ArrayList(u32).empty;
+        defer list.deinit(gpa);
+        var it = std.mem.tokenizeAny(u8, js, "[], \n");
+        while (it.next()) |tk| try list.append(gpa, try std.fmt.parseInt(u32, tk, 10));
+        const fd = try openOut(std.mem.span(std.c.getenv("Q4_GEN_LOGDUMP") orelse return error.NeedsLogDump));
+        defer _ = std.c.close(fd);
+        return runMultiForced(g, &tok, ptxt, list.items, fd);
+    }
     const pids = try tok.encode(gpa, ptxt);
     defer gpa.free(pids);
     if (pids.len == 0 or pids.len + ngen >= l1.ctx_len) return error.PromptTooLong;
