@@ -170,6 +170,101 @@ kernel void fn_route_topk(__global const float *L, uint nl, uint ne, uint topk, 
   }
 }
 
+// fn_route_plan1: one decode row's fn_route_topk and this rank's moe_plan_rank in one kernel. The top-k is
+// fn_route_topk's code; the plan is moe_plan_rank's for one row: a pick's global slot is the count of the row's
+// picks with a smaller expert id (the counting sort's base), an owned item's index the count of owned picks with
+// a smaller id, each item one pair. The same picks, weights and slots, so the same bits downstream.
+__attribute__((intel_reqd_sub_group_size(SGL))) __attribute__((reqd_work_group_size(128, 1, 1)))
+kernel void fn_route_plan1(__global const float *L, uint nl, uint ne, uint topk, uint slots,
+                           __global ushort *pick, __global float *wts, uint shared,
+                           uint e0, uint nloc, uint maxitems, __global uint *items,
+                           __global uint *members, __global uint *obd, __global uint *rs, __global float *rw) {
+  __local uint spk[16];
+  __local float sw[16];
+
+  __local ulong key[8];
+  const uint r = get_group_id(0);
+  const uint tid = get_local_id(0);
+  const uint sg = get_sub_group_id();
+  const uint lane = get_sub_group_local_id();
+  __global const float *row = L + (ulong)r * nl;
+
+  float v[MOST];
+#pragma unroll
+  for (uint j = 0; j < MOST; j++) {
+    const uint i = tid + j * 128u;
+    v[j] = (i < ne) ? row[i] : -INFINITY;
+  }
+
+  float top = 0.0f, total = 0.0f, mine = 0.0f;
+  uint pk = 0;
+  for (uint kk = 0; kk < topk; kk++) {
+    ulong bk = 0;
+#pragma unroll
+    for (uint j = 0; j < MOST; j++) {
+      const uint i = tid + j * 128u;
+      const ulong c = ((ulong)ordk(v[j]) << 32) | (ulong)(0xffffffffu - i);
+      if (c > bk) bk = c;
+    }
+    bk = sub_group_reduce_max(bk);
+    if (lane == 0) key[sg] = bk;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    bk = key[0];
+    for (uint w = 1; w < 8u; w++) if (key[w] > bk) bk = key[w];
+    const float bv = unordk((uint)(bk >> 32));
+    const uint bi = 0xffffffffu - (uint)(bk & 0xffffffffu);
+    if (kk == 0) top = bv;
+#pragma unroll
+    for (uint j = 0; j < MOST; j++) if (tid + j * 128u == bi) v[j] = -INFINITY;
+    const float ex = exp(bv - top);
+    total += ex;
+    if (tid == kk) { mine = ex; pk = bi; }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+
+  if (tid < topk) {
+    pick[(ulong)r * slots + tid] = (ushort)pk;
+    wts[(ulong)r * slots + tid] = mine / total;
+    spk[tid] = pk;
+    sw[tid] = mine / total;
+  }
+  if (shared && tid == topk) {
+    // slot 10: the shared expert, gated by sigmoid(shared_expert_gate . x) (route_rows.cu:113-116)
+    pick[(ulong)r * slots + topk] = (ushort)ne;
+    wts[(ulong)r * slots + topk] = 1.0f / (1.0f + exp(-row[ne]));
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  uint nown = 0;
+  for (uint j = 0; j < topk; j++) nown += (spk[j] >= e0 && spk[j] < e0 + nloc) ? 1u : 0u;
+  if (tid < topk) {
+    const uint e = spk[tid];
+    uint gs = 0, at = 0;
+    for (uint j = 0; j < topk; j++) {
+      const uint o = spk[j];
+      if (o < e) {
+        gs++;
+        if (o >= e0 && o < e0 + nloc) at++;
+      }
+    }
+    const bool mine = e >= e0 && e < e0 + nloc;
+    members[gs] = 0;
+    rs[tid] = mine ? gs : 0xffffffffu;
+    rw[tid] = mine ? sw[tid] : 0.0f;
+    if (mine) {
+      items[at * 3u] = e - e0;
+      items[at * 3u + 1u] = gs;
+      items[at * 3u + 2u] = 1u;
+      obd[at] = gs;
+    }
+  }
+  for (uint i = nown + tid; i < maxitems; i += 128u) {
+    items[i * 3u] = 0;
+    items[i * 3u + 1u] = 0;
+    items[i * 3u + 2u] = 0;
+    obd[i] = 0;
+  }
+}
+
 // ---------------------------------------------------------------- moe_plan
 //
 // The XPU twin of zig/src/cuda/grouped.zig:24-30: a 512-bin counting sort over the rows*topk

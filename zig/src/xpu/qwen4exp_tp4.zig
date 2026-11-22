@@ -95,6 +95,7 @@ pub const Card = struct {
     ktop: ze.H,
     kpart: ze.H,
     kpfold: ze.H, // fn_moe_partial_fold
+    kplan1: ze.H, // fn_route_plan1
     kgu: ze.H, // fn_expert_gemv1_gu: a decode row's gate and up in one launch
     kks: ze.H, // fn_expert_ks: K split over 4 sub-groups (Q4_EXP_KS; reorders the K sum)
     a: dv.HcA,
@@ -527,6 +528,7 @@ fn initCard(g: *Gen4, r: usize) !void {
         .ktop = try d.kernel(mr, "fn_route_topk", 128),
         .kpart = try d.kernel(mr, "fn_moe_partial_w", 128),
         .kpfold = try d.kernel(mr, "fn_moe_partial_fold", 128),
+        .kplan1 = try d.kernel(mr, "fn_route_plan1", 128),
         .kgu = try d.kernel(try d.module(kb.expert8[0..]), "fn_expert_gemv1_gu", 128),
         .kks = try d.kernel(try d.module(kb.expert8[0..]), "fn_expert_ks", 128),
         .a = try dv.hcAlloc(d, TMAX),
@@ -809,11 +811,19 @@ fn moeCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
     // the router, replicated: the same picks and weights on every card
     if (!dv.hcWritesX16(rows)) try d.launch(cd.kcvt, .{ .x = (n32 + 127) / 128 }, .{ cd.a.mixed, tp.x16[r], n32 });
     try dv.gemmF16(d, tp.x16[r], L.gate, cd.logits, rows, NEP, HID, 0, NEP);
-    try d.launch(cd.ktop, .{ .x = @intCast(rows) }, .{ cd.logits, @as(u32, NEP), @as(u32, NE), @as(u32, TOPK), @as(u32, SLOTS), cd.pick, cd.wts, @as(u32, 1) });
-    try d.launch(dr.plan[r], .{ .x = 1 }, .{
-        cd.pick, cd.wts, @as(u32, @intCast(rows)), @as(u32, TOPK), @as(u32, SLOTS), @as(u32, @intCast(r * NLOC512)), @as(u32, NLOC512), maxitems,
-        tp.items[r], tp.members[r], tp.obd[r], dr.rs[r], dr.rw[r],
-    });
+    if (rows == 1 and !g.unfused_moe) {
+        // one decode row: top-k and this rank's plan in one kernel (the same picks, weights and slots)
+        try d.launch(cd.kplan1, .{ .x = 1 }, .{
+            cd.logits, @as(u32, NEP), @as(u32, NE), @as(u32, TOPK), @as(u32, SLOTS), cd.pick, cd.wts, @as(u32, 1),
+            @as(u32, @intCast(r * NLOC512)), @as(u32, NLOC512), maxitems, tp.items[r], tp.members[r], tp.obd[r], dr.rs[r], dr.rw[r],
+        });
+    } else {
+        try d.launch(cd.ktop, .{ .x = @intCast(rows) }, .{ cd.logits, @as(u32, NEP), @as(u32, NE), @as(u32, TOPK), @as(u32, SLOTS), cd.pick, cd.wts, @as(u32, 1) });
+        try d.launch(dr.plan[r], .{ .x = 1 }, .{
+            cd.pick, cd.wts, @as(u32, @intCast(rows)), @as(u32, TOPK), @as(u32, SLOTS), @as(u32, @intCast(r * NLOC512)), @as(u32, NLOC512), maxitems,
+            tp.items[r], tp.members[r], tp.obd[r], dr.rs[r], dr.rw[r],
+        });
+    }
     const gm = l1.viewOf(&tp.stores[r], li, 0);
     const um = l1.viewOf(&tp.stores[r], li, 1);
     const dm_ = l1.viewOf(&tp.stores[r], li, 2);
