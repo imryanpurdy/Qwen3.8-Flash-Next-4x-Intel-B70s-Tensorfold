@@ -176,7 +176,7 @@ pub const Gen4 = struct {
     plepush: bool = false, // Q4_PLE_PUSH: card 0 pushes the PLE'd h (the A/B for the pull)
     split_gu: bool = false, // Q4_EXP_SPLIT: gate and up as two launches (the A/B for fn_expert_gemv1_gu)
     unfused_moe: bool = false, // Q4_MOE_UNFUSED: partial and fold as two kernels (the A/B)
-    exp_ks: bool = false, // Q4_EXP_KS: decode experts with K split (fn_expert_ks), gated on the CPU reference
+    exp_ks: bool = true, // decode experts with K split (fn_expert_ks), the default since the CPU-reference gate
 
     pub fn dev(g: *Gen4, r: usize) *dv.Dev {
         return &g.tp.devs[r];
@@ -192,7 +192,9 @@ pub const Gen4 = struct {
     pub fn initOpts(c: *ck.Ck, graph: bool, nslots: usize) !*Gen4 {
         if (nslots == 0 or nslots > MAXS) return error.BadSlots;
         dv.tp4_images = true;
-        dv.attn_split64 = std.c.getenv("Q4_ATTN_S64") != null;
+        // 64-key attention slices and K-split decode experts: the default since the CPU-reference gate
+        // (2026-11-22): Q4_ATTN_S256=1 / Q4_EXP_NOKS=1 for the old forms
+        dv.attn_split64 = std.c.getenv("Q4_ATTN_S256") == null;
         const g = try gpa.create(Gen4);
         g.* = .{ .c = c, .tp = undefined, .dr = undefined, .vs = undefined, .layers = undefined, .mixW = undefined, .cd = undefined, .evs = undefined };
         g.xcheck = std.c.getenv("Q4_TP_XCHECK") != null;
@@ -203,7 +205,7 @@ pub const Gen4 = struct {
         g.nofence = std.c.getenv("Q4_TP_NOFENCE") != null;
         g.plepush = std.c.getenv("Q4_PLE_PUSH") != null;
         g.split_gu = std.c.getenv("Q4_EXP_SPLIT") != null;
-        g.exp_ks = std.c.getenv("Q4_EXP_KS") != null;
+        g.exp_ks = std.c.getenv("Q4_EXP_NOKS") == null;
         g.unfused_moe = std.c.getenv("Q4_MOE_UNFUSED") != null;
         dv.hc_up2 = std.c.getenv("Q4_HC_UP1") == null;
         dv.hc_fuse = std.c.getenv("Q4_HC_UNFUSED") == null;

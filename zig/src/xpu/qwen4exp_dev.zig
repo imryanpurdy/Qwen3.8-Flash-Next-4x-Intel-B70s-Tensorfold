@@ -96,7 +96,7 @@ pub var tp4_images = false;
 pub var hc_up2 = true;
 /// The decode readout (<= 8 rows) as hc_down_v + hc_upmix_f (Q4_HC_UNFUSED=1: the four kernels).
 pub var hc_fuse = true;
-/// TP4: attention over 64-key slices (decode_q4tp4s64), set before openPeers.
+/// TP4: attention over 64-key slices (decode_q4tp4s64, the default), set before openPeers.
 pub var attn_split64 = false;
 /// gemmMx at 3..8 rows: 4 columns a sub-group (Q4_MX_M2=1: 2).
 pub var mx_m4 = true;
