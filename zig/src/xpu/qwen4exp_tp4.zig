@@ -1052,9 +1052,20 @@ pub fn runGen4() !void {
     defer gpa.free(pl);
     var at: usize = 0;
     const tpf = l1.nowNs();
+    // Q4_KPROF_PREFILL=card: that card's kernel profile of the prompt's second chunk (a full one mid-prompt)
+    const kpre: ?usize = if (std.c.getenv("Q4_KPROF_PREFILL")) |v| (std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0) % R else null;
+    var nchunk: usize = 0;
     while (at < pids.len) {
         const end = if (chunk == 0) l1.chunkEnd(at, pids.len) else @min(at + chunk, pids.len);
+        const prof = kpre != null and nchunk == 1;
+        if (prof) try dv.kprofBegin(g.dev(kpre.?));
+        const tc = l1.nowNs();
         try forwardRows(g, ids32[at..end], end - at, at, if (end == pids.len) 1 else 0, pl);
+        if (prof) {
+            std.debug.print("gen4: prefill chunk {d} ({d} rows at {d}): {d:.1} ms; kernel profile of card {d}:\n", .{ nchunk, end - at, at, @as(f64, @floatFromInt(l1.nowNs() - tc)) / 1e6, kpre.? });
+            try dv.kprofEnd(g.dev(kpre.?));
+        }
+        nchunk += 1;
         at = end;
     }
     const pf_ms = @as(f64, @floatFromInt(l1.nowNs() - tpf)) / 1e6;
