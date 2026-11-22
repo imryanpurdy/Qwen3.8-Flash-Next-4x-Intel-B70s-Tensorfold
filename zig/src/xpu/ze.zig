@@ -356,6 +356,12 @@ pub const Gpu = struct {
 
     /// Allocates a pool of `count` device-scoped events visible across `gpus` (owned by `gpus[0]`).
     pub fn sharedEvents(gpus: []Gpu, out_events: []H) Error!void {
+        return sharedEventsScope(gpus, out_events, 1);
+    }
+
+    /// `scope` is ze_event_scope_flags (1 subdevice, 2 device, 4 host) for both signal and wait: a
+    /// host-scope signal flushes the signalling card's caches, so peer stores made before it are visible.
+    pub fn sharedEventsScope(gpus: []Gpu, out_events: []H, scope: u32) Error!void {
         var devs: [8]H = @splat(null);
         for (gpus, 0..) |*g, i| devs[i] = g.device;
         var pool: H = null;
@@ -363,7 +369,7 @@ pub const Gpu = struct {
         _ = try keep(&gpus[0].owned.pools, pool, gpus[0].api.zeEventPoolDestroy);
         for (out_events, 0..) |*e, i| {
             // signal=1 (DEVICE), wait=1 (DEVICE): cross-GPU synchronization without host round-trips
-            try check(gpus[0].api.zeEventCreate(pool, &.{ .index = @intCast(i), .signal = 1, .wait = 1 }, e));
+            try check(gpus[0].api.zeEventCreate(pool, &.{ .index = @intCast(i), .signal = scope, .wait = scope }, e));
             _ = try keep(&gpus[0].owned.events, e.*, gpus[0].api.zeEventDestroy);
         }
     }
@@ -456,6 +462,20 @@ pub const Gpu = struct {
     pub fn immediate(g: *Gpu, ordinal: u32, priority: u32) Error!H {
         var l: H = null;
         try check(g.api.zeCommandListCreateImmediate(g.context, g.device, &.{ .ordinal = ordinal, .flags = queue_in_order, .mode = 2, .priority = priority }, &l));
+        return keep(&g.owned.lists, l, g.api.zeCommandListDestroy);
+    }
+
+    /// A command queue on group `ordinal` (in order, asynchronous) and a regular in-order list for it:
+    /// a list recorded once and executed many times (a decode step's launches, replayed).
+    pub fn queue(g: *Gpu, ordinal: u32) Error!H {
+        var q: H = null;
+        try check(g.api.zeCommandQueueCreate(g.context, g.device, &.{ .ordinal = ordinal, .flags = queue_in_order, .mode = 2, .priority = 0 }, &q));
+        return q;
+    }
+
+    pub fn regularList(g: *Gpu, ordinal: u32) Error!H {
+        var l: H = null;
+        try check(g.api.zeCommandListCreate(g.context, g.device, &.{ .ordinal = ordinal, .flags = list_in_order }, &l));
         return keep(&g.owned.lists, l, g.api.zeCommandListDestroy);
     }
 

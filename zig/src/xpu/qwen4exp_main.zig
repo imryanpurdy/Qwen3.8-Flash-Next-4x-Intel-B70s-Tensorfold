@@ -576,6 +576,11 @@ pub fn main() !u8 {
     }
     if (std.mem.eql(u8, mode, "shard")) {
         try shard.run();
+        return 0;
+    }
+    if (std.mem.eql(u8, mode, "ar")) {
+        try arProbe();
+        return 0;
     }
     if (std.mem.eql(u8, mode, "bw")) {
         try bwProbe();
@@ -708,4 +713,164 @@ fn bwProbe() !void {
             if (pass > 0) std.debug.print("bw {s}: {d:.1} GB in {d:.2} ms = {d:.0} GB/s\n", .{ name, @as(f64, @floatFromInt(bytes)) / 1e9, dt * 1e3, @as(f64, @floatFromInt(bytes)) / dt / 1e9 });
         }
     }
+}
+
+/// Q4_MODE=ar: the TP allreduce's latency on the 4 cards, R dependent rounds of `n` f32 a rank (a
+/// decode step's hidden row is 2560). Each round: ar_step makes the partial from the last sum, the
+/// exchange runs, ar_sum4 adds the four in rank order. Variants: none (local only, the kernel floor),
+/// push by copy-engine memcpy, push by peer-store kernel, pull (peer loads in ar_sum4); each at
+/// subdevice and host event scope. The sums are checked against the host every pass.
+fn arProbe() !void {
+    const ga = std.heap.page_allocator;
+    var devs: [4]dv.Dev = undefined;
+    try dv.Dev.openPeers(4, devs[0..]);
+    var gpus: [4]ze.Gpu = undefined;
+    for (0..4) |i| gpus[i] = devs[i].g;
+    defer ze.Gpu.closePeers(gpus[0..]);
+    const img_ = @import("xpu_qwen4_kernels");
+    const R: usize = 96;
+    const widths = [_]usize{ 2560, 2560 * 8 };
+    var kst: [4]ze.H = undefined;
+    var ksum: [4]ze.H = undefined;
+    var kpush: [4]ze.H = undefined;
+    for (0..4) |r| {
+        const m = try devs[r].module(img_.hc[0..]);
+        kst[r] = try devs[r].kernel(m, "ar_step", 256);
+        ksum[r] = try devs[r].kernel(m, "ar_sum4", 256);
+        kpush[r] = try devs[r].kernel(m, "ar_push3", 256);
+    }
+    const NMAX = widths[widths.len - 1];
+    // per card: part[2] (double-buffered by round parity), slot[2][4] (rank order; own slot = part), out
+    var part: [4][2]*anyopaque = undefined;
+    var slot: [4][2][4]*anyopaque = undefined;
+    var out: [4]*anyopaque = undefined;
+    for (0..4) |r| {
+        for (0..2) |b| {
+            part[r][b] = try devs[r].alloc(NMAX * 4);
+            for (0..4) |q| slot[r][b][q] = if (q == r) part[r][b] else try devs[r].alloc(NMAX * 4);
+        }
+        out[r] = try devs[r].alloc(NMAX * 4);
+    }
+    const zeros = try ga.alloc(u8, NMAX * 4);
+    defer ga.free(zeros);
+    @memset(zeros, 0);
+    for (0..4) |r| try devs[r].copyIn(out[r], zeros);
+    const host = try ga.alloc(f32, NMAX);
+    defer ga.free(host);
+    const back = try ga.alloc(f32, NMAX);
+    defer ga.free(back);
+    const scopes = [_]u32{ 1, 4 };
+    var evs: [2][R * 4]ze.H = undefined;
+    for (scopes, 0..) |sc, si| try ze.Gpu.sharedEventsScope(gpus[0..], evs[si][0..], sc);
+    const names = [_][]const u8{ "local only", "push memcpy", "push kernel", "pull" };
+    var queues: [4]ze.H = undefined;
+    var regs: [4]ze.H = undefined;
+    var imms: [4]ze.H = undefined;
+    for (0..4) |r| {
+        queues[r] = try devs[r].g.queue(0);
+        regs[r] = try devs[r].g.regularList(0);
+        imms[r] = devs[r].list;
+    }
+    for ([_]bool{ false, true }) |graph| for (widths) |n| {
+        const ni: i32 = @intCast(n);
+        const grid: ze.GroupCount = .{ .x = @intCast((n + 255) / 256) };
+        for (0..4) |variant| {
+            for (scopes, 0..) |sc, si| {
+                if (variant == 0 and si == 1) continue;
+                var best: f64 = 1e9;
+                for (0..5) |pass| {
+                    for (0..4) |r| try devs[r].copyIn(out[r], zeros);
+                    for (evs[si]) |e| try ze.check(gpus[0].api.zeEventHostReset(e));
+                    if (graph) for (0..4) |r| {
+                        try ze.check(devs[r].g.api.zeCommandListReset(regs[r]));
+                        devs[r].list = regs[r];
+                    };
+                    var t0 = l1.nowNs();
+                    for (0..R) |i| {
+                        const b = i & 1;
+                        for (0..4) |r| {
+                            const d = &devs[r];
+                            try d.launch(kst[r], grid, .{ out[r], part[r][b], @as(f32, @floatFromInt(r + 1)), ni });
+                            switch (variant) {
+                                0 => {},
+                                1 => {
+                                    for (0..4) |q| if (q != r) try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, slot[q][b][r], part[r][b], n * 4, null, 0, null));
+                                },
+                                2 => {
+                                    var dst: [3]*anyopaque = undefined;
+                                    var k: usize = 0;
+                                    for (0..4) |q| if (q != r) {
+                                        dst[k] = slot[q][b][r];
+                                        k += 1;
+                                    };
+                                    try d.launch(kpush[r], grid, .{ part[r][b], dst[0], dst[1], dst[2], ni });
+                                },
+                                else => {},
+                            }
+                            if (variant != 0) try ze.check(d.g.api.zeCommandListAppendSignalEvent(d.list, evs[si][i * 4 + r]));
+                        }
+                        for (0..4) |r| {
+                            const d = &devs[r];
+                            if (variant != 0) {
+                                var w: [3]ze.H = undefined;
+                                var k: usize = 0;
+                                for (0..4) |q| if (q != r) {
+                                    w[k] = evs[si][i * 4 + q];
+                                    k += 1;
+                                };
+                                try ze.check(d.g.api.zeCommandListAppendWaitOnEvents(d.list, 3, &w));
+                            }
+                            if (variant == 3) {
+                                try d.launch(ksum[r], grid, .{ part[0][b], part[1][b], part[2][b], part[3][b], out[r], ni });
+                            } else if (variant == 0) {
+                                try d.launch(ksum[r], grid, .{ part[r][b], part[r][b], part[r][b], part[r][b], out[r], ni });
+                            } else {
+                                try d.launch(ksum[r], grid, .{ slot[r][b][0], slot[r][b][1], slot[r][b][2], slot[r][b][3], out[r], ni });
+                            }
+                        }
+                    }
+                    if (graph) {
+                        for (0..4) |r| {
+                            try ze.check(devs[r].g.api.zeCommandListClose(regs[r]));
+                            devs[r].list = imms[r];
+                        }
+                        t0 = l1.nowNs();
+                        for (0..4) |r| {
+                            var one = [1]ze.H{regs[r]};
+                            try ze.check(devs[r].g.api.zeCommandQueueExecuteCommandLists(queues[r], 1, &one, null));
+                        }
+                        for (0..4) |r| try ze.check(devs[r].g.api.zeCommandQueueSynchronize(queues[r], std.math.maxInt(u64)));
+                    } else for (0..4) |r| try devs[r].sync();
+                    const dt = @as(f64, @floatFromInt(l1.nowNs() - t0)) / 1e9;
+                    if (pass > 0) best = @min(best, dt);
+                    // host model of the same R rounds, f32 in the same order
+                    var hv: [4][]f32 = undefined;
+                    for (0..4) |r| {
+                        hv[r] = try ga.alloc(f32, n);
+                        @memset(hv[r], 0);
+                    }
+                    defer for (hv) |h| ga.free(h);
+                    const tmp = try ga.alloc(f32, 4 * n);
+                    defer ga.free(tmp);
+                    for (0..R) |_| {
+                        for (0..4) |r| for (0..n) |j| {
+                            tmp[r * n + j] = hv[r][j] * 0.25 + @as(f32, @floatFromInt(r + 1));
+                        };
+                        for (0..4) |r| for (0..n) |j| {
+                            hv[r][j] = if (variant == 0) ((tmp[r * n + j] + tmp[r * n + j]) + tmp[r * n + j]) + tmp[r * n + j] else ((tmp[j] + tmp[n + j]) + tmp[2 * n + j]) + tmp[3 * n + j];
+                        };
+                    }
+                    var bad: usize = 0;
+                    for (0..4) |r| {
+                        try devs[r].read(out[r], std.mem.sliceAsBytes(back[0..n]));
+                        for (0..n) |j| {
+                            if (@as(u32, @bitCast(back[j])) != @as(u32, @bitCast(hv[r][j]))) bad += 1;
+                        }
+                    }
+                    if (bad != 0) std.debug.print("ar: {s} scope {d} n {d} pass {d}: {d} values differ from the host model\n", .{ names[variant], sc, n, pass, bad });
+                }
+                std.debug.print("ar {s} {s:<12} scope {d} n {d:>6}: {d:>7.1} us a round ({d} rounds)\n", .{ if (graph) "graph" else "imm  ", names[variant], sc, n, best / R * 1e6, R });
+            }
+        }
+    };
 }

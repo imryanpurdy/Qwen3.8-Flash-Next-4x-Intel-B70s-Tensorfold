@@ -870,3 +870,28 @@ Q4_GEMV_MXCD(8, 2, f16, Q4V_F16)
 Q4_GEMV_MXCD(4, 4, f16, Q4V_F16)
 Q4_GEMV_MXCD(2, 8, f16, Q4V_F16)
 Q4_GEMV_MXCD(1, 8, f16, Q4V_F16)
+
+// ---- TP exchange (allreduce over the peer mapping). Every rank ends with the same bits: the four
+// partials are always summed in rank order, ((p0 + p1) + p2) + p3, whoever arrived first.
+// ar_push3: this rank's partial into its slot on the three other cards (peer stores).
+KERNEL(256) void ar_push3(global const float *SRC, global float *D0, global float *D1, global float *D2, int n) {
+  const int i = get_global_id(0);
+  if (i >= n) return;
+  const float v = SRC[i];
+  D0[i] = v;
+  D1[i] = v;
+  D2[i] = v;
+}
+// ar_sum4: OUT = ((P0 + P1) + P2) + P3; the P are local slots (push) or peer partials (pull).
+KERNEL(256) void ar_sum4(global const float *P0, global const float *P1, global const float *P2, global const float *P3,
+                         global float *OUT, int n) {
+  const int i = get_global_id(0);
+  if (i >= n) return;
+  OUT[i] = ((P0[i] + P1[i]) + P2[i]) + P3[i];
+}
+// ar_step (probe only): the next round's partial from this round's sum, so the rounds depend on each other.
+KERNEL(256) void ar_step(global const float *IN, global float *PART, float r, int n) {
+  const int i = get_global_id(0);
+  if (i >= n) return;
+  PART[i] = IN[i] * 0.25f + r;
+}
