@@ -69,6 +69,7 @@ const TLayer = struct {
     ak: ?dv.MxW = null,
     av: ?dv.MxW = null,
     awo: ?dv.MxW = null,
+    aqkv: ?dv.MxW = null, // q|gate, k, v stacked: one GEMV writes the [q|gate][k][v] row
     iqk: ?dv.MxW = null,
     qn: ?*anyopaque = null,
     kn: ?*anyopaque = null,
@@ -492,6 +493,11 @@ fn loadLayer(g: *Gen4, li: usize) !void {
             const kvh = r / 2;
             const L = &g.layers[li][r];
             L.aq = try upRows(d, &.{.{ .m = &aq, .r0 = r * AQW_L, .nr = AQW_L }});
+            L.aqkv = try upRows(d, &.{
+                .{ .m = &aq, .r0 = r * AQW_L, .nr = AQW_L },
+                .{ .m = &ak, .r0 = kvh * 256, .nr = 256 },
+                .{ .m = &av, .r0 = kvh * 256, .nr = 256 },
+            });
             L.ak = try upRows(d, &.{.{ .m = &ak, .r0 = kvh * 256, .nr = 256 }});
             L.av = try upRows(d, &.{.{ .m = &av, .r0 = kvh * 256, .nr = 256 }});
             L.awo = try upCols(d, &awo, r * OD_L, OD_L);
@@ -647,7 +653,17 @@ fn sendBuf(g: *Gen4, r: usize) *anyopaque {
 
 /// Round g.xr: each card's send plane (sendBuf) into its slot on the other three, then every card
 /// out[r] = the four slots in rank order (rounded once to bf16 when `round_bf`).
-fn exchange(g: *Gen4, rows: usize, round_bf: bool, out: [R]*anyopaque) !void {
+/// Whether the writeback after an exchange sums the slots itself (hc_wb_pss4), so the exchange stops at the waits.
+fn sumInWriteback(g: *Gen4, rows: usize) bool {
+    return rows <= 8 and g.hdump == null and !g.xcheck and std.c.getenv("Q4_TP_SUMK") == null and std.c.getenv("Q4_WB_OLD") == null;
+}
+
+/// The slots of the exchange round just run (exchange with out = null), for hcWritebackSum.
+fn lastSlots(g: *Gen4, r: usize) [4]*anyopaque {
+    return g.cd[r].slot[(g.xr - 1) & 1];
+}
+
+fn exchange(g: *Gen4, rows: usize, round_bf: bool, out_: ?[R]*anyopaque) !void {
     const i = g.xr;
     if (i >= NEX) return error.TooManyExchanges;
     g.xr += 1;
@@ -676,6 +692,7 @@ fn exchange(g: *Gen4, rows: usize, round_bf: bool, out: [R]*anyopaque) !void {
             k += 1;
         };
         try ze.check(d.g.api.zeCommandListAppendWaitOnEvents(d.list, 3, &w));
+        const out = out_ orelse continue; // the writeback sums the slots (hcWritebackSum)
         const s = g.cd[r].slot[b];
         try d.launch(if (round_bf) g.cd[r].ksumr else g.cd[r].ksum, grid, .{ s[0], s[1], s[2], s[3], out[r], n });
     }
@@ -738,9 +755,14 @@ fn attnCard(g: *Gen4, r: usize, li: usize, rows: usize, pos0: usize) !void {
     const q = &cd.qsa;
     try dv.gemmMx(d, cd.a.mixed, (L.iqk orelse return error.NotLoaded), q.ip, rows, 640, D, 1, 640, false);
     const sparse = try q.runAfterProj(d, li, (L.gq orelse return error.NotLoaded), (L.gk orelse return error.NotLoaded), cd.aa.invf, rows, pos0, if (g.hostpos) null else cd.aa.pos);
-    try dv.gemmMx(d, cd.a.mixed, (L.aq orelse return error.NotLoaded), cd.aa.p, rows, AQW_L, D, 2, ATT_IN_L, false);
-    try dv.gemmMx(d, cd.a.mixed, (L.ak orelse return error.NotLoaded), dv.off(cd.aa.p, AQW_L * 2), rows, 256, D, 2, ATT_IN_L, false);
-    try dv.gemmMx(d, cd.a.mixed, (L.av orelse return error.NotLoaded), dv.off(cd.aa.p, (AQW_L + 256) * 2), rows, 256, D, 2, ATT_IN_L, false);
+    // q|gate, k, v in one launch (the same row layout; every one-row GEMV variant keeps a column's sum)
+    if (std.c.getenv("Q4_QKV_SPLIT") == null and rows <= 8) {
+        try dv.gemmMx(d, cd.a.mixed, L.aqkv orelse return error.NotLoaded, cd.aa.p, rows, ATT_IN_L, D, 2, ATT_IN_L, false);
+    } else {
+        try dv.gemmMx(d, cd.a.mixed, (L.aq orelse return error.NotLoaded), cd.aa.p, rows, AQW_L, D, 2, ATT_IN_L, false);
+        try dv.gemmMx(d, cd.a.mixed, (L.ak orelse return error.NotLoaded), dv.off(cd.aa.p, AQW_L * 2), rows, 256, D, 2, ATT_IN_L, false);
+        try dv.gemmMx(d, cd.a.mixed, (L.av orelse return error.NotLoaded), dv.off(cd.aa.p, (AQW_L + 256) * 2), rows, 256, D, 2, ATT_IN_L, false);
+    }
     var a = cd.aa;
     a.qn = (L.qn orelse return error.NotLoaded);
     a.kn = (L.kn orelse return error.NotLoaded);
@@ -1055,20 +1077,24 @@ fn bodyB(g: *Gen4, ids: []const i32, rows: usize, pos0: usize, want: usize, batc
                 if (l1.isAttnLayer(li)) try attnMulti(g, r, li, bt) else try gdnMulti(g, r, li, bt.len);
             } else if (l1.isAttnLayer(li)) try attnCard(g, r, li, rows, pos0) else try gdnCard(g, r, li, rows);
         }
-        try exchange(g, rows, true, allCards(g));
+        const fsum = sumInWriteback(g, rows);
+        try exchange(g, rows, true, if (fsum) null else allCards(g));
         try dumpCard0(g, li, "br", g.cd[0].a.branch, rows * D, 4);
         for (0..R) |r| {
             const d = g.dev(r);
-            try dv.hcWriteback(d, g.cd[r].a, g.layers[li][r].dM, rows);
+            if (fsum) try dv.hcWritebackSum(d, g.cd[r].a, g.layers[li][r].dM, rows, lastSlots(g, r)) else try dv.hcWriteback(d, g.cd[r].a, g.layers[li][r].dM, rows);
             try dv.hcReadoutX(d, g.cd[r].a, g.layers[li][r].dM, rows, true, g.tp.x16[r]);
         }
         try dumpCard0(g, li, "mixedM", g.cd[0].a.mixed, rows * D, 2);
         try xcheck(g, li, "mixedM", pickMixed, rows * D * 2);
         for (0..R) |r| try moeCard(g, r, li, rows);
         try xcheck(g, li, "pick", pickPick, rows * SLOTS * 2);
-        try exchange(g, rows, true, allCards(g));
+        try exchange(g, rows, true, if (fsum) null else allCards(g));
         try dumpCard0(g, li, "brMoe", g.cd[0].a.branch, rows * D, 4);
-        for (0..R) |r| try dv.hcWriteback(g.dev(r), g.cd[r].a, if (li + 1 < NLY) g.layers[li + 1][r].dA else g.mixW[r], rows);
+        for (0..R) |r| {
+            const nx = if (li + 1 < NLY) g.layers[li + 1][r].dA else g.mixW[r];
+            if (fsum) try dv.hcWritebackSum(g.dev(r), g.cd[r].a, nx, rows, lastSlots(g, r)) else try dv.hcWriteback(g.dev(r), g.cd[r].a, nx, rows);
+        }
     }
     // the head: each card's vocab quarter from its own (replicated) final mixed rows
     for (0..R) |r| {
@@ -1395,9 +1421,14 @@ fn attnMulti(g: *Gen4, r: usize, li: usize, bt: []const Row) !void {
             q.sc, dv.off(q.ids, b * l1.QSA_IDW * 4), dv.off(q.nkr, b * 4), dv.off(q.spr, b * 4), @as(i32, @intCast(q.maxblocks)), @as(i32, 0), po,
         });
     };
-    try dv.gemmMx(d, cd.a.mixed, L.aq orelse return error.NotLoaded, cd.aa.p, B, AQW_L, D, 2, ATT_IN_L, false);
-    try dv.gemmMx(d, cd.a.mixed, L.ak orelse return error.NotLoaded, dv.off(cd.aa.p, AQW_L * 2), B, 256, D, 2, ATT_IN_L, false);
-    try dv.gemmMx(d, cd.a.mixed, L.av orelse return error.NotLoaded, dv.off(cd.aa.p, (AQW_L + 256) * 2), B, 256, D, 2, ATT_IN_L, false);
+    // q|gate, k, v in one launch (the same row layout; every one-row GEMV variant keeps a column's sum)
+    if (std.c.getenv("Q4_QKV_SPLIT") == null and B <= 8) {
+        try dv.gemmMx(d, cd.a.mixed, L.aqkv orelse return error.NotLoaded, cd.aa.p, B, ATT_IN_L, D, 2, ATT_IN_L, false);
+    } else {
+        try dv.gemmMx(d, cd.a.mixed, L.aq orelse return error.NotLoaded, cd.aa.p, B, AQW_L, D, 2, ATT_IN_L, false);
+        try dv.gemmMx(d, cd.a.mixed, L.ak orelse return error.NotLoaded, dv.off(cd.aa.p, AQW_L * 2), B, 256, D, 2, ATT_IN_L, false);
+        try dv.gemmMx(d, cd.a.mixed, L.av orelse return error.NotLoaded, dv.off(cd.aa.p, (AQW_L + 256) * 2), B, 256, D, 2, ATT_IN_L, false);
+    }
     var a = cd.aa;
     a.qn = L.qn orelse return error.NotLoaded;
     a.kn = L.kn orelse return error.NotLoaded;

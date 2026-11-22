@@ -968,6 +968,34 @@ KERNEL(256) void hc_wb_pss(global const ushort *H, global ushort *HOUT, global f
     PSS[((long)r * Q4_HC_NC + c) * Q4_HC_S + tid] = total;
   }
 }
+// hc_wb_pss4: hc_wb_pss reading the branch as the TP exchange's four slots (ar_sum4r's rank-order sum, rounded
+// once, folded in): the same value, one kernel fewer an exchange.
+KERNEL(256) void hc_wb_pss4(global const ushort *H, global ushort *HOUT, global float *PSS, global const float *B0,
+                            global const float *B1, global const float *B2, global const float *B3, global const ushort *INJ, int MODE) {
+  local float red[16][Q4_HC_S];
+  const int r = get_group_id(0), c = get_group_id(1), tid = get_local_id(0), sg = get_sub_group_id(), lane = get_sub_group_local_id();
+  const int d = c * 256 + tid;
+  const long bi = (long)r * Q4_HC_D + d;
+  const float br = MODE ? rbf(((B0[bi] + B1[bi]) + B2[bi]) + B3[bi]) : 0.0f;
+#pragma unroll
+  for (int s = 0; s < Q4_HC_S; ++s) {
+    const long at = ((long)r * Q4_HC_S + s) * Q4_HC_D + d;
+    float v = bf2f(H[at]);
+    if (MODE) {
+      v = rbf(fma(br, bf2f(INJ[r * Q4_HC_S + s]), v));
+      HOUT[at] = f2bf(v);
+    }
+    const float ss = sub_group_reduce_add(v * v);
+    if (lane == 0) red[sg][s] = ss;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (tid < Q4_HC_S) {
+    float total = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 16; ++w) total += red[w][tid];
+    PSS[((long)r * Q4_HC_NC + c) * Q4_HC_S + tid] = total;
+  }
+}
 KERNEL(256) void hc_wb_norm(global const ushort *HOUT, global const float *PSS, global const float *SCALE,
                             global ushort *NORMED, global float *RINV, float eps) {
   const int r = get_group_id(0), c = get_group_id(1), tid = get_local_id(0);

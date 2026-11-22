@@ -53,6 +53,7 @@ pub const Kernels = struct {
     hc_up_v: ze.H = null,
     hc_up_v2: ze.H = null,
     hc_upmix_f: ze.H = null,
+    hc_wb_pss4: ze.H = null,
     hc_mix_dense: ze.H = null,
     embed_streams: ze.H = null,
     gemv: ze.H = null,
@@ -167,6 +168,7 @@ pub const Dev = struct {
             .hc_up_v = try d.kern(mhc, "hc_up_v", 256),
             .hc_up_v2 = try d.kern(mhc, "hc_up_v2", 256),
             .hc_upmix_f = try d.kern(mhc, "hc_upmix_f", 256),
+            .hc_wb_pss4 = try d.kern(mhc, "hc_wb_pss4", 256),
             .hc_mix_dense = try d.kern(mhc, "hc_mix_dense", 256),
             .embed_streams = try d.kern(mhc, "embed_streams", 256),
             .gemv = try d.kern(mhc, "gemv", 256),
@@ -489,6 +491,12 @@ pub fn hcWriteback(d: *Dev, a: HcA, next: HcW, rows: usize) !void {
     try d.launch(d.k.hc_writeback_norm, .{ .x = @intCast(rows) }, .{
         a.h, a.h, a.pss, a.branch, a.inj, next.norm, a.normed, a.rinv, EPS, @as(i32, 1),
     });
+}
+
+/// hcWriteback (<= 8 rows) with the branch as the TP exchange's four f32 slots, summed in rank order inside.
+pub fn hcWritebackSum(d: *Dev, a: HcA, next: HcW, rows: usize, s: [4]*anyopaque) !void {
+    try d.launch(d.k.hc_wb_pss4, .{ .x = @intCast(rows), .y = 10 }, .{ a.h, a.h, a.pss, s[0], s[1], s[2], s[3], a.inj, @as(i32, 1) });
+    try d.launch(d.k.hc_wb_norm, .{ .x = @intCast(rows), .y = 10 }, .{ a.h, a.pss, next.norm, a.normed, a.rinv, EPS });
 }
 
 /// hc_writeback_norm as two kernels over (row, column slice): ten work-groups a row instead of one.
