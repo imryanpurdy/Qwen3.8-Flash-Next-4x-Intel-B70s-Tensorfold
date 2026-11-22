@@ -33,6 +33,10 @@ pub const Kernels = struct {
     gemv_c8_bf16: ze.H = null,
     gemv_c8_f16: ze.H = null,
     gemv_c2d4_f16: ze.H = null,
+    gemm_mx_t1_f16: ze.H = null,
+    gemm_mx_t1_bf16: ze.H = null,
+    gemm_mx_t4_f16: ze.H = null,
+    gemm_mx_t4_bf16: ze.H = null,
     gemm_mx_r8_f16: ze.H = null,
     gemm_mx_r8_bf16: ze.H = null,
     gemv_mx_m4d2_f16: ze.H = null,
@@ -93,7 +97,7 @@ pub var attn_split64 = false;
 /// gemmMx at 3..8 rows: 4 columns a sub-group (Q4_MX_M2=1: 2).
 pub var mx_m4 = true;
 /// gemmMx at 2..8 rows through gemm_mx_r8 (DPAS; Q4_MX_DPAS, CPU-gated).
-pub var mx_dpas = false;
+pub var mx_dpas: u8 = 0; // 1: gemm_mx_r8, 2: gemm_mx_t4 (transposed weight loads), 3: gemm_mx_t1 (16 columns a sub-group)
 
 pub const Dev = struct {
     g: ze.Gpu,
@@ -140,6 +144,10 @@ pub const Dev = struct {
             .gemv_c8_bf16 = try d.kern(mhc, "gemv_c8_bf16", 256),
             .gemv_c8_f16 = try d.kern(mhc, "gemv_c8_f16", 256),
             .gemv_c2d4_f16 = try d.kern(mhc, "gemv_c2d4_f16", 256),
+            .gemm_mx_t1_f16 = try d.kern(mhc, "gemm_mx_t1_f16", 128),
+            .gemm_mx_t1_bf16 = try d.kern(mhc, "gemm_mx_t1_bf16", 128),
+            .gemm_mx_t4_f16 = try d.kern(mhc, "gemm_mx_t4_f16", 128),
+            .gemm_mx_t4_bf16 = try d.kern(mhc, "gemm_mx_t4_bf16", 128),
             .gemm_mx_r8_f16 = try d.kern(mhc, "gemm_mx_r8_f16", 128),
             .gemm_mx_r8_bf16 = try d.kern(mhc, "gemm_mx_r8_bf16", 128),
             .gemv_mx_m4d2_f16 = try d.kern(mhc, "gemv_mx_m4d2_f16", 256),
@@ -524,8 +532,12 @@ pub fn gemmMx(d: *Dev, x: *anyopaque, w: MxW, y: *anyopaque, rows: usize, n: usi
             if (n <= 4096 and k >= 4096) return d.launch(if (x_f16) d.k.gemv_mx_c1d8_f16 else d.k.gemv_mx_c1d8_bf16, .{ .x = @intCast((n + 15) / 16) }, args);
         }
         // 2..8 rows on the XMX (Q4_MX_DPAS, CPU-gated: not gemv_mx's sum order)
-        if (rows >= 2 and mx_dpas)
-            return d.launch(if (x_f16) d.k.gemm_mx_r8_f16 else d.k.gemm_mx_r8_bf16, .{ .x = @intCast((n + 511) / 512) }, args);
+        if (rows >= 2 and mx_dpas == 3 and k % 32 == 0)
+            return d.launch(if (x_f16) d.k.gemm_mx_t1_f16 else d.k.gemm_mx_t1_bf16, .{ .x = @intCast((n + 127) / 128) }, args);
+        if (rows >= 2 and mx_dpas != 0) {
+            const t = mx_dpas == 2 and k % 32 == 0;
+            return d.launch(if (x_f16) (if (t) d.k.gemm_mx_t4_f16 else d.k.gemm_mx_r8_f16) else (if (t) d.k.gemm_mx_t4_bf16 else d.k.gemm_mx_r8_bf16), .{ .x = @intCast((n + 511) / 512) }, args);
+        }
         // 3..8 rows (a batched decode step): several columns a sub-group, gemv_mx's per-(row, column) bits
         if (rows >= 3 and std.c.getenv("Q4_MX_M1") == null) {
             const c4 = mx_m4;

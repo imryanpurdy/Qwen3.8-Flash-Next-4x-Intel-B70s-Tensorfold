@@ -201,7 +201,7 @@ pub const Gen4 = struct {
         g.exp_ks = std.c.getenv("Q4_EXP_KS") != null;
         dv.hc_up2 = std.c.getenv("Q4_HC_UP1") == null;
         dv.mx_m4 = std.c.getenv("Q4_MX_M2") == null;
-        dv.mx_dpas = std.c.getenv("Q4_MX_DPAS") != null;
+        dv.mx_dpas = if (std.c.getenv("Q4_MX_DPAS")) |v| std.fmt.parseInt(u8, std.mem.span(v), 10) catch 1 else 0;
         if (std.c.getenv("Q4_GEN_HDUMP")) |e| g.hdump = std.mem.span(e);
         const t0 = l1.nowNs();
         g.tp = try l1.TP512.init(TMAX);
@@ -1550,7 +1550,28 @@ fn runMulti(g: *Gen4, tok: anytype, base: []const u8, k: usize) !void {
                 bad += 1;
             }
         }
-        std.debug.print("multi: stream {d}: {s}\n", .{ sl, if (first) |f| try std.fmt.allocPrint(gpa, "logits differ from step {d}", .{f}) else "logits byte-identical alone and together" });
+        // step 0's cosine and top-1 (both runs start from the same prefill), and the first step whose token differs
+        var dot: f64 = 0;
+        var na: f64 = 0;
+        var nb: f64 = 0;
+        const a0 = alone[(sl * k) * VOCAB ..][0..VOCAB];
+        const b0 = together[(sl * k) * VOCAB ..][0..VOCAB];
+        for (a0, b0) |x, y| {
+            dot += @as(f64, x) * y;
+            na += @as(f64, x) * x;
+            nb += @as(f64, y) * y;
+        }
+        var split: usize = k;
+        for (0..k) |step| {
+            if (l1.argmaxRow(alone[(sl * k + step) * VOCAB ..][0..VOCAB], 0, VOCAB) != l1.argmaxRow(together[(sl * k + step) * VOCAB ..][0..VOCAB], 0, VOCAB)) {
+                split = step;
+                break;
+            }
+        }
+        std.debug.print("multi: stream {d}: {s}; step-0 cosine {d:.6}, greedy tokens agree for {d}/{d} steps\n", .{
+            sl, if (first) |f| try std.fmt.allocPrint(gpa, "logits differ from step {d}", .{f}) else "logits byte-identical alone and together",
+            dot / @sqrt(na * nb), split, k,
+        });
         gpa.free(pids[sl]);
     }
     std.debug.print("MULTI {s}: {d} streams x {d} steps\n", .{ if (bad == 0) "PASS" else "FAIL", N, k });
