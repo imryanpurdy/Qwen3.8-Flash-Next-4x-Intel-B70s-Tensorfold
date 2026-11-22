@@ -1138,8 +1138,22 @@ pub fn runGen4() !void {
     var steps: usize = 0;
     var dec_ns: i64 = 0;
     var one = [1]i32{0};
+    // Q4_GEN_FORCE=ids.json: teacher-forced, step i feeds the file's i-th id (fn_ref2.py --force's semantics:
+    // step i's logits are written, then its id goes in), so the logits line up row for row with the reference's
+    var force: ?[]u32 = null;
+    defer if (force) |f| gpa.free(f);
+    if (std.c.getenv("Q4_GEN_FORCE")) |v| {
+        const js = try l1.readWhole(std.mem.span(v));
+        defer gpa.free(js);
+        var list = std.ArrayList(u32).empty;
+        var it = std.mem.tokenizeAny(u8, js, "[], \n");
+        while (it.next()) |tk| try list.append(gpa, try std.fmt.parseInt(u32, tk, 10));
+        force = try list.toOwnedSlice(gpa);
+        ngen = @min(ngen, force.?.len);
+    }
     while (steps < ngen) : (steps += 1) {
         if (logdump) |fd| try writeAll(fd, std.mem.sliceAsBytes(pl));
+        if (force) |f| next = f[steps];
         try out.append(gpa, next);
         if (steps + 1 == ngen) break;
         one[0] = @intCast(next);
