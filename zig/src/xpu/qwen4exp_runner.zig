@@ -325,17 +325,26 @@ pub const Runner = struct {
 
     // ---------------------------------------------------------------- the prompt cache's states
 
-    /// TP4: a card's share (the lane host charges snapBytes x tp).
-    fn layerBytes4(li: usize, at: usize) usize {
-        if (l1.isAttnLayer(li)) return 2 * at * 512 + at * IDX_ROW + at / 4 * IDX_ROW;
-        return tp4.GV_L * 128 * 128 * 4 + 3 * tp4.NCONV_L * 2;
+    /// TP4: what card k keeps of layer li at `at` tokens. Each card's GDN heads are its own; an attention
+    /// layer's K/V head is the same bits on cards 0/1 and 2/3 and its indexer caches the same on all four, so
+    /// K/V is kept from cards 0 and 2 and the indexer from card 0, and the others restore from those copies
+    /// (63 -> 28 KB a token for the four cards together).
+    fn layerBytes4(li: usize, at: usize, k: usize) usize {
+        if (!l1.isAttnLayer(li)) return tp4.GV_L * 128 * 128 * 4 + 3 * tp4.NCONV_L * 2;
+        var n: usize = 0;
+        if (k % 2 == 0) n += 2 * at * 512;
+        if (k == 0) n += at * IDX_ROW + at / 4 * IDX_ROW;
+        return n;
     }
 
     pub fn snapBytes(r: *const Runner, at: u32) usize {
         if (r.gen4 != null) {
+            // the four cards' bytes over 4: the lane host charges snapBytes x tp
             var m: usize = PLE_TAIL;
-            for (0..NLY) |li| m += @max(layerBytes4(li, at), 64);
-            return m;
+            for (0..NLY) |li| for (0..4) |k| {
+                m += layerBytes4(li, at, k);
+            };
+            return m / 4;
         }
         var n: usize = PLE_TAIL;
         for (0..NLY) |li| n += if (l1.isAttnLayer(li)) attnBytes(at) else GDN_STATE + GDN_CONV;
@@ -358,24 +367,34 @@ pub const Runner = struct {
     }
 
     /// TP4: the layer's pieces on card k, in the snapshot's order, with their sizes.
-    fn pieces4(g4: *tp4.Gen4, k: usize, li: usize, at: usize) [4]struct { p: ?*anyopaque, n: usize } {
+    const Piece = struct { p: ?*anyopaque, n: usize };
+
+    /// Layer li's pieces in the order a snapshot buffer holds them, as card k keeps them (layerBytes4); on a
+    /// restore card k reads them from card `src` (its K/V partner for K/V, card 0 for the indexer).
+    fn pieces4(g4: *tp4.Gen4, k: usize, li: usize, at: usize) [4]Piece {
         const cd = &g4.cd[k];
-        if (l1.isAttnLayer(li)) return .{
-            .{ .p = cd.kc[li], .n = at * 512 },     .{ .p = cd.vc[li], .n = at * 512 },
-            .{ .p = cd.qsa.ikc[li], .n = at * IDX_ROW }, .{ .p = cd.qsa.pooled[li], .n = at / 4 * IDX_ROW },
-        };
-        return .{
-            .{ .p = cd.s0[li], .n = tp4.GV_L * 128 * 128 * 4 }, .{ .p = cd.cin[li], .n = 3 * tp4.NCONV_L * 2 },
-            .{ .p = null, .n = 0 },                               .{ .p = null, .n = 0 },
-        };
+        const none: Piece = .{ .p = null, .n = 0 };
+        if (!l1.isAttnLayer(li)) return .{ .{ .p = cd.s0[li], .n = tp4.GV_L * 128 * 128 * 4 }, .{ .p = cd.cin[li], .n = 3 * tp4.NCONV_L * 2 }, none, none };
+        var out: [4]Piece = .{ none, none, none, none };
+        if (k % 2 == 0) {
+            out[0] = .{ .p = cd.kc[li], .n = at * 512 };
+            out[1] = .{ .p = cd.vc[li], .n = at * 512 };
+        }
+        if (k == 0) {
+            out[2] = .{ .p = cd.qsa.ikc[li], .n = at * IDX_ROW };
+            out[3] = .{ .p = cd.qsa.pooled[li], .n = at / 4 * IDX_ROW };
+        }
+        return out;
     }
 
     fn saveSlot4(r: *Runner, g4: *tp4.Gen4, at: u32) !Snap {
         var s: Snap = .{ .at = at, .bytes = r.snapBytes(at), .hist = g4.hist };
         errdefer r.dropSnap(s);
         for (0..NLY) |li| for (0..4) |k| {
+            const n = layerBytes4(li, at, k);
+            if (n == 0) continue;
             const d = g4.dev(k);
-            const b = try d.alloc(@max(layerBytes4(li, at), 64));
+            const b = try d.alloc(n);
             s.card[li][k] = b;
             var o: usize = 0;
             for (pieces4(g4, k, li, at)) |pc| {
@@ -396,15 +415,23 @@ pub const Runner = struct {
     fn restoreSlot4(r: *Runner, g4: *tp4.Gen4, s: *Snap) !void {
         if (s.tier != .device) return error.SnapOnHost;
         try g4.resetStates();
+        const at: usize = s.at;
         for (0..NLY) |li| for (0..4) |k| {
             const d = g4.dev(k);
-            const b = s.card[li][k] orelse return error.BadSnap;
-            var o: usize = 0;
-            for (pieces4(g4, k, li, s.at)) |pc| {
-                if (pc.n == 0) continue;
-                try copyOn(d, pc.p orelse return error.NotLoaded, off(b, o), pc.n);
-                o += pc.n;
+            const cd = &g4.cd[k];
+            if (!l1.isAttnLayer(li)) {
+                const b = s.card[li][k] orelse return error.BadSnap;
+                try copyOn(d, cd.s0[li] orelse return error.NotLoaded, b, tp4.GV_L * 128 * 128 * 4);
+                try copyOn(d, cd.cin[li] orelse return error.NotLoaded, off(b, tp4.GV_L * 128 * 128 * 4), 3 * tp4.NCONV_L * 2);
+                continue;
             }
+            // K/V from the partner that kept them (card k itself for 0 and 2), the indexer from card 0's copy
+            const kv = s.card[li][k & ~@as(usize, 1)] orelse return error.BadSnap;
+            try copyOn(d, cd.kc[li] orelse return error.NotLoaded, kv, at * 512);
+            try copyOn(d, cd.vc[li] orelse return error.NotLoaded, off(kv, at * 512), at * 512);
+            const ix = s.card[li][0] orelse return error.BadSnap;
+            try copyOn(d, cd.qsa.ikc[li] orelse return error.NotLoaded, off(ix, 2 * at * 512), at * IDX_ROW);
+            try copyOn(d, cd.qsa.pooled[li] orelse return error.NotLoaded, off(ix, 2 * at * 512 + at * IDX_ROW), at / 4 * IDX_ROW);
         };
         if (g4.ple) |p| if (s.ple) |b| try copyOn(g4.dev(0), p.tail, b, PLE_TAIL);
         g4.hist = s.hist;
@@ -420,7 +447,7 @@ pub const Runner = struct {
         for (0..NLY) |li| for (0..4) |k| {
             const src = s.card[li][k] orelse continue;
             const d = g4.dev(k);
-            const n = @max(layerBytes4(li, s.at), 64);
+            const n = layerBytes4(li, s.at, k);
             const dst = if (to_host) try d.g.hostAlloc(n) else try d.alloc(n);
             try copyOn(d, dst, src, n);
             moved.card[li][k] = dst;
