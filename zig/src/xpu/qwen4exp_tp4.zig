@@ -41,10 +41,10 @@ const NLOC512 = l1.NLOC512;
 
 // a card's slice
 const GK_L: usize = 4;
-const GV_L: usize = 12;
+pub const GV_L: usize = 12;
 const NQK_L: usize = GK_L * 128; // 512
 const VD_L: usize = GV_L * 128; // 1536
-const NCONV_L: usize = 2 * NQK_L + VD_L; // 2560
+pub const NCONV_L: usize = 2 * NQK_L + VD_L; // 2560
 const GA_L: usize = NCONV_L + VD_L; // 4096
 const GDN_W_L: usize = GA_L + 2 * GV_L; // 4120: q | k | v | z | a | b
 const GDN_IN_L: usize = 4352; // padded to 256 (glue_q4tp4's Q27_GDN_IN)
@@ -80,7 +80,7 @@ const TLayer = struct {
     shd: dv.MxW,
 };
 
-const Card = struct {
+pub const Card = struct {
     kpush: ze.H,
     kfence: ze.H,
     ksum: ze.H,
@@ -139,18 +139,23 @@ pub const Gen4 = struct {
     nofence: bool = false, // Q4_TP_NOFENCE: the exchange without its read-back fence (the A/B)
     plepush: bool = false, // Q4_PLE_PUSH: card 0 pushes the PLE'd h (the A/B for the pull)
 
-    fn dev(g: *Gen4, r: usize) *dv.Dev {
+    pub fn dev(g: *Gen4, r: usize) *dv.Dev {
         return &g.tp.devs[r];
     }
 
     pub fn init(c: *ck.Ck) !*Gen4 {
+        return initOpts(c, std.c.getenv("Q4_TP_GRAPH") != null);
+    }
+
+    /// `graph`: one-row decode steps replay the recorded step (the server always does).
+    pub fn initOpts(c: *ck.Ck, graph: bool) !*Gen4 {
         dv.tp4_images = true;
         const g = try gpa.create(Gen4);
         g.* = .{ .c = c, .tp = undefined, .dr = undefined, .vs = undefined, .layers = undefined, .mixW = undefined, .cd = undefined, .evs = undefined };
         g.xcheck = std.c.getenv("Q4_TP_XCHECK") != null;
         g.hostpos = std.c.getenv("Q4_TP_HOSTPOS") != null;
         g.plerun = std.c.getenv("Q4_PLE_RUN") != null;
-        g.want_graph = std.c.getenv("Q4_TP_GRAPH") != null;
+        g.want_graph = graph;
         g.nofence = std.c.getenv("Q4_TP_NOFENCE") != null;
         g.plepush = std.c.getenv("Q4_PLE_PUSH") != null;
         if (std.c.getenv("Q4_GEN_HDUMP")) |e| g.hdump = std.mem.span(e);

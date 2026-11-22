@@ -9,6 +9,11 @@ const dv = @import("qwen4exp_dev.zig");
 const ck = @import("qwen4exp_ck.zig");
 const plem = @import("qwen4exp_ple_dev.zig");
 const pleref = @import("qwen4exp_ple_ref.zig");
+const tp4 = @import("qwen4exp_tp4.zig");
+
+/// The serving engine: TP4 (qwen4exp_tp4: dense layers and attention split across the cards, the decode
+/// step replayed from a recorded list) unless a caller sets this before init (the single-card-dense path).
+pub var engine_tp4 = true;
 
 
 pub const MAX_SLOTS = 1;
@@ -99,7 +104,8 @@ pub const drafter = struct {
 };
 
 pub const Runner = struct {
-    gen: *l1.Gen,
+    gen: ?*l1.Gen = null,
+    gen4: ?*tp4.Gen4 = null,
     ck: *ck.Ck,
     d: RDev,
     tp: u32 = 4,
@@ -128,6 +134,8 @@ pub const Runner = struct {
         kv: [NLY]?*anyopaque = @splat(null), // K rows then V rows, one buffer an attention layer
         ple: ?*anyopaque = null,
         hist: [2]u32 = .{ pleref.eos, pleref.eos },
+        // TP4: every layer's state is per card (its GDN heads, its K/V head, its copy of the indexer caches)
+        card: [NLY][4]?*anyopaque = @splat(@splat(null)),
 
         pub const Tier = enum { device, host };
     };
@@ -151,6 +159,21 @@ pub const Runner = struct {
         const c = try gpa.create(ck.Ck);
         errdefer gpa.destroy(c);
         c.* = try ck.Ck.open(std.heap.page_allocator, dir); // the engine frees the reader's buffers with page_allocator
+        if (engine_tp4) {
+            const g4 = try tp4.Gen4.initOpts(c, true);
+            const r = try gpa.create(Runner);
+            r.* = .{
+                .gen4 = g4,
+                .ck = c,
+                .d = .{ .dev = g4.dev(0) },
+                .context = context,
+                .acts = .{ .taps = g4.cd[0].logq },
+                .logit_rows = try gpa.alloc(f32, 16 * VOCAB),
+            };
+            try g4.resetStates();
+            for (0..4) |k| std.debug.print("flash: card {d} allocated {d:.2} GiB after load (context {d}, TP4)\n", .{ k, @as(f64, @floatFromInt(g4.dev(k).g.deviceBytes())) / (1 << 30), context });
+            return r;
+        }
         const g = try gpa.create(l1.Gen);
         errdefer gpa.destroy(g);
         g.* = try l1.Gen.init(c);
@@ -186,8 +209,13 @@ pub const Runner = struct {
         r.seqs[r.slot] = .{ .pos = r.pos, .last = r.last };
     }
 
+    fn resetEngine(r: *Runner) !void {
+        if (r.gen4) |g4| return g4.resetStates();
+        try l1.resetStates(r.gen orelse return error.NotLoaded);
+    }
+
     pub fn reset(r: *Runner) !void {
-        try l1.resetStates(r.gen);
+        try r.resetEngine();
         r.pos = 0;
         r.last = 0;
         r.nlog = 0;
@@ -197,7 +225,9 @@ pub const Runner = struct {
     fn run(r: *Runner, ids: []const u32, want: usize) !void {
         if (r.pos + ids.len > r.context) return error.ContextFull;
         for (ids, 0..) |t, i| r.ids32[i] = @intCast(t);
-        try l1.forwardRows(r.gen, r.ids32[0..ids.len], ids.len, r.pos, want, r.logit_rows);
+        if (r.gen4) |g4| {
+            try tp4.forwardRows(g4, r.ids32[0..ids.len], ids.len, r.pos, want, r.logit_rows);
+        } else try l1.forwardRows(r.gen orelse return error.NotLoaded, r.ids32[0..ids.len], ids.len, r.pos, want, r.logit_rows);
         r.nlog = want;
         r.pos += @intCast(ids.len);
     }
@@ -261,7 +291,18 @@ pub const Runner = struct {
 
     // ---------------------------------------------------------------- the prompt cache's states
 
-    pub fn snapBytes(_: *const Runner, at: u32) usize {
+    /// TP4: a card's share (the lane host charges snapBytes x tp).
+    fn layerBytes4(li: usize, at: usize) usize {
+        if (l1.isAttnLayer(li)) return 2 * at * 512 + at * IDX_ROW + at / 4 * IDX_ROW;
+        return tp4.GV_L * 128 * 128 * 4 + 3 * tp4.NCONV_L * 2;
+    }
+
+    pub fn snapBytes(r: *const Runner, at: u32) usize {
+        if (r.gen4 != null) {
+            var m: usize = PLE_TAIL;
+            for (0..NLY) |li| m += @max(layerBytes4(li, at), 64);
+            return m;
+        }
         var n: usize = PLE_TAIL;
         for (0..NLY) |li| n += if (l1.isAttnLayer(li)) attnBytes(at) else GDN_STATE + GDN_CONV;
         return n;
@@ -277,9 +318,96 @@ pub const Runner = struct {
     }
 
     /// The slot's state as it stands (the prompt pass is at `at`), copied into fresh VRAM.
+    fn copyOn(d: *dv.Dev, dst: *anyopaque, src: *anyopaque, n: usize) !void {
+        if (n == 0) return;
+        try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, dst, src, n, null, 0, null));
+    }
+
+    /// TP4: the layer's pieces on card k, in the snapshot's order, with their sizes.
+    fn pieces4(g4: *tp4.Gen4, k: usize, li: usize, at: usize) [4]struct { p: ?*anyopaque, n: usize } {
+        const cd = &g4.cd[k];
+        if (l1.isAttnLayer(li)) return .{
+            .{ .p = cd.kc[li], .n = at * 512 },     .{ .p = cd.vc[li], .n = at * 512 },
+            .{ .p = cd.qsa.ikc[li], .n = at * IDX_ROW }, .{ .p = cd.qsa.pooled[li], .n = at / 4 * IDX_ROW },
+        };
+        return .{
+            .{ .p = cd.s0[li], .n = tp4.GV_L * 128 * 128 * 4 }, .{ .p = cd.cin[li], .n = 3 * tp4.NCONV_L * 2 },
+            .{ .p = null, .n = 0 },                               .{ .p = null, .n = 0 },
+        };
+    }
+
+    fn saveSlot4(r: *Runner, g4: *tp4.Gen4, at: u32) !Snap {
+        var s: Snap = .{ .at = at, .bytes = r.snapBytes(at), .hist = g4.hist };
+        errdefer r.dropSnap(s);
+        for (0..NLY) |li| for (0..4) |k| {
+            const d = g4.dev(k);
+            const b = try d.alloc(@max(layerBytes4(li, at), 64));
+            s.card[li][k] = b;
+            var o: usize = 0;
+            for (pieces4(g4, k, li, at)) |pc| {
+                if (pc.n == 0) continue;
+                try copyOn(d, off(b, o), pc.p orelse return error.NotLoaded, pc.n);
+                o += pc.n;
+            }
+        };
+        if (g4.ple) |p| {
+            const b = try g4.dev(0).alloc(PLE_TAIL);
+            s.ple = b;
+            try copyOn(g4.dev(0), b, p.tail, PLE_TAIL);
+        }
+        for (0..4) |k| try g4.dev(k).sync();
+        return s;
+    }
+
+    fn restoreSlot4(r: *Runner, g4: *tp4.Gen4, s: *Snap) !void {
+        if (s.tier != .device) return error.SnapOnHost;
+        try g4.resetStates();
+        for (0..NLY) |li| for (0..4) |k| {
+            const d = g4.dev(k);
+            const b = s.card[li][k] orelse return error.BadSnap;
+            var o: usize = 0;
+            for (pieces4(g4, k, li, s.at)) |pc| {
+                if (pc.n == 0) continue;
+                try copyOn(d, pc.p orelse return error.NotLoaded, off(b, o), pc.n);
+                o += pc.n;
+            }
+        };
+        if (g4.ple) |p| if (s.ple) |b| try copyOn(g4.dev(0), p.tail, b, PLE_TAIL);
+        g4.hist = s.hist;
+        for (0..4) |k| try g4.dev(k).sync();
+        r.pos = s.at;
+        r.nlog = 0;
+        r.store();
+    }
+
+    /// TP4 tier moves: every per-card buffer to pinned host (`to_host`) or back to its card.
+    fn moveSnap4(g4: *tp4.Gen4, s: *Snap, to_host: bool) !void {
+        var moved: Snap = s.*;
+        for (0..NLY) |li| for (0..4) |k| {
+            const src = s.card[li][k] orelse continue;
+            const d = g4.dev(k);
+            const n = @max(layerBytes4(li, s.at), 64);
+            const dst = if (to_host) try d.g.hostAlloc(n) else try d.alloc(n);
+            try copyOn(d, dst, src, n);
+            moved.card[li][k] = dst;
+        };
+        if (s.ple) |src| {
+            const d = g4.dev(0);
+            const dst = if (to_host) try d.g.hostAlloc(PLE_TAIL) else try d.alloc(PLE_TAIL);
+            try copyOn(d, dst, src, PLE_TAIL);
+            moved.ple = dst;
+        }
+        for (0..4) |k| try g4.dev(k).sync();
+        for (0..NLY) |li| for (0..4) |k| if (s.card[li][k]) |b| g4.dev(k).g.free(b);
+        if (s.ple) |b| g4.dev(0).g.free(b);
+        moved.tier = if (to_host) .host else .device;
+        s.* = moved;
+    }
+
     pub fn saveSlot(r: *Runner, slot: u32, at: u32) !Snap {
         if (slot != r.slot or at != r.pos) return error.SnapNotAtPosition;
-        const g = r.gen;
+        if (r.gen4) |g4| return r.saveSlot4(g4, at);
+        const g = r.gen orelse return error.NotLoaded;
         const d = r.d.dev;
         var s: Snap = .{ .at = at, .bytes = r.snapBytes(at), .hist = g.hist };
         errdefer r.dropSnap(s);
@@ -311,8 +439,9 @@ pub const Runner = struct {
     /// A kept state back into `slot`: the prompt pass goes on from its `at`.
     pub fn restoreSlot(r: *Runner, slot: u32, s: *Snap) !void {
         if (slot != r.slot) return error.BadSlot;
+        if (r.gen4) |g4| return r.restoreSlot4(g4, s);
         if (s.tier != .device) return error.SnapOnHost;
-        const g = r.gen;
+        const g = r.gen orelse return error.NotLoaded;
         const d = r.d.dev;
         try l1.resetStates(g);
         for (0..NLY) |li| {
@@ -342,6 +471,12 @@ pub const Runner = struct {
     }
 
     pub fn dropSnap(r: *Runner, s: Snap) void {
+        if (r.gen4) |g4| {
+            for (0..4) |k| g4.dev(k).sync() catch {};
+            for (0..NLY) |li| for (0..4) |k| if (s.card[li][k]) |b| g4.dev(k).g.free(b);
+            if (s.ple) |b| g4.dev(0).g.free(b);
+            return;
+        }
         const d = r.d.dev;
         d.sync() catch {};
         for (0..NLY) |li| {
@@ -354,6 +489,7 @@ pub const Runner = struct {
     /// VRAM -> pinned host (the --prompt-cache-host-gib tier): the device buffers are freed.
     pub fn demoteSnap(r: *Runner, s: *Snap) !void {
         if (s.tier == .host) return;
+        if (r.gen4) |g4| return moveSnap4(g4, s, true);
         const d = r.d.dev;
         var moved: Snap = s.*;
         for (0..NLY) |li| {
@@ -381,6 +517,7 @@ pub const Runner = struct {
     /// Pinned host -> VRAM, so restoreSlot can take it.
     pub fn promoteSnap(r: *Runner, s: *Snap) !void {
         if (s.tier == .device) return;
+        if (r.gen4) |g4| return moveSnap4(g4, s, false);
         const d = r.d.dev;
         var moved: Snap = s.*;
         for (0..NLY) |li| {
