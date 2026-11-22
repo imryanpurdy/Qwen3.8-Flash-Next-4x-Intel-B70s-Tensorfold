@@ -32,6 +32,7 @@ pub const Kernels = struct {
     hc_wb_pss: ze.H = null,
     gemv_c8_bf16: ze.H = null,
     gemv_c8_f16: ze.H = null,
+    gemv_c2d4_f16: ze.H = null,
     hc_wb_norm: ze.H = null,
     hc_down: ze.H = null,
     hc_reduce_act: ze.H = null,
@@ -123,6 +124,7 @@ pub const Dev = struct {
             .hc_wb_pss = try d.kern(mhc, "hc_wb_pss", 256),
             .gemv_c8_bf16 = try d.kern(mhc, "gemv_c8_bf16", 256),
             .gemv_c8_f16 = try d.kern(mhc, "gemv_c8_f16", 256),
+            .gemv_c2d4_f16 = try d.kern(mhc, "gemv_c2d4_f16", 256),
             .hc_wb_norm = try d.kern(mhc, "hc_wb_norm", 256),
             .hc_down = try d.kern(mhc, "hc_down", 256),
             .hc_reduce_act = try d.kern(mhc, "hc_reduce_act", 512),
@@ -491,6 +493,9 @@ pub fn gemmMx(d: *Dev, x: *anyopaque, w: MxW, y: *anyopaque, rows: usize, n: usi
         // outputs (390-400 GB/s), 2 for narrow ones (640 wide: 11 vs 27 us), 1 with 8 k-steps in flight
         // for narrow and deep (out_proj 2560 x 6144: 66 vs 73 us). Same lane sums: same bits.
         if (rows == 1 and std.c.getenv("Q4_MX_SHAPE_OFF") == null) {
+            // by shape (cold-plane probe, every variant the same bits): narrow slices (TP4's K/V head, the
+            // shared expert's 160 rows) one column a sub-group with 8 loads ahead, up to 2048 two columns
+            if (n < 512) return d.launch(if (x_f16) d.k.gemv_mx_c1d8_f16 else d.k.gemv_mx_c1d8_bf16, .{ .x = @intCast((n + 15) / 16) }, args);
             if (n < 2048) return d.launch(if (x_f16) d.k.gemv_mx_c2d8_f16 else d.k.gemv_mx_c2d8_bf16, .{ .x = @intCast((n + 31) / 32) }, args);
             if (n <= 4096 and k >= 4096) return d.launch(if (x_f16) d.k.gemv_mx_c1d8_f16 else d.k.gemv_mx_c1d8_bf16, .{ .x = @intCast((n + 15) / 16) }, args);
         }
@@ -514,6 +519,11 @@ fn gemmTiled(d: *Dev, kern: ze.H, x: *anyopaque, w: *anyopaque, y: *anyopaque, r
 pub fn gemmF16(d: *Dev, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize) !void {
     if (rows == 1 and n >= 16384 and k % 16 == 0 and std.c.getenv("Q4_GEMV_C1") == null) // narrow outputs keep one column a sub-group (occupancy)
         return d.launch(d.k.gemv_c8_f16, .{ .x = @intCast((n + 127) / 128) }, .{
+            x, @as(i32, @intCast(k)), w, y, @as(i32, 1), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)),
+        });
+    // the router's shape (N 576): two columns a sub-group, 4 loads ahead (gemv_f16's bits, 21.5 -> 17.8 us)
+    if (rows == 1 and k % 16 == 0 and std.c.getenv("Q4_GEMV_C1") == null)
+        return d.launch(d.k.gemv_c2d4_f16, .{ .x = @intCast((n + 31) / 32) }, .{
             x, @as(i32, @intCast(k)), w, y, @as(i32, 1), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)),
         });
     if (rows <= gemv_rows and k % 16 == 0 and std.c.getenv("Q4_NO_GEMV") == null)

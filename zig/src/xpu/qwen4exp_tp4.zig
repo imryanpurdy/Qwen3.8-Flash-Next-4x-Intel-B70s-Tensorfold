@@ -19,6 +19,7 @@ const plem = @import("qwen4exp_ple_dev.zig");
 const pleref = @import("qwen4exp_ple_ref.zig");
 const img = @import("xpu_qwen4_kernels");
 const img2 = @import("fn_route_kernels");
+const kb = @import("fn_moe_kernels");
 const core = @import("core");
 
 const gpa = std.heap.page_allocator;
@@ -91,6 +92,7 @@ pub const Card = struct {
     kswi: ze.H,
     ktop: ze.H,
     kpart: ze.H,
+    kgu: ze.H, // fn_expert_gemv1_gu: a decode row's gate and up in one launch
     a: dv.HcA,
     ga: dv.GdnA,
     aa: dv.AttnA,
@@ -138,6 +140,7 @@ pub const Gen4 = struct {
     want_graph: bool = false,
     nofence: bool = false, // Q4_TP_NOFENCE: the exchange without its read-back fence (the A/B)
     plepush: bool = false, // Q4_PLE_PUSH: card 0 pushes the PLE'd h (the A/B for the pull)
+    split_gu: bool = false, // Q4_EXP_SPLIT: gate and up as two launches (the A/B for fn_expert_gemv1_gu)
 
     pub fn dev(g: *Gen4, r: usize) *dv.Dev {
         return &g.tp.devs[r];
@@ -158,6 +161,7 @@ pub const Gen4 = struct {
         g.want_graph = graph;
         g.nofence = std.c.getenv("Q4_TP_NOFENCE") != null;
         g.plepush = std.c.getenv("Q4_PLE_PUSH") != null;
+        g.split_gu = std.c.getenv("Q4_EXP_SPLIT") != null;
         if (std.c.getenv("Q4_GEN_HDUMP")) |e| g.hdump = std.mem.span(e);
         const t0 = l1.nowNs();
         g.tp = try l1.TP512.init(TMAX);
@@ -418,6 +422,7 @@ fn initCard(g: *Gen4, r: usize) !void {
         .kswi = try d.kernel(mr, "fn_swiglu", 128),
         .ktop = try d.kernel(mr, "fn_route_topk", 128),
         .kpart = try d.kernel(mr, "fn_moe_partial_w", 128),
+        .kgu = try d.kernel(try d.module(kb.expert8[0..]), "fn_expert_gemv1_gu", 128),
         .a = try dv.hcAlloc(d, TMAX),
         .ga = try dv.gdnAlloc(d, TMAX),
         .aa = undefined,
@@ -651,8 +656,19 @@ fn moeCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
     const um = l1.viewOf(&tp.stores[r], li, 1);
     const dm_ = l1.viewOf(&tp.stores[r], li, 2);
     const ek = if (rows == 1) tp.kern1[r] else tp.kern[r];
-    try l1.launchExpert(d, ek, &gm, tp.x16[r], @intCast(HID), tp.members[r], tp.items[r], tp.obd[r], tp.gbuf[r], tp.dlut[r], maxitems);
-    try l1.launchExpert(d, ek, &um, tp.x16[r], @intCast(HID), tp.members[r], tp.items[r], tp.obd[r], tp.ubuf[r], tp.dlut[r], maxitems);
+    if (rows == 1 and !g.split_gu) {
+        const wgs: u32 = @intCast((gm.n / 16 + 7) / 8);
+        try d.launch(cd.kgu, .{ .x = maxitems * 2 * wgs }, .{
+            tp.x16[r], @as(u32, @intCast(HID)), tp.members[r], tp.items[r], tp.obd[r],
+            gm.w, gm.bases, gm.abs_rows, gm.abs_bytes, gm.gsc,
+            um.w, um.bases, um.abs_rows, um.abs_bytes, um.gsc,
+            tp.dlut[r], tp.gbuf[r], tp.ubuf[r],
+            @as(u32, @intCast(gm.n)), @as(u32, @intCast(gm.k)), @as(u32, @intCast(gm.k / 32)), wgs, maxitems,
+        });
+    } else {
+        try l1.launchExpert(d, ek, &gm, tp.x16[r], @intCast(HID), tp.members[r], tp.items[r], tp.obd[r], tp.gbuf[r], tp.dlut[r], maxitems);
+        try l1.launchExpert(d, ek, &um, tp.x16[r], @intCast(HID), tp.members[r], tp.items[r], tp.obd[r], tp.ubuf[r], tp.dlut[r], maxitems);
+    }
     const na: u32 = @intCast(plane * MOE);
     try d.launch(dr.swi16[r], .{ .x = (na + 127) / 128 }, .{ tp.gbuf[r], tp.ubuf[r], tp.actd[r], na });
     try l1.launchExpert(d, ek, &dm_, tp.actd[r], @intCast(MOE), tp.slotd[r], tp.items[r], tp.obd[r], tp.ey[r], tp.dlut[r], maxitems);

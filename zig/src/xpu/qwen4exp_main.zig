@@ -639,6 +639,14 @@ fn bwProbe() !void {
         // the decode step's MXFP8 shapes over 36 distinct (cold) planes, each kernel variant
         const Shape = struct { n: usize, k: usize, f16: bool, name: []const u8 };
         const shapes = [_]Shape{
+            // TP4's slices (a card's share)
+            .{ .n = 4120, .k = 2560, .f16 = false, .name = "tp4 in_proj" },
+            .{ .n = 2560, .k = 1536, .f16 = true, .name = "tp4 out_proj" },
+            .{ .n = 3072, .k = 2560, .f16 = false, .name = "tp4 attn q" },
+            .{ .n = 256, .k = 2560, .f16 = false, .name = "tp4 attn k" },
+            .{ .n = 640, .k = 2560, .f16 = false, .name = "indexer" },
+            .{ .n = 160, .k = 2560, .f16 = false, .name = "tp4 shared g" },
+            .{ .n = 2560, .k = 160, .f16 = false, .name = "tp4 shared d" },
             .{ .n = 16480, .k = 2560, .f16 = false, .name = "GDN in_proj" },
             .{ .n = 12288, .k = 2560, .f16 = false, .name = "attn q" },
             .{ .n = 640, .k = 2560, .f16 = false, .name = "shared gate" },
@@ -663,6 +671,26 @@ fn bwProbe() !void {
                 }
                 std.debug.print("bw shape {s:<12} {s:<14} {d:>7.1} us = {d:>4.0} GB/s\n", .{ sh.name, kn, best * 1e6, @as(f64, @floatFromInt(sh.n * sh.k)) / best / 1e9 });
             }
+        }
+    }
+    // the router (plain f16 weights, N 576, K 2560) through gemv_f16 and its multi-column twins, 36 cold planes
+    {
+        const n: usize = 576;
+        const k: usize = 2560;
+        const xs = try d.alloc(k * 2);
+        inline for (.{ "gemv_f16", "gemv_c1d8_f16", "gemv_c2d8_f16", "gemv_c2d4_f16", "gemv_c4d4_f16" }, .{ 1, 1, 2, 2, 4 }) |kn, cols| {
+            const kh = try d.kernel(m, kn, 256);
+            var best: f64 = 1e9;
+            for (0..3) |_| {
+                try d.sync();
+                const t0 = l1.nowNs();
+                for (0..36) |i| try d.launch(kh, .{ .x = @intCast((n + 16 * cols - 1) / (16 * cols)) }, .{
+                    xs, @as(i32, @intCast(k)), dv.off(w, i * n * k * 2), y, @as(i32, 1), @as(i32, @intCast(n)), @as(i32, @intCast(k)), @as(i32, 0), @as(i32, @intCast(n)),
+                });
+                try d.sync();
+                best = @min(best, @as(f64, @floatFromInt(l1.nowNs() - t0)) / 36e9);
+            }
+            std.debug.print("bw router {s:<16} {d:>7.1} us = {d:>4.0} GB/s\n", .{ kn, best * 1e6, @as(f64, @floatFromInt(n * k * 2)) / best / 1e9 });
         }
     }
     // the out_proj shape (N 2560, K 4096, fp16 activations) through each column width

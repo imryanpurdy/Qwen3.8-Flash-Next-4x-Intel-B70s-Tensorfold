@@ -871,6 +871,49 @@ Q4_GEMV_MXCD(4, 4, f16, Q4V_F16)
 Q4_GEMV_MXCD(2, 8, f16, Q4V_F16)
 Q4_GEMV_MXCD(1, 8, f16, Q4V_F16)
 
+// gemv_c{C}d{D}_*: gemv_*'s one-row form for 16-bit weights (the router), C output columns a sub-group, D
+// k-steps of weight loads issued before any is used. Each column's lane sum runs k ascending with gemv_*'s
+// expression and reduce: the same bits as gemv_* at M = 1.
+#define Q4_GEMV_CD(C, DD, SFX, CVT)                                                              \
+  KERNEL(256) void gemv_c##C##d##DD##_##SFX(global const ushort *X, int ald, global const ushort *W, \
+                                    global void *Y, int M, int N, int K, int out_mode, int yld) { \
+    const int lane = get_sub_group_local_id();                                                  \
+    const int n0 = (get_group_id(0) * 16 + get_sub_group_id()) * C;                             \
+    if (n0 >= N) return;                                                                        \
+    float4 acc[C];                                                                              \
+    _Pragma("unroll") for (int c = 0; c < C; ++c) acc[c] = (float4)(0.0f);                      \
+    for (int kb = lane * 16; kb < K; kb += 256 * DD) {                                          \
+      ushort16 wb[DD][C];                                                                       \
+      _Pragma("unroll") for (int u = 0; u < DD; ++u) {                                          \
+        const int k0 = min(kb + 256 * u, K - 16);                                               \
+        _Pragma("unroll") for (int c = 0; c < C; ++c) wb[u][c] = vload16(0, W + (long)min(n0 + c, N - 1) * K + k0); \
+      }                                                                                         \
+      _Pragma("unroll") for (int u = 0; u < DD; ++u) {                                          \
+        const int k0 = kb + 256 * u;                                                            \
+        if (k0 < K) {                                                                           \
+          const float16 xf = CVT(vload16(0, X + k0));                                           \
+          _Pragma("unroll") for (int c = 0; c < C; ++c) {                                       \
+            const float16 p = xf * CVT(wb[u][c]);                                               \
+            acc[c] += (p.s0123 + p.s4567) + (p.s89ab + p.scdef);                                \
+          }                                                                                     \
+        }                                                                                       \
+      }                                                                                         \
+    }                                                                                           \
+    _Pragma("unroll") for (int c = 0; c < C; ++c) {                                             \
+      const float s = sub_group_reduce_add((acc[c].x + acc[c].y) + (acc[c].z + acc[c].w));      \
+      if (lane != 0 || n0 + c >= N) continue;                                                   \
+      const long at = n0 + c;                                                                   \
+      if (out_mode == 0) ((global float *)Y)[at] = s;                                           \
+      else if (out_mode == 1) ((global ushort *)Y)[at] = f2bf(s);                               \
+      else if (out_mode == 2) ((global half *)Y)[at] = convert_half_rte(s);                     \
+      else ((global float *)Y)[at] = rbf(s);                                                    \
+    }                                                                                           \
+  }
+Q4_GEMV_CD(1, 8, f16, Q4V_F16)
+Q4_GEMV_CD(2, 8, f16, Q4V_F16)
+Q4_GEMV_CD(2, 4, f16, Q4V_F16)
+Q4_GEMV_CD(4, 4, f16, Q4V_F16)
+
 // ---- TP exchange (allreduce over the peer mapping). Every rank ends with the same bits: the four
 // partials are always summed in rank order, ((p0 + p1) + p2) + p3, whoever arrived first.
 // ar_push3: this rank's partial into its slot on the three other cards (peer stores).

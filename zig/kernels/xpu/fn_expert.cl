@@ -335,17 +335,15 @@ kernel void fn_probe_fp4(__global const uint *w, __global ushort *out) {
 // loads in flight. Per output: the same DPAS partial from zero per k16 and fma(part, scale, acc) in k
 // order as fn_expert_gemm's row 0, so the same bits. K a multiple of 640 (20 tiles).
 #define G1T 20
-__attribute__((intel_reqd_sub_group_size(SG))) __attribute__((reqd_work_group_size(WGL, 1, 1)))
-kernel void fn_expert_gemv1(__global const ushort *x, uint x_stride, __global const uint *members,
-                            __global const uint *items, __global const uint *out_base,
-                            __global const uchar *w, __global const uchar *bases,
-                            __global const ushort *abs_rows, __global const uchar *abs_bytes,
-                            __global const float *lut, __global float *out,
-                            uint n, uint k, uint groups, uint wgs, float gscale,
-                            __global const float *gscales, uint item_count) {
+// One (item, 16-row block) of fn_expert_gemv1: the shared body of the one-matrix and the gate|up kernels.
+static inline void gemv1_block(uint it, uint cb, __global const ushort *x, uint x_stride, __global const uint *members,
+                               __global const uint *items, __global const uint *out_base,
+                               __global const uchar *w, __global const uchar *bases,
+                               __global const ushort *abs_rows, __global const uchar *abs_bytes,
+                               __global const float *lut, __global float *out,
+                               uint n, uint k, uint groups, float gscale,
+                               __global const float *gscales, uint item_count) {
   const uint lane = get_sub_group_local_id();
-  const uint it = get_group_id(0) / wgs;
-  const uint cb = (get_group_id(0) % wgs) * SGW + get_sub_group_id();
   const uint nblk = n / 16u;
   if (it >= item_count || cb >= nblk) return;
   const uint cnt = items[3 * it + 2];
@@ -395,4 +393,42 @@ kernel void fn_expert_gemv1(__global const ushort *x, uint x_stride, __global co
     }
     out[(ulong)(ob + r) * n + cb * 16u + lane] = acc * gs;
   }
+}
+
+__attribute__((intel_reqd_sub_group_size(SG))) __attribute__((reqd_work_group_size(WGL, 1, 1)))
+kernel void fn_expert_gemv1(__global const ushort *x, uint x_stride, __global const uint *members,
+                            __global const uint *items, __global const uint *out_base,
+                            __global const uchar *w, __global const uchar *bases,
+                            __global const ushort *abs_rows, __global const uchar *abs_bytes,
+                            __global const float *lut, __global float *out,
+                            uint n, uint k, uint groups, uint wgs, float gscale,
+                            __global const float *gscales, uint item_count) {
+  const uint it = get_group_id(0) / wgs;
+  const uint cb = (get_group_id(0) % wgs) * SGW + get_sub_group_id();
+  gemv1_block(it, cb, x, x_stride, members, items, out_base, w, bases, abs_rows, abs_bytes, lut, out, n, k, groups,
+              gscale, gscales, item_count);
+}
+
+// fn_expert_gemv1_gu: gate and up in one launch (they share x, the items and the shape): work-groups
+// [0, wgs) of an item take gate, [wgs, 2 wgs) take up. Each output is gemv1_block's, so the same bits as
+// two fn_expert_gemv1 launches, at twice the sub-groups a launch and one launch fewer a layer.
+__attribute__((intel_reqd_sub_group_size(SG))) __attribute__((reqd_work_group_size(WGL, 1, 1)))
+kernel void fn_expert_gemv1_gu(__global const ushort *x, uint x_stride, __global const uint *members,
+                               __global const uint *items, __global const uint *out_base,
+                               __global const uchar *wg, __global const uchar *bases_g,
+                               __global const ushort *abs_rows_g, __global const uchar *abs_bytes_g, __global const float *gsc_g,
+                               __global const uchar *wu, __global const uchar *bases_u,
+                               __global const ushort *abs_rows_u, __global const uchar *abs_bytes_u, __global const float *gsc_u,
+                               __global const float *lut, __global float *out_g, __global float *out_u,
+                               uint n, uint k, uint groups, uint wgs, uint item_count) {
+  const uint it = get_group_id(0) / (2u * wgs);
+  const uint rem = get_group_id(0) % (2u * wgs);
+  const uint up = rem / wgs;
+  const uint cb = (rem % wgs) * SGW + get_sub_group_id();
+  if (up)
+    gemv1_block(it, cb, x, x_stride, members, items, out_base, wu, bases_u, abs_rows_u, abs_bytes_u, lut, out_u, n, k,
+                groups, 0.0f, gsc_u, item_count);
+  else
+    gemv1_block(it, cb, x, x_stride, members, items, out_base, wg, bases_g, abs_rows_g, abs_bytes_g, lut, out_g, n, k,
+                groups, 0.0f, gsc_g, item_count);
 }
