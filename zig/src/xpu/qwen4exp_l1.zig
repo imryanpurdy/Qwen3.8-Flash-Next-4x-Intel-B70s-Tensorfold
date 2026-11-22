@@ -3921,6 +3921,16 @@ var prof_hc: i64 = 0;
 
 /// The serving forward: the last `want` rows' logits read back into `out` ([want][VOCAB]); 0 reads none
 /// (a prompt chunk that is not the prompt's last). The device plane holds every row's logits.
+/// The server's prompt chunking (qwen4exp_runner.prompt): up to TMAX rows from `at`, cut so that only a
+/// remainder under T rows runs on its own (the GDN chunk kernels take multiples of 64; shorter rows take
+/// the step kernels). The harness modes use it unless Q4_CHUNK asks for fixed chunks.
+pub fn chunkEnd(at: usize, len: usize) usize {
+    const left = len - at;
+    if (left <= T) return len;
+    if (left >= TMAX) return at + TMAX;
+    return at + left / T * T;
+}
+
 pub fn forwardRows(g: *Gen, ids: []const i32, rows: usize, pos0: usize, want: usize, out: []f32) !void {
     want_rows = want;
     want_out = out;
@@ -4401,10 +4411,11 @@ pub fn runGen() !void {
         // only the prompt's last row's logits come back (forwardRows): the head's plane holds T rows
         const pl = try gpa.alloc(f32, VOCAB);
         const last_rows: usize = 1;
-        var chunk: usize = T;
+        // the server's chunking by default (chunkEnd); Q4_CHUNK=n: fixed n-row chunks
+        var chunk: usize = 0;
         if (std.c.getenv("Q4_CHUNK")) |v| chunk = @min(TMAX, std.fmt.parseInt(usize, std.mem.span(v), 10) catch T);
         while (at < nrows) {
-            const end = @min(at + chunk, nrows);
+            const end = if (chunk == 0) chunkEnd(at, nrows) else @min(at + chunk, nrows);
             std.debug.print("gen: prefill rows {d}..{d} ({s} path)\n", .{ at, end, if ((end - at) % CK == 0) "chunk" else "step" });
             try forwardRows(&g, ids32[at..end], end - at, at, if (end == nrows) 1 else 0, pl);
             at = end;

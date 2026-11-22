@@ -44,12 +44,7 @@ pub fn off(p: *anyopaque, bytes: usize) *anyopaque {
 
 /// Prompt chunks of up to TMAX rows from the call's start, cut so a remainder under 64 rows runs on
 /// its own: the GDN chunk kernels take multiples of 64, shorter rows go through the step kernels.
-pub fn chunkEnd(at: usize, len: usize) usize {
-    const left = len - at;
-    if (left <= l1.T) return len;
-    if (left >= l1.TMAX) return at + l1.TMAX;
-    return at + left / l1.T * l1.T;
-}
+pub const chunkEnd = l1.chunkEnd;
 
 /// Rank 0 as the lane code sees it: a drain and an allocation.
 pub const RDev = struct {

@@ -1018,7 +1018,8 @@ pub fn runGen4() !void {
     }
     var ngen: usize = 48;
     if (std.c.getenv("Q4_GEN_TOKENS")) |v| ngen = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 48;
-    var chunk: usize = TMAX;
+    // the server's chunking by default (l1.chunkEnd); Q4_CHUNK=n: fixed n-row chunks
+    var chunk: usize = 0;
     if (std.c.getenv("Q4_CHUNK")) |v| chunk = @min(TMAX, std.fmt.parseInt(usize, std.mem.span(v), 10) catch TMAX);
     const pids = try tok.encode(gpa, ptxt);
     defer gpa.free(pids);
@@ -1036,7 +1037,7 @@ pub fn runGen4() !void {
     var at: usize = 0;
     const tpf = l1.nowNs();
     while (at < pids.len) {
-        const end = @min(at + chunk, pids.len);
+        const end = if (chunk == 0) l1.chunkEnd(at, pids.len) else @min(at + chunk, pids.len);
         try forwardRows(g, ids32[at..end], end - at, at, if (end == pids.len) 1 else 0, pl);
         at = end;
     }
