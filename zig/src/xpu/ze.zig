@@ -454,7 +454,10 @@ pub const Gpu = struct {
 
     /// The memory modules' total by the core API, asked with room for 8 (NEO answers a count query with 0).
     pub fn coreMemory(g: *Gpu) Error!u64 {
-        const mem = try resolve(MemApi, &g.lib);
+        // its own handle on the loader: a peer opened by openPeers does not hold a usable one (the lookup misses)
+        var lib = std.DynLib.open("libze_loader.so.1") catch return error.LoaderUnavailable;
+        defer lib.close();
+        const mem = try resolve(MemApi, &lib);
         var props: [8]DeviceMemoryProperties = @splat(.{});
         var n: u32 = props.len;
         try check(mem.zeDeviceGetMemoryProperties(g.device, &n, &props));
