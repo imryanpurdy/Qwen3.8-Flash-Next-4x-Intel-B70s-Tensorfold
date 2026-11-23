@@ -1328,3 +1328,118 @@ KERNEL(256) void mtp_add(global const ushort *BE, global const ushort *PH, globa
   const int row = i / (4 * 2560), c = i % 2560;
   H[i] = f2bf(bf2f(BE[(long)row * 2560 + c]) + bf2f(PH[i]));
 }
+
+// ---- decode GEMVs for a few rows (verify windows, batched streams) at the one-row kernels' shapes.
+// gemv_mx_r{MR}c{C}d{D}_* (MXFP8 weights) and gemv_r{MR}c{C}d{D}_* (16-bit weights): up to MR rows (M at run
+// time), C output columns a sub-group, D k-steps of weight loads in flight. Every (row, column) sum runs k
+// ascending in the one-row kernels' expression and reduce (gemv_mx_c*d*, gemv_c*d*, gemv_*): each row gets the
+// bits it gets alone. The weights are read once for all the rows.
+#define Q4_GEMV_MXR(MR, C, DD, SFX, XCVT)                                                        \
+  KERNEL(256) void gemv_mx_r##MR##c##C##d##DD##_##SFX(global const ushort *X, int ald, global const uchar *W, \
+                                    global const uchar *S, global void *Y, int M, int N, int K, int out_mode, int yld) { \
+    const int lane = get_sub_group_local_id();                                                  \
+    const int n0 = (get_group_id(0) * 16 + get_sub_group_id()) * C;                             \
+    if (n0 >= N) return;                                                                        \
+    float4 acc[MR][C];                                                                          \
+    _Pragma("unroll") for (int m = 0; m < MR; ++m)                                              \
+      _Pragma("unroll") for (int c = 0; c < C; ++c) acc[m][c] = (float4)(0.0f);                 \
+    for (int kb = lane * 16; kb < K; kb += 256 * DD) {                                          \
+      uchar16 wb[DD][C];                                                                        \
+      float sc[DD][C];                                                                          \
+      _Pragma("unroll") for (int u = 0; u < DD; ++u) {                                          \
+        const int k0 = min(kb + 256 * u, K - 16);                                               \
+        _Pragma("unroll") for (int c = 0; c < C; ++c) {                                         \
+          const int n = min(n0 + c, N - 1);                                                     \
+          wb[u][c] = vload16(0, W + (long)n * K + k0);                                          \
+          sc[u][c] = mx_scale(S[(long)n * (K / 32) + (k0 >> 5)]);                               \
+        }                                                                                       \
+      }                                                                                         \
+      _Pragma("unroll") for (int u = 0; u < DD; ++u) {                                          \
+        const int k0 = kb + 256 * u;                                                            \
+        if (k0 < K) {                                                                           \
+          float16 xf[MR];                                                                       \
+          _Pragma("unroll") for (int m = 0; m < MR; ++m)                                        \
+            xf[m] = m < M ? XCVT(vload16(0, X + (long)m * ald + k0)) : (float16)(0.0f);         \
+          _Pragma("unroll") for (int c = 0; c < C; ++c) {                                       \
+            const float16 wf = mx16(0, wb[u][c], sc[u][c]);                                     \
+            _Pragma("unroll") for (int m = 0; m < MR; ++m) {                                    \
+              const float16 p = xf[m] * wf;                                                     \
+              acc[m][c] += (p.s0123 + p.s4567) + (p.s89ab + p.scdef);                           \
+            }                                                                                   \
+          }                                                                                     \
+        }                                                                                       \
+      }                                                                                         \
+    }                                                                                           \
+    _Pragma("unroll") for (int m = 0; m < MR; ++m) {                                            \
+      if (m >= M) break;                                                                        \
+      _Pragma("unroll") for (int c = 0; c < C; ++c) {                                           \
+        const float s = sub_group_reduce_add((acc[m][c].x + acc[m][c].y) + (acc[m][c].z + acc[m][c].w)); \
+        if (lane != 0 || n0 + c >= N) continue;                                                 \
+        const long at = (long)m * yld + n0 + c;                                                 \
+        if (out_mode == 0) ((global float *)Y)[at] = s;                                         \
+        else if (out_mode == 1) ((global ushort *)Y)[at] = f2bf(s);                             \
+        else if (out_mode == 2) ((global half *)Y)[at] = convert_half_rte(s);                   \
+        else ((global float *)Y)[at] = rbf(s);                                                  \
+      }                                                                                         \
+    }                                                                                           \
+  }
+#define Q4_GEMV_R(MR, C, DD, SFX, CVT)                                                           \
+  KERNEL(256) void gemv_r##MR##c##C##d##DD##_##SFX(global const ushort *X, int ald, global const ushort *W, \
+                                    global void *Y, int M, int N, int K, int out_mode, int yld) { \
+    const int lane = get_sub_group_local_id();                                                  \
+    const int n0 = (get_group_id(0) * 16 + get_sub_group_id()) * C;                             \
+    if (n0 >= N) return;                                                                        \
+    float4 acc[MR][C];                                                                          \
+    _Pragma("unroll") for (int m = 0; m < MR; ++m)                                              \
+      _Pragma("unroll") for (int c = 0; c < C; ++c) acc[m][c] = (float4)(0.0f);                 \
+    for (int kb = lane * 16; kb < K; kb += 256 * DD) {                                          \
+      ushort16 wb[DD][C];                                                                       \
+      _Pragma("unroll") for (int u = 0; u < DD; ++u) {                                          \
+        const int k0 = min(kb + 256 * u, K - 16);                                               \
+        _Pragma("unroll") for (int c = 0; c < C; ++c) wb[u][c] = vload16(0, W + (long)min(n0 + c, N - 1) * K + k0); \
+      }                                                                                         \
+      _Pragma("unroll") for (int u = 0; u < DD; ++u) {                                          \
+        const int k0 = kb + 256 * u;                                                            \
+        if (k0 < K) {                                                                           \
+          float16 xf[MR];                                                                       \
+          _Pragma("unroll") for (int m = 0; m < MR; ++m)                                        \
+            xf[m] = m < M ? CVT(vload16(0, X + (long)m * ald + k0)) : (float16)(0.0f);          \
+          _Pragma("unroll") for (int c = 0; c < C; ++c) {                                       \
+            const float16 wf = CVT(wb[u][c]);                                                   \
+            _Pragma("unroll") for (int m = 0; m < MR; ++m) {                                    \
+              const float16 p = xf[m] * wf;                                                     \
+              acc[m][c] += (p.s0123 + p.s4567) + (p.s89ab + p.scdef);                           \
+            }                                                                                   \
+          }                                                                                     \
+        }                                                                                       \
+      }                                                                                         \
+    }                                                                                           \
+    _Pragma("unroll") for (int m = 0; m < MR; ++m) {                                            \
+      if (m >= M) break;                                                                        \
+      _Pragma("unroll") for (int c = 0; c < C; ++c) {                                           \
+        const float s = sub_group_reduce_add((acc[m][c].x + acc[m][c].y) + (acc[m][c].z + acc[m][c].w)); \
+        if (lane != 0 || n0 + c >= N) continue;                                                 \
+        const long at = (long)m * yld + n0 + c;                                                 \
+        if (out_mode == 0) ((global float *)Y)[at] = s;                                         \
+        else if (out_mode == 1) ((global ushort *)Y)[at] = f2bf(s);                             \
+        else if (out_mode == 2) ((global half *)Y)[at] = convert_half_rte(s);                   \
+        else ((global float *)Y)[at] = rbf(s);                                                  \
+      }                                                                                         \
+    }                                                                                           \
+  }
+#define Q4_MXR_ALL(MR, C, DD) Q4_GEMV_MXR(MR, C, DD, bf16, Q4V_BF) Q4_GEMV_MXR(MR, C, DD, f16, Q4V_F16)
+Q4_MXR_ALL(2, 8, 1)
+Q4_MXR_ALL(2, 4, 2)
+Q4_MXR_ALL(2, 2, 4)
+Q4_MXR_ALL(2, 1, 8)
+Q4_MXR_ALL(4, 4, 1)
+Q4_MXR_ALL(4, 2, 2)
+Q4_MXR_ALL(4, 1, 4)
+Q4_MXR_ALL(8, 2, 1)
+Q4_MXR_ALL(8, 1, 2)
+Q4_GEMV_R(2, 8, 1, bf16, Q4V_BF)
+Q4_GEMV_R(4, 4, 1, bf16, Q4V_BF)
+Q4_GEMV_R(8, 2, 1, bf16, Q4V_BF)
+Q4_GEMV_R(2, 2, 4, f16, Q4V_F16)
+Q4_GEMV_R(4, 2, 4, f16, Q4V_F16)
+Q4_GEMV_R(8, 1, 4, f16, Q4V_F16)

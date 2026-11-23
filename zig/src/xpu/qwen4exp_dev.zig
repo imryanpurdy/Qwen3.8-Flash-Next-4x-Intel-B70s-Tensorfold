@@ -28,6 +28,10 @@ pub const EPS: f32 = 1e-6;
 pub const CK: usize = 64;
 
 pub const Kernels = struct {
+    // decode GEMVs for 2..8 rows at the one-row shapes (gemv_mx_r*, gemv_r*): [rows class 2/4/8][shape][x fp16]
+    mxr: [3][4][2]ze.H = @splat(@splat(@splat(null))),
+    r16_bf: [3]ze.H = @splat(null), // lm_head (bf16 weights)
+    r16_f16: [3]ze.H = @splat(null), // the router (fp16 weights)
     hc_writeback_norm: ze.H = null,
     hc_wb_pss: ze.H = null,
     gemv_c8_bf16: ze.H = null,
@@ -143,6 +147,16 @@ pub const Dev = struct {
         const mdec = try d.g.module(if (tp4_images) (if (attn_split64) &img.decode_tp4s64 else &img.decode_tp4) else &img.decode);
         const m27 = try d.g.module(&img.glue27);
         d.k = .{
+            .mxr = blk: {
+                var t: [3][4][2]ze.H = undefined;
+                inline for (MXR_NAMES, 0..) |row, a| inline for (row, 0..) |nm, b| {
+                    t[a][b][0] = try d.kern(mhc, "gemv_mx_" ++ nm ++ "_bf16", 256);
+                    t[a][b][1] = try d.kern(mhc, "gemv_mx_" ++ nm ++ "_f16", 256);
+                };
+                break :blk t;
+            },
+            .r16_bf = .{ try d.kern(mhc, "gemv_r2c8d1_bf16", 256), try d.kern(mhc, "gemv_r4c4d1_bf16", 256), try d.kern(mhc, "gemv_r8c2d1_bf16", 256) },
+            .r16_f16 = .{ try d.kern(mhc, "gemv_r2c2d4_f16", 256), try d.kern(mhc, "gemv_r4c2d4_f16", 256), try d.kern(mhc, "gemv_r8c1d4_f16", 256) },
             .hc_writeback_norm = try d.kern(mhc, "hc_writeback_norm", 256),
             .hc_wb_pss = try d.kern(mhc, "hc_wb_pss", 256),
             .gemv_c8_bf16 = try d.kern(mhc, "gemv_c8_bf16", 256),
@@ -530,6 +544,12 @@ pub fn gemmBf16(d: *Dev, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usiz
         return d.launch(d.k.gemv_c8_bf16, .{ .x = @intCast((n + 127) / 128) }, .{
             x, @as(i32, @intCast(k)), w, y, @as(i32, 1), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)),
         });
+    if (rows >= 2 and rows <= gemv_rows and k % 16 == 0 and mxr_on) {
+        const rc = rowsClass(rows);
+        return d.launch(d.k.r16_bf[rc], .{ .x = @intCast((n + R16_COLS[rc] * 16 - 1) / (R16_COLS[rc] * 16)) }, .{
+            x, @as(i32, @intCast(k)), w, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)),
+        });
+    }
     if (rows <= gemv_rows and k % 16 == 0 and std.c.getenv("Q4_NO_GEMV") == null)
         return d.launch(d.k.gemv_bf16, .{ .x = @intCast((n + 15) / 16) }, .{
             x, @as(i32, @intCast(k)), w, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)),
@@ -562,6 +582,16 @@ pub fn gemmMx(d: *Dev, x: *anyopaque, w: MxW, y: *anyopaque, rows: usize, n: usi
             if (n < 2048) return d.launch(if (x_f16) d.k.gemv_mx_c2d8_f16 else d.k.gemv_mx_c2d8_bf16, .{ .x = @intCast((n + 31) / 32) }, args);
             if (n <= 4096 and k >= 4096) return d.launch(if (x_f16) d.k.gemv_mx_c1d8_f16 else d.k.gemv_mx_c1d8_bf16, .{ .x = @intCast((n + 15) / 16) }, args);
         }
+        // 2..8 rows (verify windows, batched streams): the one-row shape choice at the row count, weights read once
+        if (rows >= 2 and mx_dpas == 0 and mxr_on) {
+            const rc = rowsClass(rows);
+            // wide shapes (profiled in the batched step): 2 rows 4 columns x 2 loads (28.5 vs 35.4 us at 8 x 1),
+            // 3-4 rows 4 columns x 1, 5-8 rows 2 x 1 (Q4_MXR_WIDE=1 flips the wide pick for the A/B)
+            const wide: usize = if (rc == 0) 1 - mxr_wide else mxr_wide;
+            const shp: usize = if (n < 512) 3 else if (n < 2048) 2 else if (n <= 4096 and k >= 4096) 3 else wide;
+            const cols = MXR_COLS[rc][shp] * 16;
+            return d.launch(d.k.mxr[rc][shp][@intFromBool(x_f16)], .{ .x = @intCast((n + cols - 1) / cols) }, args);
+        }
         // 2..8 rows on the XMX (Q4_MX_DPAS, CPU-gated: not gemv_mx's sum order)
         if (rows >= 2 and mx_dpas == 3 and k % 32 == 0)
             return d.launch(if (x_f16) d.k.gemm_mx_t1_f16 else d.k.gemm_mx_t1_bf16, .{ .x = @intCast((n + 127) / 128) }, args);
@@ -584,6 +614,23 @@ pub fn gemmMx(d: *Dev, x: *anyopaque, w: MxW, y: *anyopaque, rows: usize, n: usi
     try d.launch(if (x_f16) d.k.gemm_mx_f16 else d.k.gemm_mx_bf16, .{ .x = @intCast((n + 63) / 64), .y = @intCast((rows + 63) / 64) }, args);
 }
 
+/// The few-row GEMVs by rows class (<= 2, <= 4, <= 8) and shape: wide, mid, narrow-ish, narrow (one column a
+/// sub-group, deep loads); their column counts.
+const MXR_NAMES = [3][4][]const u8{
+    .{ "r2c8d1", "r2c4d2", "r2c2d4", "r2c1d8" },
+    .{ "r4c4d1", "r4c2d2", "r4c2d2", "r4c1d4" },
+    .{ "r8c2d1", "r8c2d1", "r8c1d2", "r8c1d2" },
+};
+const MXR_COLS = [3][4]usize{ .{ 8, 4, 2, 1 }, .{ 4, 2, 2, 1 }, .{ 2, 2, 1, 1 } };
+const R16_COLS = [3]usize{ 8, 4, 2 };
+const R16F_COLS = [3]usize{ 2, 2, 1 };
+pub var mxr_wide: usize = 0; // Q4_MXR_WIDE=1: the wide shapes at the mid kernel
+pub var mxr_on = true; // Q4_MXR_OFF: the old 2..8-row picks (gemv_mx_c4, m4d2) for the A/B
+
+fn rowsClass(rows: usize) usize {
+    return if (rows <= 2) 0 else if (rows <= 4) 1 else 2;
+}
+
 /// gemm_* holds 64 rows a work-group (8 sub-groups x 8 rows); grid y walks the 64-row blocks of M.
 fn gemmTiled(d: *Dev, kern: ze.H, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize) !void {
     try d.launch(kern, .{ .x = @intCast((n + 63) / 64), .y = @intCast((rows + 63) / 64) }, .{
@@ -601,6 +648,12 @@ pub fn gemmF16(d: *Dev, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usize
         return d.launch(d.k.gemv_c2d4_f16, .{ .x = @intCast((n + 31) / 32) }, .{
             x, @as(i32, @intCast(k)), w, y, @as(i32, 1), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)),
         });
+    if (rows >= 2 and rows <= gemv_rows and k % 16 == 0 and mxr_on) {
+        const rc = rowsClass(rows);
+        return d.launch(d.k.r16_f16[rc], .{ .x = @intCast((n + R16F_COLS[rc] * 16 - 1) / (R16F_COLS[rc] * 16)) }, .{
+            x, @as(i32, @intCast(k)), w, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)),
+        });
+    }
     if (rows <= gemv_rows and k % 16 == 0 and std.c.getenv("Q4_NO_GEMV") == null)
         return d.launch(d.k.gemv_f16, .{ .x = @intCast((n + 15) / 16) }, .{
             x, @as(i32, @intCast(k)), w, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)),

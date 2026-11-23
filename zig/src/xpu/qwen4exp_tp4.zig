@@ -228,6 +228,8 @@ pub const Gen4 = struct {
         dv.hc_up2 = std.c.getenv("Q4_HC_UP1") == null;
         dv.hc_fuse = std.c.getenv("Q4_HC_UNFUSED") == null;
         dv.mx_m4 = std.c.getenv("Q4_MX_M2") == null;
+        dv.mxr_on = std.c.getenv("Q4_MXR_OFF") == null;
+        dv.mxr_wide = if (std.c.getenv("Q4_MXR_WIDE") != null) 1 else 0;
         dv.mx_dpas = if (std.c.getenv("Q4_MX_DPAS")) |v| std.fmt.parseInt(u8, std.mem.span(v), 10) catch 1 else 0;
         if (std.c.getenv("Q4_GEN_HDUMP")) |e| g.hdump = std.mem.span(e);
         const t0 = l1.nowNs();
