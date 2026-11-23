@@ -59,6 +59,17 @@ pub const SPLIT_ATTN: usize = 256;
 pub var ctx_len: usize = 4096;
 /// Qsa.init allocates the indexer's key caches (false: the TP4 engine's pool holds them).
 pub var qsa_caches = true;
+/// Q4_KV_PEER=1 (the single-card control at long context): its K/V and indexer caches live on card 1, resident for
+/// card 0, read over peer access. The same kernels on the same bytes; only slower. Set by Gen.init.
+pub var kv_peer: ?struct { owner: *dv.Dev, user: *dv.Dev } = null;
+
+/// A cache buffer of the single-card engine: card 1's memory under Q4_KV_PEER, else `d`'s.
+fn cacheAlloc(d: *dv.Dev, bytes: usize) !*anyopaque {
+    const pr = kv_peer orelse return d.alloc(bytes);
+    const p = try pr.owner.alloc(bytes);
+    try pr.user.g.makeResident(p, @max(bytes, 64));
+    return p;
+}
 pub var ns_attn: usize = 4096 / SPLIT_ATTN;
 pub fn setContext(n: usize) void {
     ctx_len = std.mem.alignForward(usize, @max(n, SPLIT_ATTN), SPLIT_ATTN);
@@ -3461,8 +3472,8 @@ pub const Qsa = struct {
         q.maxblocks = ctx_len / 4;
         for (0..NLY) |li| {
             if (!isAttnLayer(li) or !qsa_caches) continue;
-            q.ikc[li] = try d.alloc(ctx_len * 128 * 2);
-            q.pooled[li] = try d.alloc(q.maxblocks * 128 * 2);
+            q.ikc[li] = try cacheAlloc(d, ctx_len * 128 * 2);
+            q.pooled[li] = try cacheAlloc(d, q.maxblocks * 128 * 2);
         }
         q.ip = try d.alloc(TMAX * 640 * 2);
         q.iq = try d.alloc(TMAX * 4 * 128 * 2);
@@ -3659,10 +3670,14 @@ pub const Gen = struct {
         g.aa.h = try d.alloc(TMAX * OD * 2);
         g.aa.ahi = try d.alloc(TMAX * 96 * 2);
         g.aa.alo = try d.alloc(TMAX * 96 * 2);
+        if (std.c.getenv("Q4_KV_PEER") != null) {
+            kv_peer = .{ .owner = &g.tp.devs[1], .user = d };
+            std.debug.print("gen: K/V and indexer caches on card 1 (Q4_KV_PEER), read by card 0 over peer access\n", .{});
+        }
         for (0..NLY) |li| {
             if (!isAttnLayer(li)) continue;
-            g.as[li].kc = try d.alloc(ctx_len * dv.AKV * 256 * 2);
-            g.as[li].vc = try d.alloc(ctx_len * dv.AKV * 256 * 2);
+            g.as[li].kc = try cacheAlloc(d, ctx_len * dv.AKV * 256 * 2);
+            g.as[li].vc = try cacheAlloc(d, ctx_len * dv.AKV * 256 * 2);
         }
         {
             const mt = try gpa.alloc(u64, TMAX * 8);
