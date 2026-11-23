@@ -255,6 +255,9 @@ pub const Lanes = struct {
         const b = self(ptr);
         try b.settle();
         const slot = if (b.slotOf(s)) |sl| sl else blk: {
+            // not yet begun: a prompt the pool cannot hold now, even by spilling decoding streams, waits (the lane
+            // host keeps the rounds going and asks again) instead of starving mid-pass
+            if (!b.admits(@intCast(s.prompt().len))) return false;
             const sl = b.freeSlot() orelse return error.NoFreeSlot;
             b.owners[sl] = s;
             errdefer {
@@ -682,16 +685,21 @@ pub const Lanes = struct {
         if (used <= p.capacity) return true;
         // the shortfall must come from running streams, and their pages must fit the host budget
         const short: u64 = used - p.capacity;
-        var spillable: u64 = 0;
-        for (0..b.slots) |i| if (b.owners[i] != null and !b.spilled[i]) {
+        var spillable: u64 = 0; // decoding streams only: a filling one is never a victim
+        for (0..b.slots) |i| if (b.owners[i] != null and !b.spilled[i] and b.fill_at[i] == null) {
             spillable += b.needPages(@intCast(i));
         };
         return short <= spillable and b.spillBytes() + short * xq.pool.PAGE * 4 <= b.spill_budget;
     }
 
-    /// Pages a card slot `slot`'s stream needs for its next 256 tokens.
+    /// Pages a card slot `slot`'s stream needs for its next 256 tokens; a filling one, for its whole prompt (its
+    /// pass cannot pause for room: a filling stream is never a victim).
     fn needPages(b: *const Lanes, slot: u32) usize {
-        return b.runner.poolStreamPages(@min(b.runner.posOf(slot) + 256 + xq.pool.SLACK, b.runner.context));
+        var at: usize = b.runner.posOf(slot);
+        if (b.fill_at[slot] != null) if (b.owners[slot]) |s| {
+            at = @max(at, s.prompt().len);
+        };
+        return b.runner.poolStreamPages(@min(at + 256 + xq.pool.SLACK, b.runner.context));
     }
 
     /// Pages the running streams need soon plus the pages spills in flight still hold, against the capacity.
