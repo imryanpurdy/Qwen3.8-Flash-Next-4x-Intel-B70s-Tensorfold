@@ -103,6 +103,7 @@ pub const Card = struct {
     kgu: ze.H, // fn_expert_gemv1_gu: a decode row's gate and up in one launch
     kks: ze.H, // fn_expert_ks: K split over 4 sub-groups (Q4_EXP_KS; reorders the K sum)
     kx1: ze.H, // fn_expert_kx1: XMX decode experts without the K split (the plain-expert setup)
+    kxp: ze.H, // fn_expert_kxp: prompt-chunk experts, each tile decoded once for up to 32 rows
     a: dv.HcA,
     ga: dv.GdnA,
     aa: dv.AttnA,
@@ -244,6 +245,7 @@ pub const Gen4 = struct {
         dv.mx_m4 = std.c.getenv("Q4_MX_M2") == null;
         dv.mxr_on = std.c.getenv("Q4_MXR_OFF") == null;
         dv.xmx_on = if (std.c.getenv("Q4_XMX")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+        dv.tile_on = dv.xmx_on and if (std.c.getenv("Q4_TILE")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         dv.mxr_wide = if (std.c.getenv("Q4_MXR_WIDE") != null) 1 else 0;
         dv.mx_dpas = if (std.c.getenv("Q4_MX_DPAS")) |v| std.fmt.parseInt(u8, std.mem.span(v), 10) catch 1 else 0;
         if (std.c.getenv("Q4_GEN_HDUMP")) |e| g.hdump = std.mem.span(e);
@@ -663,6 +665,7 @@ fn initCard(g: *Gen4, r: usize) !void {
         .kgu = try d.kernel(try d.module(kb.expert8[0..]), "fn_expert_gemv1_gu", 128),
         .kks = try d.kernel(try d.module(kb.expert8[0..]), if (dv.xmx_on) "fn_expert_kx" else "fn_expert_ks", 128),
         .kx1 = try d.kernel(try d.module(kb.expert8[0..]), "fn_expert_kx1", 128),
+        .kxp = try d.kernel(try d.module(kb.expert8[0..]), "fn_expert_kxp", 128),
         .a = try dv.hcAlloc(d, TMAX),
         .ga = try dv.gdnAlloc(d, TMAX),
         .aa = undefined,
@@ -980,7 +983,7 @@ fn moeCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
     const gm = expView(g, r, li, 0);
     const um = expView(g, r, li, 1);
     const dm_ = expView(g, r, li, 2);
-    const ek = if (rows == 1) tp.kern1[r] else tp.kern[r];
+    const ek = if (rows == 1) tp.kern1[r] else if (dv.tile_on and !g.batched and rows > 16) cd.kxp else tp.kern[r];
     // decode rows (one alone, or a batch of streams' one-row windows) take the K split: fn_expert_ks keeps
     // each (item, row) sum the same at any row count, so a stream's bits don't depend on its batch
     const ks = g.exp_ks and (rows == 1 or g.batched);

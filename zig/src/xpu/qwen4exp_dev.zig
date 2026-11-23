@@ -34,6 +34,8 @@ pub const Kernels = struct {
     mxx: [MXX_NAMES.len][2]ze.H = @splat(@splat(null)),
     w16x: [MXX_NAMES.len][2]ze.H = @splat(@splat(null)), // the 16-bit-weight XMX family: [variant][fp16 weights]
     hc_act324: ze.H = null,
+    tile_w16: [2]ze.H = @splat(null), // prompt-chunk XMX GEMMs: [fp16 weights]
+    tile_mx: [2]ze.H = @splat(null), // [fp16 activations]
     hc_upmix_x: ze.H = null,
     r16_bf: [3]ze.H = @splat(null), // lm_head (bf16 weights)
     r16_f16: [3]ze.H = @splat(null), // the router (fp16 weights)
@@ -179,6 +181,8 @@ pub const Dev = struct {
             .r16_bf = .{ try d.kern(mhc, "gemv_r2c8d1_bf16", 256), try d.kern(mhc, "gemv_r4c4d1_bf16", 256), try d.kern(mhc, "gemv_r8c2d1_bf16", 256) },
             .r16_f16 = .{ try d.kern(mhc, "gemv_r2c2d4_f16", 256), try d.kern(mhc, "gemv_r4c2d4_f16", 256), try d.kern(mhc, "gemv_r8c1d4_f16", 256) },
             .hc_act324 = try d.kern(mhc, "hc_act324", 256),
+            .tile_w16 = .{ try d.kern(mhc, "gemm_w16_tile_bf16", 128), try d.kern(mhc, "gemm_w16_tile_f16", 128) },
+            .tile_mx = .{ try d.kern(mhc, "gemm_mx_tile_bf16", 128), try d.kern(mhc, "gemm_mx_tile_f16", 128) },
             .hc_upmix_x = try d.kern(mhc, "hc_upmix_x", 32),
             .hc_writeback_norm = try d.kern(mhc, "hc_writeback_norm", 256),
             .hc_wb_pss = try d.kern(mhc, "hc_wb_pss", 256),
@@ -570,6 +574,17 @@ pub fn gemm32(d: *Dev, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usize,
 /// Decode rows (<= 8) take the column-per-sub-group GEMV; prompt chunks the 64-row DPAS tile.
 const gemv_rows = 8;
 
+/// Prompt chunks (rows > 32) on the XMX tile GEMMs (Q4_TILE=0: the old tiles).
+pub var tile_on = false;
+
+fn tileArgs(x: *anyopaque, k: usize, rows: usize, n: usize, out_mode: i32, yld: usize) struct { g: ze.GroupCount } {
+    _ = x;
+    _ = k;
+    _ = out_mode;
+    _ = yld;
+    return .{ .g = .{ .x = @intCast((n + 127) / 128), .y = @intCast((rows + 63) / 64) } };
+}
+
 fn w16x(d: *Dev, f16w: bool, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize) !bool {
     const v = xmxPick(rows, k) orelse return false;
     try d.launch(d.k.w16x[v][@intFromBool(f16w)], .{ .x = @intCast((n + 15) / 16) }, .{
@@ -580,6 +595,8 @@ fn w16x(d: *Dev, f16w: bool, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: 
 
 pub fn gemmBf16(d: *Dev, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize) !void {
     if (try w16x(d, false, x, w, y, rows, n, k, out_mode, yld)) return;
+    if (tile_on and rows > 32 and k % 16 == 0)
+        return d.launch(d.k.tile_w16[0], tileArgs(x, k, rows, n, out_mode, yld).g, .{ x, @as(i32, @intCast(k)), w, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)) });
     if (rows == 1 and n >= 16384 and k % 16 == 0 and std.c.getenv("Q4_GEMV_C1") == null) // narrow outputs keep one column a sub-group (occupancy)
         return d.launch(d.k.gemv_c8_bf16, .{ .x = @intCast((n + 127) / 128) }, .{
             x, @as(i32, @intCast(k)), w, y, @as(i32, 1), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)),
@@ -605,6 +622,7 @@ pub const MxW = struct { v: *anyopaque, s: *anyopaque };
 pub fn gemmMx(d: *Dev, x: *anyopaque, w: MxW, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize, x_f16: bool) !void {
     const args = .{ x, @as(i32, @intCast(k)), w.v, w.s, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)) };
     if (xmxPick(rows, k)) |v| return d.launch(d.k.mxx[v][@intFromBool(x_f16)], .{ .x = @intCast((n + 15) / 16) }, args);
+    if (tile_on and rows > 32 and k % 32 == 0) return d.launch(d.k.tile_mx[@intFromBool(x_f16)], .{ .x = @intCast((n + 127) / 128), .y = @intCast((rows + 63) / 64) }, args);
     if (rows <= gemv_rows and k % 16 == 0 and std.c.getenv("Q4_NO_GEMV") == null) {
         const f = gemv_force;
         if (f.len > 0) return if (f[1] == '8')
@@ -696,6 +714,8 @@ fn gemmTiled(d: *Dev, kern: ze.H, x: *anyopaque, w: *anyopaque, y: *anyopaque, r
 
 pub fn gemmF16(d: *Dev, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize) !void {
     if (try w16x(d, true, x, w, y, rows, n, k, out_mode, yld)) return;
+    if (tile_on and rows > 32 and k % 16 == 0)
+        return d.launch(d.k.tile_w16[1], tileArgs(x, k, rows, n, out_mode, yld).g, .{ x, @as(i32, @intCast(k)), w, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)) });
     if (rows == 1 and n >= 16384 and k % 16 == 0 and std.c.getenv("Q4_GEMV_C1") == null) // narrow outputs keep one column a sub-group (occupancy)
         return d.launch(d.k.gemv_c8_f16, .{ .x = @intCast((n + 127) / 128) }, .{
             x, @as(i32, @intCast(k)), w, y, @as(i32, 1), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)),

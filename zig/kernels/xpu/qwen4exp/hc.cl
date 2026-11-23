@@ -1758,3 +1758,98 @@ KERNEL(256) void row_argmax(global const float *L, global float2 *OUT, int N, in
   }
   if (t == 0) OUT[r] = (float2)(bv[0], as_float(bi[0]));
 }
+
+// ---- v3 prompt GEMMs on the XMX (notes/flash-v3-design.md §4): Y[M][N] = X[M][K] . W[N][K]^T for prompt chunks.
+// A sub-group owns a 32-row x 32-column tile: per 16-k step four A blocks (8 rows each, one block read a row) and two
+// B tiles (16 columns, a lane a column's 16 k), eight DPAS m8n16k16 into eight float8 accumulators. A work-group is
+// 8 sub-groups: 64 rows x 128 columns. gemm_w16_tile_*: 16-bit weights as stored (bf16 x bf16, fp16 x fp16).
+// gemm_mx_tile: MXFP8 weights, e4m3 -> fp16 exact, a 32-k block's two DPAS steps scaled by its e8m0 into the total,
+// activations bf16 -> fp16. Rows past M and columns past N are computed on clamped addresses and not stored.
+#define TILE_STORE(Y, M, N, yld, out_mode, m0, n0, acc)                                            \
+  _Pragma("unroll") for (int t = 0; t < 4; ++t)                                                   \
+    _Pragma("unroll") for (int c = 0; c < 2; ++c)                                                 \
+      _Pragma("unroll") for (int r = 0; r < 8; ++r) {                                             \
+        const int m = m0 + t * 8 + r, n = n0 + c * 16 + lane;                                      \
+        if (m >= M || n >= N) continue;                                                            \
+        const float s = acc[t][c][r];                                                              \
+        const long at = (long)m * yld + n;                                                         \
+        if (out_mode == 0) ((global float *)Y)[at] = s;                                            \
+        else if (out_mode == 1) ((global ushort *)Y)[at] = f2bf(s);                                \
+        else if (out_mode == 2) ((global half *)Y)[at] = convert_half_rte(s);                      \
+        else ((global float *)Y)[at] = rbf(s);                                                     \
+      }
+#define Q4_GEMM_W16_TILE(SFX, MAD)                                                                 \
+  __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(128, 1, 1)))  \
+  kernel void gemm_w16_tile_##SFX(global const ushort *X, int ald, global const ushort *W, global void *Y, \
+                                  int M, int N, int K, int out_mode, int yld) {                    \
+    const int lane = get_sub_group_local_id(), sg = get_sub_group_id();                            \
+    const int m0 = get_group_id(1) * 64 + (sg / 4) * 32, n0 = get_group_id(0) * 128 + (sg % 4) * 32; \
+    float8 acc[4][2];                                                                              \
+    _Pragma("unroll") for (int t = 0; t < 4; ++t) acc[t][0] = acc[t][1] = (float8)(0.0f);        \
+    global const ushort *wr0 = W + (long)min(n0 + lane, N - 1) * K;                                \
+    global const ushort *wr1 = W + (long)min(n0 + 16 + lane, N - 1) * K;                           \
+    for (int k0 = 0; k0 < K; k0 += 16) {                                                           \
+      const int8 b0 = as_int8(vload8(0, (global const uint *)(wr0 + k0)));                        \
+      const int8 b1 = as_int8(vload8(0, (global const uint *)(wr1 + k0)));                        \
+      _Pragma("unroll") for (int t = 0; t < 4; ++t) {                                              \
+        short8 a;                                                                                  \
+        _Pragma("unroll") for (int r = 0; r < 8; ++r) {                                            \
+          const int m = min(m0 + t * 8 + r, M - 1);                                                \
+          a[r] = as_short(intel_sub_group_block_read_us((global const ushort *)(X + (long)m * ald + k0))); \
+        }                                                                                          \
+        acc[t][0] = MAD(a, b0, acc[t][0]);                                                         \
+        acc[t][1] = MAD(a, b1, acc[t][1]);                                                         \
+      }                                                                                            \
+    }                                                                                              \
+    TILE_STORE(Y, M, N, yld, out_mode, m0, n0, acc)                                                \
+  }
+Q4_GEMM_W16_TILE(bf16, intel_sub_group_bf16_bf16_matrix_mad_k16)
+Q4_GEMM_W16_TILE(f16, intel_sub_group_f16_f16_matrix_mad_k16)
+
+#define Q4_GEMM_MX_TILE(SFX, XH)                                                                   \
+  __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(128, 1, 1)))  \
+  kernel void gemm_mx_tile_##SFX(global const ushort *X, int ald, global const uchar *W, global const uchar *S, \
+                                 global void *Y, int M, int N, int K, int out_mode, int yld) {     \
+    const int lane = get_sub_group_local_id(), sg = get_sub_group_id();                            \
+    const int m0 = get_group_id(1) * 64 + (sg / 4) * 32, n0 = get_group_id(0) * 128 + (sg % 4) * 32; \
+    float8 acc[4][2];                                                                              \
+    _Pragma("unroll") for (int t = 0; t < 4; ++t) acc[t][0] = acc[t][1] = (float8)(0.0f);        \
+    const int na = min(n0 + lane, N - 1), nbb = min(n0 + 16 + lane, N - 1);                         \
+    global const uchar *wr0 = W + (long)na * K, *wr1 = W + (long)nbb * K;                          \
+    global const uchar *sr0 = S + (long)na * (K / 32), *sr1 = S + (long)nbb * (K / 32);            \
+    for (int k0 = 0; k0 < K; k0 += 32) {                                                           \
+      const uint8 w0 = vload8(0, (global const uint *)(wr0 + k0));                                 \
+      const uint8 w1 = vload8(0, (global const uint *)(wr1 + k0));                                 \
+      const float sc0 = mx_scale(sr0[k0 >> 5]) * 256.0f, sc1 = mx_scale(sr1[k0 >> 5]) * 256.0f;   \
+      int8 bl0, bh0, bl1, bh1;                                                                     \
+      {                                                                                            \
+        const int2 q0 = e4m3x4_h(w0.s0), q1 = e4m3x4_h(w0.s1), q2 = e4m3x4_h(w0.s2), q3 = e4m3x4_h(w0.s3); \
+        const int2 q4 = e4m3x4_h(w0.s4), q5 = e4m3x4_h(w0.s5), q6 = e4m3x4_h(w0.s6), q7 = e4m3x4_h(w0.s7); \
+        bl0 = (int8)(q0.x, q0.y, q1.x, q1.y, q2.x, q2.y, q3.x, q3.y);                              \
+        bh0 = (int8)(q4.x, q4.y, q5.x, q5.y, q6.x, q6.y, q7.x, q7.y);                              \
+      }                                                                                            \
+      {                                                                                            \
+        const int2 q0 = e4m3x4_h(w1.s0), q1 = e4m3x4_h(w1.s1), q2 = e4m3x4_h(w1.s2), q3 = e4m3x4_h(w1.s3); \
+        const int2 q4 = e4m3x4_h(w1.s4), q5 = e4m3x4_h(w1.s5), q6 = e4m3x4_h(w1.s6), q7 = e4m3x4_h(w1.s7); \
+        bl1 = (int8)(q0.x, q0.y, q1.x, q1.y, q2.x, q2.y, q3.x, q3.y);                              \
+        bh1 = (int8)(q4.x, q4.y, q5.x, q5.y, q6.x, q6.y, q7.x, q7.y);                              \
+      }                                                                                            \
+      _Pragma("unroll") for (int t = 0; t < 4; ++t) {                                              \
+        short8 a0, a1;                                                                             \
+        _Pragma("unroll") for (int r = 0; r < 8; ++r) {                                            \
+          const long xo = (long)min(m0 + t * 8 + r, M - 1) * ald + k0;                             \
+          a0[r] = XH(intel_sub_group_block_read_us((global const ushort *)(X + xo)));              \
+          a1[r] = XH(intel_sub_group_block_read_us((global const ushort *)(X + xo + 16)));         \
+        }                                                                                          \
+        float8 p0 = intel_sub_group_f16_f16_matrix_mad_k16(a0, bl0, (float8)(0.0f));              \
+        p0 = intel_sub_group_f16_f16_matrix_mad_k16(a1, bh0, p0);                                  \
+        float8 p1 = intel_sub_group_f16_f16_matrix_mad_k16(a0, bl1, (float8)(0.0f));               \
+        p1 = intel_sub_group_f16_f16_matrix_mad_k16(a1, bh1, p1);                                  \
+        acc[t][0] = fma(p0, (float8)(sc0), acc[t][0]);                                             \
+        acc[t][1] = fma(p1, (float8)(sc1), acc[t][1]);                                             \
+      }                                                                                            \
+    }                                                                                              \
+    TILE_STORE(Y, M, N, yld, out_mode, m0, n0, acc)                                                \
+  }
+Q4_GEMM_MX_TILE(bf16, XH_BF)
+Q4_GEMM_MX_TILE(f16, XH_F16)

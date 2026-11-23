@@ -624,3 +624,75 @@ _Pragma("unroll") \
 }
 FN_EXPERT_KX(fn_expert_kx, KSPLIT)
 FN_EXPERT_KX(fn_expert_kx1, 1)
+
+// fn_expert_kxp (v3 prompt chunks, notes/flash-v3-design.md §4): launchExpert's arguments (a sub-group an (item,
+// 16-row block), the whole K). The weight-group loop is outermost: each 16x32 tile is decoded once and carries up
+// to 32 member rows (four DPAS A tiles of 8), so an expert's weights are read once a chunk for up to 32 rows
+// (fn_expert_gemm re-reads and re-decodes them every 16-row pass). Further passes past 32 rows.
+__attribute__((intel_reqd_sub_group_size(SG))) __attribute__((reqd_work_group_size(WGL, 1, 1)))
+kernel void fn_expert_kxp(__global const ushort *x, uint x_stride, __global const uint *members,
+                          __global const uint *items, __global const uint *out_base,
+                          __global const uchar *w, __global const uchar *bases,
+                          __global const ushort *abs_rows, __global const uchar *abs_bytes,
+                          __global const float *lut, __global float *out,
+                          uint n, uint k, uint groups, uint wgs, float gscale,
+                          __global const float *gscales, uint item_count) {
+  const uint it = get_group_id(0) / wgs;
+  const uint cb = (get_group_id(0) % wgs) * SGW + get_sub_group_id();
+  const uint lane = get_sub_group_local_id();
+  const uint nblk = n / 16u;
+  if (it >= item_count || cb >= nblk) return;
+  const uint cnt = items[3 * it + 2];
+  if (cnt == 0) return;
+  const uint e = items[3 * it], first = items[3 * it + 1], ob = out_base[it];
+  const uint cols = k / 16u;
+  const float gs = (gscales == 0) ? gscale : gscales[(ulong)e * nblk + cb];
+  __global const uchar *wp = w + ((ulong)e * nblk + cb) * (ulong)groups * 272u;
+  const uchar base = intel_sub_group_block_read_uc((__global uchar *)(bases + (ulong)e * n + cb * 16u));
+  const uint ord = (base == ABS_BASE) ? abs_rows[(ulong)e * n + cb * 16u + lane] : 0u;
+  for (uint r0 = 0; r0 < cnt; r0 += 32u) {
+    const uint nr = min(32u, cnt - r0);
+    const uint nt = (nr + 7u) / 8u;
+    uint xo[32];
+#pragma unroll
+    for (uint r = 0; r < 32; r++) xo[r] = members[first + r0 + min(r, nr - 1u)] * x_stride;
+    float8 acc[4];
+#pragma unroll
+    for (uint q = 0; q < 4; q++) acc[q] = (float8)(0.0f);
+    for (uint g = 0; g < groups; g++) {
+      const __global uchar *tp = wp + (ulong)g * 272u;
+      const uint4 wv = vload4(0, (__global const uint *)(tp + lane * 16u));
+      const uchar nb = intel_sub_group_block_read_uc((__global uchar *)(tp + 256u));
+      float s0, s1;
+      if (base == ABS_BASE) {
+        s0 = lut[abs_bytes[(ulong)ord * cols + 2u * g]];
+        s1 = lut[abs_bytes[(ulong)ord * cols + 2u * g + 1u]];
+      } else {
+        s0 = lut[base + (nb & 15u)];
+        s1 = lut[base + (nb >> 4)];
+      }
+#pragma unroll
+      for (uint t = 0; t < 2; t++) {
+        const int8 b = t ? dec16(wv.z, wv.w) : dec16(wv.x, wv.y);
+        const uint kk = g * 32u + t * 16u + lane;
+#pragma unroll
+        for (uint q = 0; q < 4; q++) {
+          if (q < nt) {
+            short8 a;
+#pragma unroll
+            for (uint r = 0; r < 8; r++) a[r] = (q * 8u + r < nr) ? (short)x[xo[q * 8u + r] + kk] : (short)0;
+            const float8 p = intel_sub_group_f16_f16_matrix_mad_k16(a, b, (float8)(0.0f));
+            acc[q] = fma(p, (float8)(t ? s1 : s0), acc[q]);
+          }
+        }
+      }
+    }
+#pragma unroll
+    for (uint q = 0; q < 4; q++)
+#pragma unroll
+      for (uint r = 0; r < 8; r++) {
+        const uint row = q * 8u + r;
+        if (row < nr) out[(ulong)(ob + r0 + row) * n + cb * 16u + lane] = acc[q][r] * gs;
+      }
+  }
+}
