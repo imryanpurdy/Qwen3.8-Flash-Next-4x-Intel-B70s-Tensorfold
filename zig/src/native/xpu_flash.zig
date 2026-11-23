@@ -108,6 +108,25 @@ fn gib(v: ?f64, default: f64) u64 {
     return if (g > 0) std.math.lossyCast(u64, g * (1 << 30)) else 0;
 }
 
+/// /proc/meminfo's MemAvailable, bytes.
+fn memAvailable() !u64 {
+    const fd = std.c.open("/proc/meminfo", .{});
+    if (fd < 0) return error.NoMeminfo;
+    defer _ = std.c.close(fd);
+    var buf: [4096]u8 = undefined;
+    const n = std.c.read(fd, &buf, buf.len);
+    if (n <= 0) return error.NoMeminfo;
+    var it = std.mem.splitScalar(u8, buf[0..@intCast(n)], '\n');
+    while (it.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "MemAvailable:")) continue;
+        var f = std.mem.tokenizeAny(u8, line["MemAvailable:".len..], " \tkB");
+        const kb = std.fmt.parseInt(u64, f.next() orelse return error.BadMeminfo, 10) catch return error.BadMeminfo;
+        if (kb == 0) return error.BadMeminfo;
+        return kb * 1024;
+    }
+    return error.BadMeminfo;
+}
+
 /// A request is admitted when its prompt's pages are free in the KV pool or can be made free by spilling running
 /// streams to the host tier within its budget (Lanes.admits).
 fn poolFits(ctx: *anyopaque, prompt: u32, _: u32) bool {
@@ -182,12 +201,30 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     h.cache = null;
     h.back = .{ .gpa = gpa, .runner = runner, .drafter = null, .pick = pickCtx, .pick_ctx = gpa_box, .slots = slots };
     h.back.ledger = @import("xpu_qwen27").snap_host.Ledger.init(host_budget);
-    if (std.c.getenv("TF_FLASH_SPILL_GIB")) |v| {
-        const g = std.fmt.parseFloat(f64, std.mem.span(v)) catch {
-            problem.* = try std.fmt.allocPrint(a, "TF_FLASH_SPILL_GIB is not a number: {s}", .{std.mem.span(v)});
+    h.back.steps = if (std.c.getenv("TF_FLASH_STEPS")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+    {
+        // pinned host for spills: what the box has available less the host prompt-cache tier and a 20 GiB floor
+        // (health.sh fails under 12 GiB; the CPU reference and the page cache need room). Fails closed: an
+        // unreadable MemAvailable, or room for less than one 64K stream, refuses the start.
+        const avail = memAvailable() catch |err| {
+            std.log.err("flash-next-xpu: CANNOT READ MemAvailable ({s}): refusing to start; the spill budget needs it", .{@errorName(err)});
+            problem.* = try std.fmt.allocPrint(a, "the XPU engine could not read the host's available memory ({s}), which its spill budget needs", .{@errorName(err)});
             return null;
         };
-        h.back.spill_budget = std.math.lossyCast(u64, g * (1 << 30));
+        var spill = avail -| host_budget -| (20 << 30);
+        if (std.c.getenv("TF_FLASH_SPILL_GIB")) |v| {
+            const g = std.fmt.parseFloat(f64, std.mem.span(v)) catch {
+                problem.* = try std.fmt.allocPrint(a, "TF_FLASH_SPILL_GIB is not a number: {s}", .{std.mem.span(v)});
+                return null;
+            };
+            spill = @min(spill, std.math.lossyCast(u64, g * (1 << 30)));
+        }
+        const one = @as(u64, runner.poolStreamPages(65536)) * fq.pool.PAGE * 4;
+        if (spill < one) {
+            problem.* = try std.fmt.allocPrint(a, "the host has {d:.1} GiB available: after the {d:.1} GiB prompt-cache tier and a 20 GiB floor, less than one 64K stream ({d:.1} GiB) is left to spill to", .{ @as(f64, @floatFromInt(avail)) / (1 << 30), @as(f64, @floatFromInt(host_budget)) / (1 << 30), @as(f64, @floatFromInt(one)) / (1 << 30) });
+            return null;
+        }
+        h.back.spill_budget = spill;
     }
     std.log.info("flash-next-xpu: KV spills to pinned host up to {d:.1} GiB (four cards)", .{@as(f64, @floatFromInt(h.back.spill_budget)) / (1 << 30)});
     if (runner.hasHead()) {

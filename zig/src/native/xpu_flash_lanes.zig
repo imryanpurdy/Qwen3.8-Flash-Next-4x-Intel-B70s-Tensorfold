@@ -77,6 +77,8 @@ pub const Lanes = struct {
     dead: [xq.MAX_SLOTS]bool = @splat(false), // the mapper never let go of it: never handed out again (fail closed)
     /// Pinned host the spills may hold, bytes over all four cards (--kv-spill-gib; TF_FLASH_SPILL_GIB).
     spill_budget: u64 = 40 << 30,
+    /// Prompts in steps between decode rounds (prefillStepFn); TF_FLASH_STEPS=0: whole prompts, as before.
+    steps: bool = true,
 
     pub const max_slots = xq.MAX_SLOTS;
     pub const tap_row = TAP_ROW;
@@ -94,7 +96,9 @@ pub const Lanes = struct {
     }
 
     pub fn backend(b: *Lanes) be.Backend {
-        return .{ .ptr = b, .vtable = &.{ .prefill = prefillFn, .prefill_step = prefillStepFn, .prefill_features = prefillFeaturesFn, .features = featuresFn, .first = firstFn, .first_masked = firstMaskedFn, .queue = queueFn, .read = readFn, .verify = verifyFn, .keep = keepFn, .draft = draftFn, .release = releaseFn } };
+        const stepped = comptime &be.Backend.VTable{ .prefill = prefillFn, .prefill_step = prefillStepFn, .prefill_features = prefillFeaturesFn, .features = featuresFn, .first = firstFn, .first_masked = firstMaskedFn, .queue = queueFn, .read = readFn, .verify = verifyFn, .keep = keepFn, .draft = draftFn, .release = releaseFn };
+        const whole = comptime &be.Backend.VTable{ .prefill = prefillFn, .prefill_features = prefillFeaturesFn, .features = featuresFn, .first = firstFn, .first_masked = firstMaskedFn, .queue = queueFn, .read = readFn, .verify = verifyFn, .keep = keepFn, .draft = draftFn, .release = releaseFn };
+        return .{ .ptr = b, .vtable = if (b.steps) stepped else whole };
     }
 
     /// What the round loop reads: chains of up to 16 rows, all streams' windows in one shared forward, DFlash2 drafts
@@ -704,7 +708,7 @@ pub const Lanes = struct {
             // running: its next 256 tokens; spilling (marked or copying out) or coming back: every page it holds
             // or is taking, plus that
             if (!b.spilled[i]) used += b.needPages(@intCast(i)) else switch (p.state(i)) {
-                .out_req, .out_working, .in_req, .in_working, .in_done => used += @max(p.spill_pages[i], b.needPages(@intCast(i))),
+                .out_req, .out_working, .in_req, .in_working, .in_done, .failed, .lost => used += @max(p.spill_pages[i], b.needPages(@intCast(i))),
                 .none => used += b.needPages(@intCast(i)), // marked, not handed over yet: still mapped
                 .out => {},
             }
@@ -752,6 +756,20 @@ pub const Lanes = struct {
                 },
                 .out => if (oldest == null or b.spill_seq[i] < b.spill_seq[oldest.?]) {
                     oldest = i;
+                },
+                .failed => { // refused before any page left: it runs on where it is
+                    p.acknowledge(i);
+                    b.spilled[i] = false;
+                    b.resumed_at[i] = b.vrounds;
+                    if (b.owners[i]) |s| s.paused = false;
+                    std.log.warn("flash: slot {d}'s spill was refused: it stays on the cards", .{i});
+                },
+                .lost => if (b.owners[i]) |s| { // pages gone: it cannot go on; it ends with an error, released next sweep
+                    s.paused = false;
+                    s.finished = true;
+                    s.reason = .@"error";
+                    s.problem = "the KV pool lost this stream's caches while moving them to or from host memory";
+                    std.log.err("flash: slot {d}'s caches were lost in a spill: its request ends with an error", .{i});
                 },
                 else => {},
             }
@@ -876,6 +894,10 @@ pub const Lanes = struct {
                 },
                 .in_done => {
                     p.resumed(slot);
+                    break;
+                },
+                .failed, .lost => {
+                    p.acknowledge(slot);
                     break;
                 },
                 .out_req, .in_req => if (p.cancel(slot)) continue,

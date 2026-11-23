@@ -60,7 +60,9 @@ fn nowNs() u64 {
 /// A slot's spill state. The decode thread moves none -> out_req, out -> in_req, and cancels out_req -> none or
 /// in_req -> out (cmpxchg); the mapper takes out_req -> out_working -> out and in_req -> in_working -> in_done (cmpxchg
 /// first, so a pending request is cancelled or worked on, never both).
-pub const Spill = enum(u8) { none, out_req, out_working, out, in_req, in_working, in_done };
+/// failed: a spill refused before any page left (the stream runs on, its pages as they were); lost: a spill or
+/// resume broke after pages moved (the stream cannot continue and ends with an error). Neither is ever left silent.
+pub const Spill = enum(u8) { none, out_req, out_working, out, in_req, in_working, in_done, failed, lost };
 
 pub const Pool = struct {
     devs: [R]*dv.Dev,
@@ -235,11 +237,18 @@ pub const Pool = struct {
     fn step(p: *Pool) !bool {
         for (0..p.nslots) |sl| switch (@atomicLoad(Spill, &p.spill[sl], .seq_cst)) {
             .out_req => if (@cmpxchgStrong(Spill, &p.spill[sl], .out_req, .out_working, .seq_cst, .seq_cst) == null) {
-                try p.spillOut(sl);
+                p.spillOut(sl);
                 return true;
             },
             .in_req => if (@cmpxchgStrong(Spill, &p.spill[sl], .in_req, .in_working, .seq_cst, .seq_cst) == null) {
-                if (try p.resumeIn(sl)) return true;
+                const ok = p.resumeIn(sl) catch |e| blk: {
+                    std.log.err("kv pool: slot {d}'s resume failed ({s}): the stream is lost", .{ sl, @errorName(e) });
+                    p.freeHost(sl);
+                    @atomicStore(usize, &p.extent[sl], p.listExtent(sl), .seq_cst);
+                    @atomicStore(Spill, &p.spill[sl], .lost, .seq_cst);
+                    break :blk true;
+                };
+                if (ok) return true;
                 @atomicStore(Spill, &p.spill[sl], .in_req, .seq_cst); // no room yet: nothing done, pending again
             },
             else => {},
@@ -363,6 +372,12 @@ pub const Pool = struct {
         if (@atomicLoad(Spill, &p.spill[sl], .seq_cst) == .in_done) @atomicStore(Spill, &p.spill[sl], .none, .seq_cst);
     }
 
+    /// The decode thread: a failed or lost slot acknowledged (its stream unpaused, or ended): back to none.
+    pub fn acknowledge(p: *Pool, sl: usize) void {
+        const st = @atomicLoad(Spill, &p.spill[sl], .seq_cst);
+        if (st == .failed or st == .lost) @atomicStore(Spill, &p.spill[sl], .none, .seq_cst);
+    }
+
     /// The decode thread: a spilled stream ended while out (or its pending resume was cancelled to out): its host
     /// copy freed (the mapper is not touching it).
     pub fn dropSpilled(p: *Pool, sl: usize) void {
@@ -393,7 +408,24 @@ pub const Pool = struct {
         p.host[sl] = @splat(null);
     }
 
-    fn spillOut(p: *Pool, sl: usize) !void {
+    /// spillOutPages, with its failures turned into states: refused (failed) while every page is still in place,
+    /// lost once any page has gone.
+    fn spillOut(p: *Pool, sl: usize) void {
+        var unmapping = false;
+        p.spillOutPages(sl, &unmapping) catch |e| {
+            p.freeHost(sl);
+            if (unmapping) {
+                std.log.err("kv pool: slot {d}'s spill broke while unmapping ({s}): the stream is lost", .{ sl, @errorName(e) });
+                @atomicStore(usize, &p.extent[sl], p.listExtent(sl), .seq_cst);
+                @atomicStore(Spill, &p.spill[sl], .lost, .seq_cst);
+            } else {
+                std.log.err("kv pool: slot {d}'s spill refused ({s}): it stays on the cards", .{ sl, @errorName(e) });
+                @atomicStore(Spill, &p.spill[sl], .failed, .seq_cst);
+            }
+        };
+    }
+
+    fn spillOutPages(p: *Pool, sl: usize, unmapping: *bool) !void {
         const t0 = nowNs();
         var n: usize = 0;
         for (0..p.nlayers) |pl| for (0..KINDS) |k| {
@@ -402,9 +434,11 @@ pub const Pool = struct {
         };
         p.spill_pages[sl] = n;
         if (n > 0) for (0..R) |r| {
+            p.host[sl][r] = try p.hostAlloc(r, n * PAGE); // every card's buffer before any copy
+        };
+        if (n > 0) for (0..R) |r| {
             const d = p.devs[r];
-            const h = try p.hostAlloc(r, n * PAGE);
-            p.host[sl][r] = h;
+            const h = p.host[sl][r].?;
             var at: usize = 0;
             for (0..p.nlayers) |pl| for (0..KINDS) |k| {
                 const m = p.held[sl][pl][k];
@@ -413,6 +447,7 @@ pub const Pool = struct {
             };
         };
         for (0..R) |r| try ze.check(p.devs[r].g.api.zeCommandListHostSynchronize(p.lists[r], std.math.maxInt(u64)));
+        unmapping.* = true; // from here a failure has lost pages
         @atomicStore(usize, &p.extent[sl], 0, .seq_cst);
         for (0..p.nlayers) |pl| for (0..KINDS) |k| {
             for (0..R) |r| {
