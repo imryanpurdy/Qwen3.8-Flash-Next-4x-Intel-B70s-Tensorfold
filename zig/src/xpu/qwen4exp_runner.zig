@@ -231,6 +231,15 @@ pub const Runner = struct {
     pub fn poolRoom(r: *const Runner) usize {
         return if (r.gen4) |g4| g4.poolRoom() else 0;
     }
+    /// The pool itself, for the lane engine's spill policy (its decode-thread calls: spillRequest, resumeRequest,
+    /// state, resumed, dropSpilled).
+    pub fn kvPool(r: *Runner) ?*pool.Pool {
+        return if (r.gen4) |g4| &g4.pool else null;
+    }
+    /// Every card drained (a spill's hand-off: the victim's last kernels are done).
+    pub fn syncAll(r: *Runner) !void {
+        if (r.gen4) |g4| for (0..4) |k| try g4.dev(k).sync();
+    }
     pub fn poolStreamPages(r: *const Runner, tokens: usize) usize {
         return if (r.gen4) |g4| g4.poolStreamPages(tokens) else 0;
     }
@@ -351,7 +360,7 @@ pub const Runner = struct {
         return g4.head != null;
     }
 
-    fn posOf(r: *const Runner, slot: u32) u32 {
+    pub fn posOf(r: *const Runner, slot: u32) u32 {
         return if (slot == r.slot) r.pos else r.seqs[slot].pos;
     }
 

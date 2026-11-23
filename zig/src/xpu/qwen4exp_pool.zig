@@ -184,7 +184,7 @@ pub const Pool = struct {
         while (true) {
             const e = @atomicLoad(usize, &p.extent[sl], .seq_cst);
             if (e >= tokens) return;
-            if (e != last) {
+            if (e != last or p.busy()) { // a spill or resume in progress is progress (it frees or fills pages)
                 last = e;
                 since = nowNs();
             } else if (nowNs() - since > 2 * std.time.ns_per_s) return if (@atomicLoad(bool, &p.starved, .seq_cst)) error.PoolFull else error.PoolStalled;
@@ -338,6 +338,15 @@ pub const Pool = struct {
     /// The decode thread: a spilled slot comes back (pages mapped, rows copied in, its need as it left).
     pub fn resumeRequest(p: *Pool, sl: usize) void {
         if (@atomicLoad(Spill, &p.spill[sl], .seq_cst) == .out) @atomicStore(Spill, &p.spill[sl], .in_req, .seq_cst);
+    }
+
+    /// A spill or resume is pending or running.
+    pub fn busy(p: *const Pool) bool {
+        for (0..p.nslots) |sl| switch (@atomicLoad(Spill, &p.spill[sl], .seq_cst)) {
+            .out_req => return true, // a copy-out always ends with pages freed; a resume may wait for room
+            else => {},
+        };
+        return false;
     }
 
     pub fn state(p: *const Pool, sl: usize) Spill {

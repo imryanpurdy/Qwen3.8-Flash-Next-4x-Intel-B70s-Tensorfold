@@ -65,6 +65,16 @@ pub const Lanes = struct {
     tn: [17]u64 = @splat(0),
     tlast: f64 = 0,
     trounds: u64 = 0,
+    // the KV pool's spills (notes/flash-pool-design.md §3): a stream paused by the pool is spilled to host and back
+    spill_mark: [xq.MAX_SLOTS]bool = @splat(false), // paused this round: handed to the mapper at the next verify
+    spilled: [xq.MAX_SLOTS]bool = @splat(false), // paused by the pool (marked, out, or coming back)
+    spill_seq: [xq.MAX_SLOTS]u64 = @splat(0), // spill order (resumes oldest first)
+    resumed_at: [xq.MAX_SLOTS]u64 = @splat(0), // the verify round it came back (not a victim for 32 rounds)
+    admitted: [xq.MAX_SLOTS]u64 = @splat(0), // admission order (the youngest goes first among equals)
+    seq: u64 = 0,
+    vrounds: u64 = 0,
+    /// Pinned host the spills may hold, bytes over all four cards (--kv-spill-gib; TF_FLASH_SPILL_GIB).
+    spill_budget: u64 = 40 << 30,
 
     pub const max_slots = xq.MAX_SLOTS;
     pub const tap_row = TAP_ROW;
@@ -298,6 +308,7 @@ pub const Lanes = struct {
     /// `s`'s slot standing at `at` prompt tokens, copied (its DFlash2 context too).
     pub fn keepSave(b: *Lanes, s: *const lanes.Stream, at: u32) !*Kept {
         const slot = b.slotOf(s) orelse return error.UnknownStream;
+        if (b.spilled[slot]) return error.StreamSpilled; // its pages are on the host tier: no state to copy (fail closed)
         const k = try b.gpa.create(Kept);
         errdefer b.gpa.destroy(k);
         k.* = .{ .snap = try b.runner.saveSlot(slot, at) };
@@ -426,6 +437,9 @@ pub const Lanes = struct {
             b.owners[slot] = null;
             b.runner.poolRelease(slot);
         }
+        b.seq += 1;
+        b.admitted[slot] = b.seq;
+        b.poolPressure(.{ .slot = slot, .pages = b.runner.poolStreamPages(@min(s.prompt().len + xq.pool.SLACK + 256, b.runner.context)) });
         try b.prefillSlot(s, slot);
     }
 
@@ -510,6 +524,7 @@ pub const Lanes = struct {
         const b = self(ptr);
         if (windows.len == 0 or windows.len > 16 or windows.len != out.len) return error.BadWindows;
         try b.settle();
+        try b.poolBetween();
         var wins: [16]xq.Runner.Win = undefined;
         var total: usize = 0;
         for (windows, 0..) |w, i| {
@@ -593,6 +608,121 @@ pub const Lanes = struct {
             @memcpy(o.drafts[0..n], b.ids[b.wfirst[i] + 1 ..][0..n]);
         }
         b.count = windows.len;
+        b.vrounds += 1;
+        b.poolPressure(null);
+    }
+
+    // ------------------------------------------------------------------ the KV pool's spills
+
+    /// Pages a card slot `slot`'s stream needs for its next 256 tokens.
+    fn needPages(b: *const Lanes, slot: u32) usize {
+        return b.runner.poolStreamPages(@min(b.runner.posOf(slot) + 256 + xq.pool.SLACK, b.runner.context));
+    }
+
+    /// Pages the running streams need soon plus the pages spills in flight still hold, against the capacity.
+    fn poolShort(b: *const Lanes, extra: usize) bool {
+        const p = b.runner.kvPool() orelse return false;
+        var used: usize = extra;
+        for (0..b.slots) |i| {
+            if (b.owners[i] == null) continue;
+            if (!b.spilled[i]) used += b.needPages(@intCast(i)) else if (p.state(i) == .out_req or b.spill_mark[i]) used += p.spill_pages[i] + b.needPages(@intCast(i));
+        }
+        return used > p.capacity;
+    }
+
+    fn spillBytes(b: *const Lanes) u64 {
+        const p = b.runner.kvPool() orelse return 0;
+        var n: u64 = 0;
+        for (0..b.slots) |i| if (b.spilled[i]) {
+            n += @as(u64, b.needPages(@intCast(i))) * xq.pool.PAGE * 4;
+        };
+        _ = p;
+        return n;
+    }
+
+    /// Between rounds (verify's start, after settle): last round's victims to the mapper once the cards are done
+    /// with them; streams the mapper brought back run again; the oldest spilled stream asked back if it fits.
+    fn poolBetween(b: *Lanes) !void {
+        const p = b.runner.kvPool() orelse return;
+        var marked = false;
+        for (0..b.slots) |i| marked = marked or b.spill_mark[i];
+        if (marked) {
+            try b.runner.syncAll();
+            for (0..b.slots) |i| if (b.spill_mark[i]) {
+                b.spill_mark[i] = false;
+                p.spillRequest(i);
+            };
+        }
+        var oldest: ?usize = null;
+        for (0..b.slots) |i| {
+            if (!b.spilled[i]) continue;
+            switch (p.state(i)) {
+                .in_done => {
+                    p.resumed(i);
+                    b.spilled[i] = false;
+                    b.resumed_at[i] = b.vrounds;
+                    if (b.owners[i]) |s| s.paused = false;
+                    std.log.info("flash: slot {d} back from the host tier at {d} tokens", .{ i, b.runner.posOf(@intCast(i)) });
+                },
+                .out => if (oldest == null or b.spill_seq[i] < b.spill_seq[oldest.?]) {
+                    oldest = i;
+                },
+                else => {},
+            }
+        }
+        // one resume at a time, with 64 pages of margin over everything the running streams need soon
+        if (oldest) |i| {
+            var busy = false;
+            for (0..b.slots) |j| busy = busy or (b.spilled[j] and p.state(j) == .in_req);
+            if (!busy and !b.poolShort(p.spill_pages[i] + 64)) p.resumeRequest(i);
+        }
+    }
+
+    /// The decode thread guarantees the next rounds' need: while it would not fit, the coldest running stream is
+    /// paused and marked (spilled at the next verify, or at once when `now`: between rounds, before a prompt).
+    /// `extra`: pages a prompt about to start needs. Never the last running stream, never `keep`.
+    fn poolPressure(b: *Lanes, starting: ?struct { slot: u32, pages: usize }) void {
+        const p = b.runner.kvPool() orelse return;
+        const extra: usize = if (starting) |st| st.pages else 0;
+        while (b.poolShort(extra)) {
+            var running: usize = 0;
+            for (0..b.slots) |i| running += @intFromBool(b.owners[i] != null and !b.spilled[i]);
+            if (running <= 1 and starting == null) return;
+            const v = b.victim(if (starting) |st| st.slot else null) orelse return;
+            if (b.spillBytes() + @as(u64, b.needPages(@intCast(v))) * xq.pool.PAGE * 4 > b.spill_budget) {
+                std.log.warn("flash: the KV pool is short and the host spill budget ({d} GiB) is full: streams wait for pages", .{b.spill_budget >> 30});
+                return;
+            }
+            const s = b.owners[v].?;
+            s.paused = true;
+            b.spilled[v] = true;
+            b.seq += 1;
+            b.spill_seq[v] = b.seq;
+            if (starting != null) {
+                // between rounds already: the cards finish its last kernels, then the mapper takes it
+                b.runner.syncAll() catch |e| std.log.err("flash: spill sync: {s}", .{@errorName(e)});
+                p.spillRequest(v);
+            } else b.spill_mark[v] = true;
+            std.log.info("flash: the KV pool is short: slot {d} ({d} tokens) goes to the host tier", .{ v, b.runner.posOf(@intCast(v)) });
+        }
+    }
+
+    /// The coldest running stream: least recently served, then youngest; one back within 32 rounds only if no
+    /// other. Null: none (all paused, or only `keep`).
+    fn victim(b: *const Lanes, keep: ?u32) ?usize {
+        var best: ?usize = null;
+        var best_key: [3]u64 = undefined;
+        for (0..b.slots) |i| {
+            const s = b.owners[i] orelse continue;
+            if (b.spilled[i] or (keep != null and keep.? == i)) continue;
+            const recent: u64 = @intFromBool(b.resumed_at[i] != 0 and b.vrounds - b.resumed_at[i] < 32);
+            const key = [3]u64{ recent, s.served orelse 0, std.math.maxInt(u64) - b.admitted[i] };
+            if (best == null or std.mem.order(u64, &key, &best_key) == .lt) {
+                best = i;
+                best_key = key;
+            }
+        }
+        return best;
     }
 
     /// Each window keeps a root path (a prefix of its chain, or a path down its tree).
@@ -633,14 +763,38 @@ pub const Lanes = struct {
         const b = self(ptr);
         b.settle() catch {};
         const slot = b.slotOf(s) orelse return;
+        b.unspill(slot);
         b.owners[slot] = null;
         b.runner.poolRelease(slot);
+    }
+
+    /// A stream that ends while spilled: wait (bounded) for the mapper to finish with it, then drop its host copy.
+    fn unspill(b: *Lanes, slot: u32) void {
+        if (!b.spilled[slot]) return;
+        const p = b.runner.kvPool() orelse return;
+        if (b.spill_mark[slot]) { // never handed over: its pages are still mapped
+            b.spill_mark[slot] = false;
+        } else {
+            var waited: usize = 0;
+            while ((p.state(slot) == .out_req or p.state(slot) == .in_req) and waited < 60_000) : (waited += 1) {
+                var ts: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+                _ = std.c.nanosleep(&ts, null);
+            }
+            switch (p.state(slot)) {
+                .out => p.dropSpilled(slot),
+                .in_done => p.resumed(slot),
+                .none => {},
+                else => std.log.err("flash: slot {d} ended mid-spill and the mapper did not finish in 60 s", .{slot}),
+            }
+        }
+        b.spilled[slot] = false;
     }
 
     /// A stream the lone driver ended: out of its slot, and out of Drafted's streams if it came from the lanes.
     fn forget(b: *Lanes, s: *lanes.Stream) void {
         if (b.wrap) |w| return w.backend().release(s); // its release reaches releaseFn
         if (b.slotOf(s)) |slot| {
+            b.unspill(slot);
             b.owners[slot] = null;
             b.runner.poolRelease(slot);
         }
