@@ -983,7 +983,9 @@ fn moeCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
     const gm = expView(g, r, li, 0);
     const um = expView(g, r, li, 1);
     const dm_ = expView(g, r, li, 2);
-    const ek = if (rows == 1) tp.kern1[r] else if (dv.tile_on and !g.batched and rows > 16) cd.kxp else tp.kern[r];
+    // (fn_expert_kxp for prompt chunks measured 2.4x slower than fn_expert_gemm: activations loaded a row and a k at
+    // a time, no SLM staging; kept unused)
+    const ek = if (rows == 1) tp.kern1[r] else tp.kern[r];
     // decode rows (one alone, or a batch of streams' one-row windows) take the K split: fn_expert_ks keeps
     // each (item, row) sum the same at any row count, so a stream's bits don't depend on its batch
     const ks = g.exp_ks and (rows == 1 or g.batched);
