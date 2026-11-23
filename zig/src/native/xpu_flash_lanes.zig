@@ -59,6 +59,12 @@ pub const Lanes = struct {
     closing: bool = false, // the lane host is closing: offer() frees instead of demoting
     timed: usize = 0,
     head_ms: f64 = 1.5, // one chained MTP head pass (timed by measure())
+    // TF_FLASH_TIMING: a shared round's time inside verify and between verifies (the lane core, keep, draft), by rows
+    tv: [17]f64 = @splat(0),
+    tg: [17]f64 = @splat(0),
+    tn: [17]u64 = @splat(0),
+    tlast: f64 = 0,
+    trounds: u64 = 0,
 
     pub const max_slots = xq.MAX_SLOTS;
     pub const tap_row = TAP_ROW;
@@ -523,7 +529,19 @@ pub const Lanes = struct {
         r.want_logits = false;
         for (windows) |w| r.want_logits = r.want_logits or w.stream.sampling != null or w.masks.len > 0;
         defer r.want_logits = true;
+        const t0 = xq.now();
         try r.verifyMulti(wins[0..windows.len]);
+        if (r.timing) {
+            const t1 = xq.now();
+            const k = @min(total, 16);
+            b.tv[k] += t1 - t0;
+            if (b.tlast > 0 and t0 - b.tlast < 1.0) b.tg[k] += t0 - b.tlast;
+            b.tn[k] += 1;
+            b.tlast = t1;
+            b.trounds += 1;
+            if (b.trounds % 512 == 0) for (1..17) |n| if (b.tn[n] > 0)
+                std.log.info("flash: rounds of {d} rows: {d}, verify {d:.2} ms, between {d:.2} ms", .{ n, b.tn[n], b.tv[n] * 1e3 / @as(f64, @floatFromInt(b.tn[n])), b.tg[n] * 1e3 / @as(f64, @floatFromInt(b.tn[n])) });
+        }
         b.tapped = windows.len;
         // structured greedy rows: their tokens among their grammars' on the device, all in one pass
         var nm: usize = 0;

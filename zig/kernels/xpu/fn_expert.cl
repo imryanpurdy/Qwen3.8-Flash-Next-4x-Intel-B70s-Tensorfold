@@ -574,26 +574,37 @@ kernel void NAME(__global const ushort *x, uint x_stride, __global const uint *m
       __global const ushort *xr[8]; \
 _Pragma("unroll") \
       for (uint r = 0; r < 8; r++) xr[r] = x + (ulong)members[first + r0 + min(r, nr - 1u)] * x_stride; \
-      for (uint g = gbeg; g < gend; g++) { \
-        const __global uchar *tp = wp + (ulong)g * 272u; \
-        const uint4 wv = vload4(0, (__global const uint *)(tp + lane * 16u)); \
-        const uchar nb = intel_sub_group_block_read_uc((__global uchar *)(tp + 256u)); \
-        float s0, s1; \
-        if (base == ABS_BASE) { \
-          s0 = lut[abs_bytes[(ulong)ord * cols + 2u * g]]; \
-          s1 = lut[abs_bytes[(ulong)ord * cols + 2u * g + 1u]]; \
-        } else { \
-          s0 = lut[base + (nb & 15u)]; \
-          s1 = lut[base + (nb >> 4)]; \
+      for (uint g0 = gbeg; g0 < gend; g0 += 4u) { \
+        uint4 wv[4]; \
+        uchar nb[4]; \
+_Pragma("unroll") \
+        for (uint q = 0; q < 4; q++) { \
+          const __global uchar *tp = wp + (ulong)min(g0 + q, gend - 1u) * 272u; \
+          wv[q] = vload4(0, (__global const uint *)(tp + lane * 16u)); \
+          nb[q] = intel_sub_group_block_read_uc((__global uchar *)(tp + 256u)); \
         } \
 _Pragma("unroll") \
-        for (uint t = 0; t < 2; t++) { \
-          const int8 b = t ? dec16(wv.z, wv.w) : dec16(wv.x, wv.y); \
-          short8 a; \
+        for (uint q = 0; q < 4; q++) { \
+          const uint g = g0 + q; \
+          if (g < gend) { \
+            float s0, s1; \
+            if (base == ABS_BASE) { \
+              s0 = lut[abs_bytes[(ulong)ord * cols + 2u * g]]; \
+              s1 = lut[abs_bytes[(ulong)ord * cols + 2u * g + 1u]]; \
+            } else { \
+              s0 = lut[base + (nb[q] & 15u)]; \
+              s1 = lut[base + (nb[q] >> 4)]; \
+            } \
 _Pragma("unroll") \
-          for (uint r = 0; r < 8; r++) a[r] = r < nr ? (short)xr[r][g * 32u + t * 16u + lane] : (short)0; \
-          const float8 p = intel_sub_group_f16_f16_matrix_mad_k16(a, b, (float8)(0.0f)); \
-          acc = fma(p, (float8)(t ? s1 : s0), acc); \
+            for (uint t = 0; t < 2; t++) { \
+              const int8 b = t ? dec16(wv[q].z, wv[q].w) : dec16(wv[q].x, wv[q].y); \
+              short8 a; \
+_Pragma("unroll") \
+              for (uint r = 0; r < 8; r++) a[r] = r < nr ? (short)xr[r][g * 32u + t * 16u + lane] : (short)0; \
+              const float8 p = intel_sub_group_f16_f16_matrix_mad_k16(a, b, (float8)(0.0f)); \
+              acc = fma(p, (float8)(t ? s1 : s0), acc); \
+            } \
+          } \
         } \
       } \
     } \
