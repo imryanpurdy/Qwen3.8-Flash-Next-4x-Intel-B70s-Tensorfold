@@ -1282,8 +1282,18 @@ KERNEL(256) void ar_step(global const float *IN, global float *PART, float r, in
 
 // gdn_conv_commit: a batched decode step's post-window conv states (SCR, one 3 x NCONV plane a row) into
 // each row's stream (MT[8 row + 2], the conv-in pointer gdn_pre read). Grid (rows, n / 256).
+// A verify window's rows (width MT[8 row + 7] > 1) leave their stream's window alone: gdn_conv_keep moves it
+// once the kept rows are known.
 KERNEL(256) void gdn_conv_commit(global const ulong *MT, global const half *SCR, int n) {
   const int row = get_group_id(0), i = get_group_id(1) * 256 + get_local_id(0);
-  if (i >= n) return;
+  if (i >= n || MT[row * 8 + 7] != 1) return;
   ((global half *)MT[row * 8 + 2])[i] = SCR[(long)row * n + i];
+}
+
+// gdn_conv_keep: a stream's conv window after `j` kept rows of a verify window, in place: the last 3 rows of
+// [CIN (3 rows), P's first j rows] (P: the window's stashed projection, row stride `ld` halves). Grid n / 256.
+KERNEL(256) void gdn_conv_keep(global half *CIN, global const half *P, int ld, int j, int n) {
+  const int i = get_global_id(0);
+  if (i >= n) return;
+  for (int r = 0; r < 3; r++) CIN[(long)r * n + i] = (j + r < 3) ? CIN[(long)(j + r) * n + i] : P[(long)(j + r - 3) * ld + i];
 }

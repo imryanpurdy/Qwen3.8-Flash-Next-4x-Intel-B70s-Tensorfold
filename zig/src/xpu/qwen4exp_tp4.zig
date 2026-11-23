@@ -128,6 +128,10 @@ pub const Card = struct {
 pub const MAXS: usize = 8;
 
 /// One stream's state on one card; Card's s0..mt and qsa.ikc/pooled are views of the selected slot's.
+/// One stream's rows of a batched forward: `width` consecutive rows from batch row `first` (width > 1: a verify
+/// window, its stream's GDN state, conv and PLE windows untouched until keepWindows), the PLE history before them.
+const WinRec = struct { slot: usize, first: usize, width: usize, hist: [2]u32 };
+
 const SlotSt = struct {
     s0: [NLY]?*anyopaque = @splat(null),
     cin: [NLY]?*anyopaque = @splat(null),
@@ -177,7 +181,14 @@ pub const Gen4 = struct {
     split_gu: bool = false, // Q4_EXP_SPLIT: gate and up as two launches (the A/B for fn_expert_gemv1_gu)
     unfused_moe: bool = false, // Q4_MOE_UNFUSED: partial and fold as two kernels (the A/B)
     exp_ks: bool = true, // decode experts with K split (fn_expert_ks), the default since the CPU-reference gate
-    batched: bool = false, // bodyB is running a forwardMulti batch (one-row windows: decode rows)
+    batched: bool = false, // bodyB is running a forwardMulti batch (decode rows and verify windows)
+    gstash: [R]?*anyopaque = @splat(null), // batched steps: each GDN layer's projection and q/k/v/g/beta rows (a window's keep replays them)
+    spare: [R]?*anyopaque = @splat(null), // a verify window's end GDN state: written, never read (the keep replays the kept rows)
+    kconvkeep: [R]ze.H = @splat(null),
+    tailbak: [MAXS]?*anyopaque = @splat(null), // card 0: a window slot's PLE window as the verify found it
+    wins: [MAXS]WinRec = undefined, // the last forwardMulti's windows (keepWindows)
+    nwins: usize = 0,
+    win_ids: [MAXS]i32 = undefined,
 
     pub fn dev(g: *Gen4, r: usize) *dv.Dev {
         return &g.tp.devs[r];
@@ -260,6 +271,7 @@ pub const Gen4 = struct {
                 try g.dev(0).copyIn(t, z);
                 g.tails[sl][k] = t;
             };
+            for (0..nslots) |sl| g.tailbak[sl] = try g.dev(0).alloc(pleref.NT * WIDE * 2);
         }
         for (0..R) |r| {
             g.queues[r] = try g.dev(r).g.queue(0);
@@ -267,6 +279,14 @@ pub const Gen4 = struct {
             g.mtab[r] = try d.alloc(NLY * MAXS * 8 * 8);
             g.convscr[r] = try d.alloc(MAXS * 3 * NCONV_L * 2);
             g.kcommit[r] = try d.kernel(try d.module(img.hc[0..]), "gdn_conv_commit", 256);
+            g.kconvkeep[r] = try d.kernel(try d.module(img.hc[0..]), "gdn_conv_keep", 256);
+            g.spare[r] = try d.alloc(GV_L * 128 * 128 * 4);
+            {
+                const z = try gpa.alloc(u8, NLY * STASH_L);
+                defer gpa.free(z);
+                @memset(z, 0);
+                g.gstash[r] = try d.upload(z);
+            }
             for (1..nslots) |sl| try allocSlot(g, r, sl);
         }
         for (1..nslots) |sl| {
@@ -1197,11 +1217,28 @@ pub const Row = struct { slot: usize, id: i32, pos: usize };
 /// family at B <= 8), so a stream's tokens don't depend on who it shares the step with.
 pub fn forwardMulti(g: *Gen4, rows: []const Row, out: []f32) !void {
     const B = rows.len;
-    if (B == 0 or B > MAXS or B > g.nslots) return error.TooManyRows;
+    if (B == 0 or B > MAXS) return error.TooManyRows;
+    if (g.nwins != 0) return error.WindowsNotKept;
+    g.nwins = 0;
     for (rows, 0..) |row, i| {
         if (row.slot >= g.nslots or row.pos + 1 > l1.ctx_len) return error.ContextFull;
-        for (rows[0..i]) |o| if (o.slot == row.slot) return error.SlotTwice;
+        // a slot's rows are one window: consecutive rows at consecutive positions
+        const cont = i > 0 and rows[i - 1].slot == row.slot;
+        if (cont and row.pos != rows[i - 1].pos + 1) return error.BadWindow;
+        if (!cont) for (rows[0..i]) |o| if (o.slot == row.slot) return error.SlotTwice;
     }
+    var wf: [MAXS]usize = undefined;
+    var ww: [MAXS]usize = undefined;
+    winShape(rows, &wf, &ww);
+    var nw: usize = 0;
+    for (rows, 0..) |row, b| {
+        g.win_ids[b] = row.id;
+        if (wf[b] != b) continue;
+        g.wins[nw] = .{ .slot = row.slot, .first = b, .width = ww[b], .hist = if (row.slot == g.active) g.hist else g.hists[row.slot] };
+        nw += 1;
+    }
+    var any_win = false;
+    for (g.wins[0..nw]) |w| any_win = any_win or w.width > 1;
     errdefer endForward(g) catch {};
     var ids: [MAXS]i32 = undefined;
     var pos: [MAXS]i32 = undefined;
@@ -1220,7 +1257,11 @@ pub fn forwardMulti(g: *Gen4, rows: []const Row, out: []f32) !void {
         g.hist = g.hists[g.active];
         if (!g.want_graph) try p.gatherHost(g.pleIdsBuf[0..B], B);
     }
-    if (g.want_graph) return replayB(g, rows, ids[0..B], pos[0..B], out);
+    if (g.want_graph) {
+        try replayB(g, rows, ids[0..B], pos[0..B], out);
+        if (any_win) g.nwins = nw;
+        return;
+    }
     // the streams' tables: [layer][row] = K, V, conv in, conv out (a scratch row), state in, state out, row, 1
     const tab = try gpa.alloc(u64, NLY * MAXS * 8);
     defer gpa.free(tab);
@@ -1233,12 +1274,61 @@ pub fn forwardMulti(g: *Gen4, rows: []const Row, out: []f32) !void {
     }
     try bodyB(g, ids[0..B], B, 0, B, rows);
     try endForward(g);
+    if (any_win) g.nwins = nw;
     const q = try gpa.alloc(f32, B * VOCAB_PER);
     defer gpa.free(q);
     for (0..R) |r| {
         try g.dev(r).read(g.cd[r].logq, std.mem.sliceAsBytes(q));
         for (0..B) |w| @memcpy(out[w * VOCAB + r * VOCAB_PER ..][0..VOCAB_PER], q[w * VOCAB_PER ..][0..VOCAB_PER]);
     }
+}
+
+/// After a forwardMulti with verify windows: window i keeps its first keep[i] rows (1..width). Each GDN layer
+/// replays the kept rows' stashed q/k/v/g/beta on the stream's state (gdn_step's window loop: the bits the
+/// window computed for those rows) and moves the conv window over them; the PLE window and n-gram history
+/// move over the kept rows. K/V and indexer rows past them are rewritten before a later row reads them.
+pub fn keepWindows(g: *Gen4, keep: []const usize) !void {
+    if (g.nwins == 0) return error.NoWindows;
+    if (keep.len != g.nwins) return error.BadKeep;
+    defer g.nwins = 0;
+    for (g.wins[0..g.nwins], keep) |w, j| if (j == 0 or j > w.width) return error.BadKeep;
+    for (0..R) |r| {
+        const d = g.dev(r);
+        for (g.wins[0..g.nwins], keep) |w, j| {
+            if (w.width == 1) continue;
+            const st = &g.st[r][w.slot];
+            for (0..NLY) |li| {
+                if (l1.isAttnLayer(li)) continue;
+                const s0 = st.s0[li] orelse return error.NotLoaded;
+                try d.launch(d.k.gdn_step, .{ .x = 16, .y = GV_L, .z = 1 }, .{
+                    dv.off(stashAt(g, r, li, ST_Q), w.first * NQK_L * 2), dv.off(stashAt(g, r, li, ST_K), w.first * NQK_L * 2),
+                    dv.off(stashAt(g, r, li, ST_V), w.first * VD_L * 2),  dv.off(stashAt(g, r, li, ST_G), w.first * GV_L * 4),
+                    dv.off(stashAt(g, r, li, ST_B), w.first * GV_L * 4),  s0,
+                    s0,                                                   g.cd[r].ga.y,
+                    @as(i32, @intCast(j)),                                @as(?*anyopaque, null),
+                    @as(?*anyopaque, null),                               @as(?*anyopaque, null),
+                    @as(?*anyopaque, null),
+                });
+                try d.launch(g.kconvkeep[r], .{ .x = NCONV_L / 256 }, .{
+                    st.cin[li] orelse return error.NotLoaded, dv.off(stashAt(g, r, li, ST_P), w.first * GDN_IN_L * 2),
+                    @as(i32, GDN_IN_L), @as(i32, @intCast(j)), @as(i32, NCONV_L),
+                });
+            }
+            if (r == 0) if (g.ple) |p| {
+                try d.launch(p.k_tail, .{ .x = @intCast(pleref.NT), .y = @intCast(WIDE / 256) }, .{
+                    g.tailbak[w.slot].?, dv.off(p.normed, w.first * WIDE * 2), g.tails[w.slot][0].?, @as(i32, @intCast(j)),
+                });
+            };
+        }
+    }
+    for (g.wins[0..g.nwins], keep) |w, j| {
+        if (w.width == 1) continue;
+        const ids = g.win_ids[w.first..][0..j];
+        const h: [2]u32 = if (j >= 2) .{ @intCast(ids[j - 2]), @intCast(ids[j - 1]) } else .{ w.hist[1], @intCast(ids[0]) };
+        g.hists[w.slot] = h;
+        if (w.slot == g.active) g.hist = h;
+    }
+    for (0..R) |r| try g.dev(r).sync();
 }
 
 /// forwardMulti through the recorded step for these slots (recorded on first use).
@@ -1303,9 +1393,41 @@ const GraphB = struct {
     last: u64,
 };
 
-/// The stream tables of `rows` on card r, [NLY][MAXS][8] u64.
+/// A GDN layer's stash on a card, MAXS rows each: the projection (GDN_IN_L halves a row), q, k, v, g, beta.
+const ST_P: usize = 0;
+const ST_Q: usize = ST_P + MAXS * GDN_IN_L * 2;
+const ST_K: usize = ST_Q + MAXS * NQK_L * 2;
+const ST_V: usize = ST_K + MAXS * NQK_L * 2;
+const ST_G: usize = ST_V + MAXS * VD_L * 2;
+const ST_B: usize = ST_G + MAXS * GV_L * 4;
+const STASH_L: usize = (ST_B + MAXS * GV_L * 4 + 255) / 256 * 256;
+
+fn stashAt(g: *Gen4, r: usize, li: usize, part: usize) *anyopaque {
+    return dv.off(g.gstash[r].?, li * STASH_L + part);
+}
+
+/// Each batch row's window: its first row and width (consecutive rows of one slot).
+fn winShape(rows: []const Row, wf: *[MAXS]usize, ww: *[MAXS]usize) void {
+    var b: usize = 0;
+    while (b < rows.len) {
+        var e = b + 1;
+        while (e < rows.len and rows[e].slot == rows[b].slot) e += 1;
+        for (b..e) |x| {
+            wf[x] = b;
+            ww[x] = e - b;
+        }
+        b = e;
+    }
+}
+
+/// The stream tables of `rows` on card r, [NLY][MAXS][8] u64. A window's rows share its conv-out plane (row
+/// `first`'s) and end-state pointer: the stream's state for a one-row window (updated in place), the spare for
+/// a verify window.
 fn fillTables(g: *Gen4, r: usize, rows: []const Row, tab: []u64) !void {
     @memset(tab, 0);
+    var wf: [MAXS]usize = undefined;
+    var ww: [MAXS]usize = undefined;
+    winShape(rows, &wf, &ww);
     for (0..NLY) |li| for (rows, 0..) |row, b| {
         const st = &g.st[r][row.slot];
         const e = tab[(li * MAXS + b) * 8 ..][0..8];
@@ -1314,12 +1436,12 @@ fn fillTables(g: *Gen4, r: usize, rows: []const Row, tab: []u64) !void {
             e[1] = @intFromPtr(st.vc[li] orelse return error.NotLoaded);
         } else {
             e[2] = @intFromPtr(st.cin[li] orelse return error.NotLoaded);
-            e[3] = @intFromPtr(dv.off(g.convscr[r].?, b * 3 * NCONV_L * 2));
+            e[3] = @intFromPtr(dv.off(g.convscr[r].?, wf[b] * 3 * NCONV_L * 2));
             e[4] = @intFromPtr(st.s0[li] orelse return error.NotLoaded);
-            e[5] = e[4];
+            e[5] = if (ww[b] > 1) @intFromPtr(g.spare[r].?) else e[4];
         }
-        e[6] = b;
-        e[7] = 1;
+        e[6] = wf[b];
+        e[7] = ww[b];
     };
 }
 
@@ -1391,9 +1513,15 @@ fn gdnMulti(g: *Gen4, r: usize, li: usize, B: usize) !void {
     const L = &g.layers[li][r];
     const w = L.dw orelse return error.NotLoaded;
     var a = cd.ga;
-    a.p = cd.pout;
+    // the layer's own stash rows (a verify window's keep replays them), not the shared scratch
+    a.p = stashAt(g, r, li, ST_P);
+    a.q = stashAt(g, r, li, ST_Q);
+    a.k = stashAt(g, r, li, ST_K);
+    a.v = stashAt(g, r, li, ST_V);
+    a.g = stashAt(g, r, li, ST_G);
+    a.beta = stashAt(g, r, li, ST_B);
     const mt = mtOf(g, r, li);
-    try dv.gemmMx(d, cd.a.mixed, L.wq orelse return error.NotLoaded, cd.pout, B, GDN_W_L, D, 2, GDN_IN_L, false);
+    try dv.gemmMx(d, cd.a.mixed, L.wq orelse return error.NotLoaded, a.p, B, GDN_W_L, D, 2, GDN_IN_L, false);
     try d.launch(d.k.gdn_pre, .{ .x = @intCast(B), .y = NCONV_L / 256 }, .{
         a.p, a.cin, a.cout, w.conv, w.alog, w.dt, a.q, a.k, a.v, a.g, a.beta,
         @as(i32, @intCast(B)), @as(?*anyopaque, null), mt,
@@ -1510,6 +1638,12 @@ fn pleLayer1B(g: *Gen4, p: *plem.Ple, rows: usize, batch: ?[]const Row) !void {
         if (p.mode != .stream) return error.BatchNeedsStreamedPle;
         var tins: [MAXS]*anyopaque = undefined;
         for (bt, 0..) |row, b| tins[b] = g.tails[row.slot][0] orelse return error.NotLoaded;
+        // a verify window's slot: its PLE window as found, for keepWindows
+        var wf: [MAXS]usize = undefined;
+        var ww: [MAXS]usize = undefined;
+        winShape(bt, &wf, &ww);
+        for (bt, 0..) |row, b| if (wf[b] == b and ww[b] > 1)
+            try ze.check(d0.g.api.zeCommandListAppendMemoryCopy(d0.list, g.tailbak[row.slot].?, tins[b], pleref.NT * WIDE * 2, null, 0, null));
         try p.appendBlockRows(bt.len, g.cd[0].a.h, tins[0..bt.len]);
     } else if (p.mode == .stream and !g.plerun) try p.appendBlock(rows, g.cd[0].a.h) else try p.run(g.pleIdsBuf[0..rows], rows, g.cd[0].a.h);
     if (g.plepush) for (1..R) |r| try ze.check(d0.g.api.zeCommandListAppendMemoryCopy(d0.list, g.cd[r].a.h, g.cd[0].a.h, rows * WIDE * 2, null, 0, null));
@@ -1686,6 +1820,129 @@ fn runMultiForced(g: *Gen4, tok: anytype, ptxt: []const u8, force: []const u32, 
     std.debug.print("multi-forced: {d} streams, stream 0 forced {d} steps, {d:.1} ms a batched step\n", .{ N, force.len, @as(f64, @floatFromInt(ns)) / 1e6 / @as(f64, @floatFromInt(force.len - 1)) });
 }
 
+/// Q4_WIN_GATE=W (with Q4_SLOTS=N, Q4_GEN_TOKENS=steps, Q4_WIN_DRAFT=right|wrong|mixed): gate A of
+/// notes/flash-mtp-design.md. N prompts decode greedily one row a step (the reference: each step's logits
+/// hashed), then again through verify windows of W rows ([last, W-1 synthetic drafts]) and keepWindows.
+/// Drafts: right = the reference's next tokens (every row kept), wrong = each one off by one (one kept),
+/// mixed = right up to a cut that cycles with the round. Every kept row's logits must be byte-identical to
+/// the reference step at its position, and the kept tokens the reference's.
+fn runWinGate(g: *Gen4, tok: anytype, base: []const u8, W: usize, steps: usize) !void {
+    const N = g.nslots;
+    if (W < 1 or N * W > MAXS) return error.TooManyRows;
+    const mode = if (std.c.getenv("Q4_WIN_DRAFT")) |v| std.mem.span(v) else "mixed";
+    const words = [_][]const u8{ " Answer briefly.", " Explain step by step.", " Use a short list.", " Be precise.", " Give an example.", " Use one paragraph.", " Mention a caveat.", " End with a question." };
+    var pids: [MAXS][]u32 = undefined;
+    for (0..N) |sl| {
+        const txt = try std.fmt.allocPrint(gpa, "{s}{s}", .{ base, words[sl] });
+        defer gpa.free(txt);
+        pids[sl] = try tok.encode(gpa, txt);
+    }
+    defer for (0..N) |sl| gpa.free(pids[sl]);
+    const gen = try gpa.alloc(u32, N * (steps + W + 1));
+    defer gpa.free(gen);
+    const hs = try gpa.alloc(u64, N * (steps + W + 1));
+    defer gpa.free(hs);
+    const pl = try gpa.alloc(f32, MAXS * VOCAB);
+    defer gpa.free(pl);
+    var p0: [MAXS]usize = undefined;
+    const S = steps + W; // the reference runs past the last window's drafts
+    var bad: usize = 0;
+    var kept_total: usize = 0;
+    var rounds: usize = 0;
+    var ns: [2]i64 = .{ 0, 0 };
+    for (0..2) |phase| {
+        for (0..N) |sl| {
+            try g.select(sl);
+            try g.resetStates();
+            const ids = try gpa.alloc(i32, pids[sl].len);
+            defer gpa.free(ids);
+            for (pids[sl], 0..) |id, i| ids[i] = @intCast(id);
+            var at: usize = 0;
+            while (at < ids.len) {
+                const end = l1.chunkEnd(at, ids.len);
+                try forwardRows(g, ids[at..end], end - at, at, if (end == ids.len) 1 else 0, pl[sl * VOCAB ..][0..VOCAB]);
+                at = end;
+            }
+            const t0 = l1.argmaxRow(pl[sl * VOCAB ..][0..VOCAB], 0, VOCAB);
+            if (phase == 0) gen[sl * (S + 1)] = t0 else if (t0 != gen[sl * (S + 1)]) bad += 1;
+            p0[sl] = ids.len;
+        }
+        if (phase == 0) {
+            // the reference: step s feeds gen[s] at p0 + s; its logits give gen[s + 1]
+            for (0..S) |st| {
+                var rows: [MAXS]Row = undefined;
+                for (0..N) |sl| rows[sl] = .{ .slot = sl, .id = @intCast(gen[sl * (S + 1) + st]), .pos = p0[sl] + st };
+                const t0 = l1.nowNs();
+                try forwardMulti(g, rows[0..N], pl[0 .. N * VOCAB]);
+                ns[0] += l1.nowNs() - t0;
+                for (0..N) |sl| {
+                    const row = pl[sl * VOCAB ..][0..VOCAB];
+                    hs[sl * (S + 1) + st] = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(row));
+                    gen[sl * (S + 1) + st + 1] = l1.argmaxRow(row, 0, VOCAB);
+                }
+            }
+            continue;
+        }
+        // windows: stream sl has committed c[sl] tokens (gen[0..c)); gen[c - 1] is fed next
+        var c: [MAXS]usize = @splat(1);
+        while (true) {
+            var live = false;
+            for (0..N) |sl| live = live or c[sl] <= steps;
+            if (!live) break;
+            var rows: [MAXS]Row = undefined;
+            var nr: usize = 0;
+            var wl: [MAXS]usize = undefined;
+            var wsl: [MAXS]usize = undefined;
+            var nwin: usize = 0;
+            for (0..N) |sl| {
+                if (c[sl] > steps) continue;
+                const cut: usize = if (std.mem.eql(u8, mode, "right")) W else if (std.mem.eql(u8, mode, "wrong")) 1 else 1 + (rounds + sl) % W;
+                for (0..W) |i| {
+                    const ref = gen[sl * (S + 1) + c[sl] - 1 + i];
+                    const id: u32 = if (i == 0 or i < cut) ref else (ref + 1) % @as(u32, @intCast(VOCAB));
+                    rows[nr + i] = .{ .slot = sl, .id = @intCast(id), .pos = p0[sl] + c[sl] - 1 + i };
+                }
+                wl[nwin] = nr;
+                wsl[nwin] = sl;
+                nwin += 1;
+                nr += W;
+            }
+            const t0 = l1.nowNs();
+            try forwardMulti(g, rows[0..nr], pl[0 .. nr * VOCAB]);
+            var keep: [MAXS]usize = undefined;
+            for (0..nwin) |wi| {
+                const sl = wsl[wi];
+                // greedy acceptance: row i's argmax must equal row i + 1's draft to go on
+                var j: usize = 1;
+                while (j < W) : (j += 1) {
+                    const y = l1.argmaxRow(pl[(wl[wi] + j - 1) * VOCAB ..][0..VOCAB], 0, VOCAB);
+                    if (@as(i32, @intCast(y)) != rows[wl[wi] + j].id) break;
+                }
+                keep[wi] = j;
+                for (0..j) |i| {
+                    const row = pl[(wl[wi] + i) * VOCAB ..][0..VOCAB];
+                    const at = c[sl] - 1 + i;
+                    if (std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(row)) != hs[sl * (S + 1) + at]) {
+                        if (bad < 8) std.debug.print("wingate: stream {d} row {d} (step {d}, round {d}): logits differ from the reference\n", .{ sl, i, at, rounds });
+                        bad += 1;
+                    }
+                    if (l1.argmaxRow(row, 0, VOCAB) != gen[sl * (S + 1) + at + 1]) bad += 1;
+                }
+                c[sl] += j;
+                kept_total += j;
+            }
+            if (W > 1) try keepWindows(g, keep[0..nwin]);
+            ns[1] += l1.nowNs() - t0;
+            rounds += 1;
+        }
+    }
+    std.debug.print("wingate: reference {d:.1} ms a step ({d} streams); windows of {d} ({s} drafts): {d} rounds, {d} rows kept, {d:.2} a round, {d:.1} ms a round\n", .{
+        @as(f64, @floatFromInt(ns[0])) / 1e6 / @as(f64, @floatFromInt(S)), N, W, mode, rounds, kept_total,
+        @as(f64, @floatFromInt(kept_total)) / @as(f64, @floatFromInt(@max(rounds * N, 1))), @as(f64, @floatFromInt(ns[1])) / 1e6 / @as(f64, @floatFromInt(@max(rounds, 1))),
+    });
+    std.debug.print("WINGATE {s}: {d} streams, windows of {d}, {s} drafts, {d} steps, {d} mismatches\n", .{ if (bad == 0) "PASS" else "FAIL", N, W, mode, steps, bad });
+}
+
 pub fn runGen4() !void {
     if (l1.serverPid()) |pid| {
         std.debug.print("gen4: the :8022 server (pid {d}) holds the cards; stop it first (flash-stop.sh)\n", .{pid});
@@ -1713,6 +1970,7 @@ pub fn runGen4() !void {
     // the server's chunking by default (l1.chunkEnd); Q4_CHUNK=n: fixed n-row chunks
     var chunk: usize = 0;
     if (std.c.getenv("Q4_CHUNK")) |v| chunk = @min(TMAX, std.fmt.parseInt(usize, std.mem.span(v), 10) catch TMAX);
+    if (std.c.getenv("Q4_WIN_GATE")) |v| return runWinGate(g, &tok, ptxt, std.fmt.parseInt(usize, std.mem.span(v), 10) catch 2, ngen);
     if (std.c.getenv("Q4_MULTI")) |v| return runMulti(g, &tok, ptxt, @min(64, std.fmt.parseInt(usize, std.mem.span(v), 10) catch 16));
     if (std.c.getenv("Q4_MULTI_FORCE")) |v| {
         const js = try l1.readWhole(std.mem.span(v));
