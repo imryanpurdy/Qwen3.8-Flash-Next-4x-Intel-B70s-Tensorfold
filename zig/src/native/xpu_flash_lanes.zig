@@ -575,7 +575,7 @@ pub const Lanes = struct {
             for (requests) |q| if (q.depth > 0) return error.DraftNotAttached;
             return;
         }
-        try b.settle();
+        // no settle: the core may keep after drafting; the head reads the verify's rows and positions as they stand
         var reqs: [xq.MAX_SLOTS]xq.Runner.DraftReq = undefined;
         if (requests.len > reqs.len) return error.TooManyStreams;
         for (requests, 0..) |q, i| {
