@@ -414,6 +414,52 @@ pub fn kprofEnd(d: *Dev) !void {
     }.lt);
     std.debug.print("kprof card 0: {d} kernels, busy {d:.2} ms, span {d:.2} ms\n", .{ n, busy * 1e3, @as(f64, @floatFromInt(last -% first)) / res * 1e3 });
     for (agg[0..@min(na, 40)]) |a| std.debug.print("  {s:<28} {d:>5} x  {d:>7.3} ms  ({d:.1} us each)\n", .{ kernelName(a.k), a.c, a.t * 1e3, a.t * 1e6 / @as(f64, @floatFromInt(a.c)) });
+    // the idle time between kernels, charged to the kernel before each gap: exchange waits (a push before a gap: the
+    // other cards were behind) against launch gaps (uniform, ~1-2 us after anything)
+    const Iv = struct { s: u64, e: u64, k: ze.H };
+    var iv: [4096]Iv = undefined;
+    for (0..n) |i| {
+        var r: ze.KernelTimestampResult = .{};
+        try ze.check(d.g.api.zeEventQueryKernelTimestamp(kp.ev[i], &r));
+        iv[i] = .{ .s = r.global_start, .e = r.global_end, .k = kp.k[i] };
+    }
+    std.mem.sort(Iv, iv[0..n], {}, struct {
+        fn lt(_: void, a: Iv, b: Iv) bool {
+            return a.s < b.s;
+        }
+    }.lt);
+    const Gap = struct { k: ze.H, t: f64, c: usize, big: f64 };
+    var gaps: [256]Gap = undefined;
+    var ng: usize = 0;
+    var total_gap: f64 = 0;
+    var hist: [5]usize = @splat(0); // < 2 us, < 5, < 20, < 100, >= 100
+    var end_so_far: u64 = iv[0].e;
+    for (1..n) |i| {
+        const g_ = @as(f64, @floatFromInt(iv[i].s -| end_so_far)) / res;
+        end_so_far = @max(end_so_far, iv[i].e);
+        if (g_ <= 0) continue;
+        total_gap += g_;
+        const us = g_ * 1e6;
+        hist[if (us < 2) 0 else if (us < 5) 1 else if (us < 20) 2 else if (us < 100) 3 else 4] += 1;
+        var j: usize = 0;
+        while (j < ng and gaps[j].k != iv[i - 1].k) j += 1;
+        if (j == ng and ng < gaps.len) {
+            gaps[ng] = .{ .k = iv[i - 1].k, .t = 0, .c = 0, .big = 0 };
+            ng += 1;
+        }
+        if (j < ng) {
+            gaps[j].t += g_;
+            gaps[j].c += 1;
+            gaps[j].big = @max(gaps[j].big, g_);
+        }
+    }
+    std.mem.sort(Gap, gaps[0..ng], {}, struct {
+        fn lt(_: void, a: Gap, b: Gap) bool {
+            return a.t > b.t;
+        }
+    }.lt);
+    std.debug.print("kprof gaps: {d:.3} ms idle between kernels; by size <2us {d}, <5us {d}, <20us {d}, <100us {d}, >=100us {d}\n", .{ total_gap * 1e3, hist[0], hist[1], hist[2], hist[3], hist[4] });
+    for (gaps[0..@min(ng, 16)]) |g_| std.debug.print("  after {s:<24} {d:>5} gaps {d:>7.3} ms (largest {d:.1} us)\n", .{ kernelName(g_.k), g_.c, g_.t * 1e3, g_.big * 1e6 });
 }
 
 pub fn off(p: *anyopaque, bytes: usize) *anyopaque {
