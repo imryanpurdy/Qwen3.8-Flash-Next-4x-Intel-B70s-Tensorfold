@@ -1449,3 +1449,21 @@ KERNEL(256) void mtp_zero(global uint *P, int n) {
   const int i = get_global_id(0);
   if (i < n) P[i] = 0u;
 }
+
+// ---- the persistent-kernel probe (Q4_SYNC_PROBE): an empty launch's cost in a recorded list, and a grid barrier's
+// inside one cooperative launch (every work-group resident): the barrier must beat the launch for a persistent
+// per-layer kernel to pay.
+KERNEL(256) void probe_nop(global int *X) {
+  if (get_global_id(0) == 0 && X[0] == 12345) X[1] = 1;
+}
+KERNEL(256) void probe_gbar(global volatile int *C, int nbar) {
+  const int G = get_num_groups(0);
+  for (int b = 1; b <= nbar; b++) {
+    barrier(CLK_GLOBAL_MEM_FENCE);
+    if (get_local_id(0) == 0) {
+      atomic_inc(C);
+      while (atomic_add(C, 0) < b * G) {}
+    }
+    barrier(CLK_GLOBAL_MEM_FENCE);
+  }
+}

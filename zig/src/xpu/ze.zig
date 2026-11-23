@@ -19,6 +19,8 @@ pub const Api = struct {
     zeCommandListReset: *const fn (H) callconv(.c) u32,
     zeCommandListHostSynchronize: *const fn (H, u64) callconv(.c) u32,
     zeCommandListAppendLaunchKernel: *const fn (H, H, *const GroupCount, H, u32, ?[*]H) callconv(.c) u32,
+    zeCommandListAppendLaunchCooperativeKernel: *const fn (H, H, *const GroupCount, H, u32, ?[*]H) callconv(.c) u32,
+    zeKernelSuggestMaxCooperativeGroupCount: *const fn (H, *u32) callconv(.c) u32,
     zeCommandListAppendMemoryCopy: *const fn (H, ?*anyopaque, ?*const anyopaque, usize, H, u32, ?[*]H) callconv(.c) u32,
     zeCommandListAppendBarrier: *const fn (H, H, u32, ?[*]H) callconv(.c) u32,
     zeCommandListAppendSignalEvent: *const fn (H, H) callconv(.c) u32,

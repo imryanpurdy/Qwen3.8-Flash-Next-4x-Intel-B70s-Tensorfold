@@ -811,6 +811,11 @@ fn exchange(g: *Gen4, rows: usize, round_bf: bool, out_: ?[R]*anyopaque) !void {
         };
         if (g.nofence) {
             try d.launch(g.cd[r].kpush, grid, .{ g.cd[r].slot[b][r], dst[0], dst[1], dst[2], n });
+        } else if (rows > 8) {
+            // a prompt chunk: the push, then one read-back (ar_push3f's read a work-group costs 40 ms at 1,024 rows:
+            // 10,240 serial peer loads, 2026-11-23)
+            try d.launch(g.cd[r].kpush, grid, .{ g.cd[r].slot[b][r], dst[0], dst[1], dst[2], n });
+            try d.launch(g.cd[r].kfence, .{ .x = 1 }, .{ dst[0], dst[1], dst[2], n, g.cd[r].sink });
         } else try d.launch(g.cd[r].kpushf, grid, .{ g.cd[r].slot[b][r], dst[0], dst[1], dst[2], n, g.cd[r].sink });
         try ze.check(d.g.api.zeCommandListAppendSignalEvent(d.list, g.evs[i * R + r]));
     }
@@ -1798,7 +1803,11 @@ const Head = struct {
     lo: [R]*anyopaque = undefined, // [MAXS][VOCAB_PER] f32
     hlast: [MAXS][R]*anyopaque = undefined, // a slot's last prompt row's trunk streams
     vh: [R]*anyopaque = undefined, // [MAXS][WIDE] bf16: the last verify's rows' trunk streams (the kept rows' absorb)
+    hin_host: [R]*anyopaque = undefined, // pinned: a decode pass's ids (MAXS i32), positions (MAXS i32), HL table rows
+    lo_host: [R]*anyopaque = undefined, // pinned: its scored rows' logits, [MAXS][VOCAB_PER] f32
 };
+
+const HIN_TAB: usize = 2 * MAXS * 4; // hin_host: ids, positions, then the HL table rows
 
 const HeadCaches = struct { kc: *anyopaque, vc: *anyopaque, mt: *anyopaque, ikc: *anyopaque, pooled: *anyopaque };
 
@@ -1912,6 +1921,8 @@ fn loadHead(g: *Gen4) !void {
         h.lmx[r] = try d.alloc(MAXS * D * 2);
         h.lo[r] = try d.alloc(MAXS * VOCAB_PER * 4);
         h.vh[r] = try d.alloc(MAXS * WIDE * 2);
+        h.hin_host[r] = try d.g.hostAlloc(HIN_TAB + MAXS * 8 * 8);
+        h.lo_host[r] = try d.g.hostAlloc(MAXS * VOCAB_PER * 4);
         for (0..MAXS) |sl| h.hlast[sl][r] = try d.alloc(WIDE * 2);
         h.exp[r][0] = try packHeadMat(d, c, "gate_proj", MOE, HID, r);
         h.exp[r][1] = try packHeadMat(d, c, "up_proj", MOE, HID, r);
@@ -2004,23 +2015,28 @@ pub fn headDecode(g: *Gen4, rows: []const Row, drafts: []u32) !void {
         lasts[nw] = b;
         nw += 1;
     };
-    const tab = try gpa.alloc(u64, NLH * MAXS * 8);
-    defer gpa.free(tab);
-    var ids: [MAXS]i32 = undefined;
-    var pos: [MAXS]i32 = undefined;
-    for (rows, 0..) |row, b| {
-        ids[b] = row.id;
-        pos[b] = @intCast(row.pos);
-    }
     const was = g.batched;
     g.batched = true;
     defer g.batched = was;
+    // ids, positions and the head's table rows from pinned words, appended (no host wait until the pass drains)
     for (0..R) |r| {
-        try fillTables(g, r, rows, tab);
         const d = g.dev(r);
-        try d.copyIn(g.mtab[r].?, std.mem.sliceAsBytes(tab));
-        try d.copyIn(g.cd[r].ids, std.mem.sliceAsBytes(ids[0..B]));
-        try d.copyIn(g.cd[r].aa.pos, std.mem.sliceAsBytes(pos[0..B]));
+        const w: [*]i32 = @ptrCast(@alignCast(h.hin_host[r]));
+        const t: [*]u64 = @ptrCast(@alignCast(dv.off(h.hin_host[r], HIN_TAB)));
+        for (rows, 0..) |row, b| {
+            w[b] = row.id;
+            w[MAXS + b] = @intCast(row.pos);
+            const st = &g.st[r][row.slot];
+            const e = t[b * 8 ..][0..8];
+            @memset(e, 0);
+            e[0] = @intFromPtr(st.kc[HL] orelse return error.NotLoaded);
+            e[1] = @intFromPtr(st.vc[HL] orelse return error.NotLoaded);
+            e[6] = wf[b];
+            e[7] = ww[b];
+        }
+        try devCopy(d, g.cd[r].ids, h.hin_host[r], B * 4);
+        try devCopy(d, g.cd[r].aa.pos, dv.off(h.hin_host[r], MAXS * 4), B * 4);
+        try devCopy(d, mtOf(g, r, HL), dv.off(h.hin_host[r], HIN_TAB), B * 8 * 8);
     }
     for (0..R) |r| try headEntry(g, r, B);
     for (0..R) |r| {
@@ -2045,14 +2061,13 @@ pub fn headDecode(g: *Gen4, rows: []const Row, drafts: []u32) !void {
         try dv.hcReadout(d, cd.a, h.mix[r], B, false);
         for (lasts[0..nw], 0..) |b, w| try devCopy(d, dv.off(h.lmx[r], w * D * 2), dv.off(cd.a.mixed, b * D * 2), D * 2);
         try dv.gemmBf16(d, h.lmx[r], g.vs.lm[r], h.lo[r], nw, VOCAB_PER, D, 0, VOCAB_PER);
+        try devCopy(d, h.lo_host[r], h.lo[r], nw * VOCAB_PER * 4);
     }
     try endForward(g);
-    const q = try gpa.alloc(f32, nw * VOCAB_PER);
-    defer gpa.free(q);
     var best: [MAXS]f32 = @splat(-std.math.inf(f32));
     for (drafts[0..nw]) |*x| x.* = 0; // a non-finite row (never a valid draft) drafts token 0: in range, the trunk rejects it
     for (0..R) |r| {
-        try g.dev(r).read(h.lo[r], std.mem.sliceAsBytes(q));
+        const q: [*]const f32 = @ptrCast(@alignCast(h.lo_host[r]));
         for (0..nw) |w| for (q[w * VOCAB_PER ..][0..VOCAB_PER], 0..) |v, i| if (v > best[w]) {
             best[w] = v;
             drafts[w] = @intCast(r * VOCAB_PER + i);
@@ -2539,6 +2554,63 @@ fn runWinGate(g: *Gen4, tok: anytype, base: []const u8, W: usize, steps: usize) 
     std.debug.print("WINGATE {s}: {d} streams, windows of {d}, {s} drafts, {d} steps, {d} mismatches\n", .{ if (bad == 0) "PASS" else "FAIL", N, W, mode, steps, bad });
 }
 
+/// Q4_SYNC_PROBE=1: what a persistent per-layer kernel would trade (card 0). An empty kernel launched n times
+/// back to back in a recorded list (each 256 work-groups, a typical decode GEMV's grid), against n grid barriers
+/// in one cooperative launch at the most co-resident work-groups the driver allows.
+fn runSyncProbe(g: *Gen4) !void {
+    const d = g.dev(0);
+    const zero64: [64]u8 = @splat(0);
+    const m = try d.module(img.hc[0..]);
+    const knop = try d.kernel(m, "probe_nop", 256);
+    const kbar = try d.kernel(m, "probe_gbar", 256);
+    const buf = try d.alloc(64);
+    try d.copyIn(buf, &zero64);
+    const q = try d.g.queue(0);
+    const n: usize = 2000;
+    for ([_]u32{ 32, 256 }) |groups| {
+        const list = try d.g.regularList(0);
+        var args: [1]?*anyopaque = .{buf};
+        try ze.check(d.g.api.zeKernelSetArgumentValue(knop, 0, 8, @ptrCast(&args[0])));
+        for (0..n) |_| try ze.check(d.g.api.zeCommandListAppendLaunchKernel(list, knop, &.{ .x = groups }, null, 0, null));
+        try ze.check(d.g.api.zeCommandListClose(list));
+        var one = [1]ze.H{list};
+        var best: i64 = std.math.maxInt(i64);
+        for (0..5) |_| {
+            const t0 = l1.nowNs();
+            try ze.check(d.g.api.zeCommandQueueExecuteCommandLists(q, 1, &one, null));
+            try ze.check(d.g.api.zeCommandQueueSynchronize(q, std.math.maxInt(u64)));
+            best = @min(best, l1.nowNs() - t0);
+        }
+        std.debug.print("syncprobe: {d} empty launches of {d} work-groups in a recorded list: {d:.2} us each\n", .{ n, groups, @as(f64, @floatFromInt(best)) / 1e3 / @as(f64, @floatFromInt(n)) });
+    }
+    var maxg: u32 = 0;
+    try ze.check(d.g.api.zeKernelSetGroupSize(kbar, 256, 1, 1));
+    try ze.check(d.g.api.zeKernelSuggestMaxCooperativeGroupCount(kbar, &maxg));
+    std.debug.print("syncprobe: cooperative work-groups of 256 at most: {d}\n", .{maxg});
+    for ([_]u32{ 32, 128, maxg }) |groups_| {
+        const groups = @min(groups_, maxg);
+        for ([_]i32{ 0, @intCast(n) }) |nbar| {
+            const list = try d.g.regularList(0);
+            var a0: ?*anyopaque = buf;
+            var a1: i32 = nbar;
+            try ze.check(d.g.api.zeKernelSetArgumentValue(kbar, 0, 8, @ptrCast(&a0)));
+            try ze.check(d.g.api.zeKernelSetArgumentValue(kbar, 1, 4, @ptrCast(&a1)));
+            try ze.check(d.g.api.zeCommandListAppendLaunchCooperativeKernel(list, kbar, &.{ .x = groups }, null, 0, null));
+            try ze.check(d.g.api.zeCommandListClose(list));
+            var one = [1]ze.H{list};
+            var best: i64 = std.math.maxInt(i64);
+            for (0..5) |_| {
+                try d.copyIn(buf, &zero64);
+                const t0 = l1.nowNs();
+                try ze.check(d.g.api.zeCommandQueueExecuteCommandLists(q, 1, &one, null));
+                try ze.check(d.g.api.zeCommandQueueSynchronize(q, std.math.maxInt(u64)));
+                best = @min(best, l1.nowNs() - t0);
+            }
+            std.debug.print("syncprobe: cooperative launch, {d} work-groups, {d} grid barriers: {d:.1} us{s}\n", .{ groups, nbar, @as(f64, @floatFromInt(best)) / 1e3, if (nbar > 0) "" else " (the launch alone)" });
+        }
+    }
+}
+
 pub fn runGen4() !void {
     if (l1.serverPid()) |pid| {
         std.debug.print("gen4: the :8022 server (pid {d}) holds the cards; stop it first (flash-stop.sh)\n", .{pid});
@@ -2566,6 +2638,7 @@ pub fn runGen4() !void {
     // the server's chunking by default (l1.chunkEnd); Q4_CHUNK=n: fixed n-row chunks
     var chunk: usize = 0;
     if (std.c.getenv("Q4_CHUNK")) |v| chunk = @min(TMAX, std.fmt.parseInt(usize, std.mem.span(v), 10) catch TMAX);
+    if (std.c.getenv("Q4_SYNC_PROBE") != null) return runSyncProbe(g);
     if (std.c.getenv("Q4_MTP_GEN")) |v| return runMtp(g, &tok, ptxt, std.fmt.parseInt(usize, std.mem.span(v), 10) catch 1, ngen);
     if (std.c.getenv("Q4_WIN_GATE")) |v| return runWinGate(g, &tok, ptxt, std.fmt.parseInt(usize, std.mem.span(v), 10) catch 2, ngen);
     if (std.c.getenv("Q4_MULTI")) |v| return runMulti(g, &tok, ptxt, @min(64, std.fmt.parseInt(usize, std.mem.span(v), 10) catch 16));
@@ -2598,12 +2671,19 @@ pub fn runGen4() !void {
     // Q4_KPROF_PREFILL=card: that card's kernel profile of the prompt's second chunk (a full one mid-prompt)
     const kpre: ?usize = if (std.c.getenv("Q4_KPROF_PREFILL")) |v| (std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0) % R else null;
     var nchunk: usize = 0;
+    var head_ns: i64 = 0;
     while (at < pids.len) {
         const end = if (chunk == 0) l1.chunkEnd(at, pids.len) else @min(at + chunk, pids.len);
         const prof = kpre != null and nchunk == 1;
         if (prof) try dv.kprofBegin(g.dev(kpre.?));
         const tc = l1.nowNs();
         try forwardRows(g, ids32[at..end], end - at, at, if (end == pids.len) 1 else 0, pl);
+        // with the head (Q4_MTP): its prompt rows as the server runs them, timed apart (Q4_KPROF_PREFILL profiles them)
+        if (g.head != null) {
+            const th = l1.nowNs();
+            try headPromptChunk(g, g.active, ids32[at..end], at, at > 0);
+            head_ns += l1.nowNs() - th;
+        }
         if (prof) {
             std.debug.print("gen4: prefill chunk {d} ({d} rows at {d}): {d:.1} ms; kernel profile of card {d}:\n", .{ nchunk, end - at, at, @as(f64, @floatFromInt(l1.nowNs() - tc)) / 1e6, kpre.? });
             try dv.kprofEnd(g.dev(kpre.?));
@@ -2611,6 +2691,7 @@ pub fn runGen4() !void {
         nchunk += 1;
         at = end;
     }
+    if (g.head != null) std.debug.print("gen4: the head's prompt rows took {d:.0} ms of the prefill\n", .{@as(f64, @floatFromInt(head_ns)) / 1e6});
     const pf_ms = @as(f64, @floatFromInt(l1.nowNs() - tpf)) / 1e6;
     std.debug.print("gen4: prefill {d} rows in {d:.0} ms ({d:.0} tok/s)\n", .{ pids.len, pf_ms, @as(f64, @floatFromInt(pids.len)) / (pf_ms / 1e3) });
     var out = std.ArrayList(u32).empty;
