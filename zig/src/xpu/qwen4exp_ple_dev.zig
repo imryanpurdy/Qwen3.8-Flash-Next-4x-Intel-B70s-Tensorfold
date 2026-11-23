@@ -28,6 +28,13 @@ pub const NT = ref.NT;
 
 pub const Mode = enum { resident, stream };
 
+/// The streamed table kept whole in pinned host RAM (26.82 GiB): every lookup a memcpy instead of a read through the
+/// page cache, which held only 12.7% of it after a day of serving (34% of lookups; a 4-row window waited 2.2 ms for
+/// them, 0.09 ms with the table cached). `host_reserve`: bytes the host must keep available beside it (the host
+/// prompt-cache tier, a floor, one spilled stream), set by the server; TF_FLASH_PLE_HOST=0 turns it off.
+pub var host_table = true;
+pub var host_reserve: u64 = 20 << 30;
+
 const Shard = struct { fd: std.posix.fd_t, woff: u64, soff: u64 };
 
 fn shardName(buf: []u8, i: usize, comptime suffix: []const u8) ![]const u8 {
@@ -114,6 +121,10 @@ pub const Ple = struct {
     probe_hit: u64 = 0, // both of a row's reads (codes, scales) served from the page cache
     probe_pages_missed: u64 = 0, // pages a lookup found not resident
     gather_hist: [6]u64 = @splat(0), // a gather call: < 0.1, < 0.5, < 1, < 2, < 5, >= 5 ms
+    // the table in pinned host RAM (host_table): a shard's 80-B codes and 10-B scales, as the checkpoint stores them
+    hcodes: [ref.shards][*]u8 = undefined,
+    hscales: [ref.shards][*]u8 = undefined,
+    in_host: bool = false,
 
     /// `want` is honoured unless the resident alloc fails, in which case the table is streamed and
     /// `mode` says so.
@@ -188,8 +199,13 @@ pub const Ple = struct {
                 p.mode = .stream;
             };
         }
-        if (p.mode == .stream) {
-            std.debug.print("ple: streaming the table (nothing resident); staging {d} KB pinned\n", .{(maxrows * HEADS * ROW_BYTES) / 1024});
+        if (p.mode == .stream and host_table) p.fillHost() catch |e| {
+            std.log.warn("PLE: the table could not be kept in host RAM ({s}): STREAMING it from the checkpoint (slower single stream)", .{@errorName(e)});
+        };
+        if (p.mode == .stream and p.in_host) {
+            std.log.info("PLE: table in pinned host RAM ({d:.2} GiB): lookups are copies", .{@as(f64, @floatFromInt(ref.shards * ref.shard_rows * ROW_BYTES)) / gib()});
+        } else if (p.mode == .stream) {
+            std.log.info("PLE: streaming the table from the checkpoint (lookups read through the page cache); staging {d} KB pinned", .{(maxrows * HEADS * ROW_BYTES) / 1024});
         } else {
             std.debug.print("ple: table resident, {d:.3} GiB total, {d:.3} GiB a card\n", .{ @as(f64, @floatFromInt(p.table_bytes)) / gib(), @as(f64, @floatFromInt(p.table_bytes / 4)) / gib() });
         }
@@ -243,7 +259,7 @@ pub const Ple = struct {
             try d.read(p.stage, p.stage_host[0 .. n * ROW_BYTES]);
         } else {
             const host: [*]u8 = @ptrCast(p.hstage);
-            for (0..rows) |r| {
+            if (p.in_host) p.copyRows(ids, rows, host) else for (0..rows) |r| {
                 for (0..HEADS) |h| {
                     const row = ids[r][h];
                     const s = row / ref.shard_rows;
@@ -279,6 +295,57 @@ pub const Ple = struct {
         try d.launch(p.k_tail, .{ .x = @intCast(NT), .y = @intCast(WIDE / 256) }, .{ tin, p.normed, tout, r32 });
         try d.sync();
         p.last_h = h;
+    }
+
+    /// The whole table into pinned host RAM, a shard at a time (no single allocation near the driver's limits), then
+    /// its pages dropped from the page cache so the table is not held twice. Refused (error) when MemAvailable cannot
+    /// hold it beside host_reserve; a failure part way frees what it took.
+    fn fillHost(p: *Ple) !void {
+        const bytes: u64 = ref.shards * ref.shard_rows * ROW_BYTES;
+        const before = try memAvailable();
+        if (before < bytes + host_reserve) {
+            std.log.warn("PLE: {d:.1} GiB of RAM available, the table needs {d:.1} GiB beside {d:.1} GiB kept free", .{ @as(f64, @floatFromInt(before)) / gib(), @as(f64, @floatFromInt(bytes)) / gib(), @as(f64, @floatFromInt(host_reserve)) / gib() });
+            return error.NoRoomForTable;
+        }
+        const t0 = nowNs();
+        const g = &p.d0.g;
+        var made: usize = 0;
+        errdefer for (0..made) |i| {
+            _ = g.api.zeMemFree(g.context, p.hcodes[i]);
+            _ = g.api.zeMemFree(g.context, p.hscales[i]);
+        };
+        for (0..ref.shards) |i| {
+            var c: ?*anyopaque = null;
+            var s: ?*anyopaque = null;
+            try ze.check(g.api.zeMemAllocHost(g.context, &.{}, ref.shard_rows * 80, 4096, &c));
+            ze.check(g.api.zeMemAllocHost(g.context, &.{}, ref.shard_rows * 10, 4096, &s)) catch |e| {
+                _ = g.api.zeMemFree(g.context, c);
+                return e;
+            };
+            p.hcodes[i] = @ptrCast(c.?);
+            p.hscales[i] = @ptrCast(s.?);
+            made += 1;
+            const sh = p.shards[i];
+            try readAll(sh.fd, p.hcodes[i][0 .. ref.shard_rows * 80], sh.woff);
+            try readAll(sh.fd, p.hscales[i][0 .. ref.shard_rows * 10], sh.soff);
+            _ = std.os.linux.fadvise(sh.fd, @intCast(sh.woff), @intCast(ref.shard_rows * 80), std.os.linux.POSIX_FADV.DONTNEED);
+            _ = std.os.linux.fadvise(sh.fd, @intCast(sh.soff), @intCast(ref.shard_rows * 10), std.os.linux.POSIX_FADV.DONTNEED);
+        }
+        p.in_host = true;
+        const after = memAvailable() catch 0;
+        std.log.info("PLE: {d:.2} GiB copied into pinned host RAM in {d:.1} s; RAM available {d:.1} -> {d:.1} GiB", .{ @as(f64, @floatFromInt(bytes)) / gib(), secs(t0), @as(f64, @floatFromInt(before)) / gib(), @as(f64, @floatFromInt(after)) / gib() });
+    }
+
+    /// The 90-B rows of `ids` from the host copy into the plane at `host` (codes then scales, as a read gives them).
+    fn copyRows(p: *const Ple, ids: []const [HEADS]usize, rows: usize, host: [*]u8) void {
+        for (0..rows) |r| for (0..HEADS) |h| {
+            const row = ids[r][h];
+            const s = row / ref.shard_rows;
+            const lr = row % ref.shard_rows;
+            const at = (r * HEADS + h) * ROW_BYTES;
+            @memcpy(host[at..][0..80], p.hcodes[s][lr * 80 ..][0..80]);
+            @memcpy(host[at + 80 ..][0..10], p.hscales[s][lr * 10 ..][0..10]);
+        };
     }
 
     fn initProbe(p: *Ple) void {
@@ -335,6 +402,11 @@ pub const Ple = struct {
         const n = rows * HEADS;
         p.lookups += n;
         const host: [*]u8 = @ptrCast(p.hstage);
+        if (p.in_host) {
+            p.copyRows(ids, rows, host);
+            p.noteGather(t0, rows);
+            return;
+        }
         // all 2 * n reads in flight at once through io_uring (one NVMe round trip, not 2n of them at
         // queue depth 1: 32 uncached 90-B rows were ~2.4 ms a decode step); preads if the ring is unavailable
         if (p.ring == null and !p.no_ring) {
@@ -390,6 +462,10 @@ pub const Ple = struct {
                 }
             }
         }
+        p.noteGather(t0, rows);
+    }
+
+    fn noteGather(p: *Ple, t0: i64, rows: usize) void {
         const dt = nowNs() - t0;
         p.gather_ns += dt;
         p.gathers += 1;
@@ -579,6 +655,33 @@ fn zero(d: *dv.Dev, p: *anyopaque, bytes: usize) !void {
     defer gpa.free(z);
     @memset(z, 0);
     try d.copyIn(p, z);
+}
+
+/// `buf` filled from `fd` at `off`, in 8 MiB reads.
+fn readAll(fd: std.posix.fd_t, buf: []u8, off: u64) !void {
+    var done: usize = 0;
+    while (done < buf.len) {
+        const want = @min(buf.len - done, 8 << 20);
+        try preadExact(fd, buf[done..][0..want], off + done);
+        done += want;
+    }
+}
+
+/// /proc/meminfo's MemAvailable, bytes.
+fn memAvailable() !u64 {
+    const fd = std.c.open("/proc/meminfo", .{});
+    if (fd < 0) return error.NoMeminfo;
+    defer _ = std.c.close(fd);
+    var buf: [4096]u8 = undefined;
+    const n = std.c.read(fd, &buf, buf.len);
+    if (n <= 0) return error.NoMeminfo;
+    var it = std.mem.splitScalar(u8, buf[0..@intCast(n)], '\n');
+    while (it.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "MemAvailable:")) continue;
+        var f = std.mem.tokenizeAny(u8, line["MemAvailable:".len..], " \tkB");
+        return (std.fmt.parseInt(u64, f.next() orelse return error.BadMeminfo, 10) catch return error.BadMeminfo) * 1024;
+    }
+    return error.BadMeminfo;
 }
 
 fn preadExact(fd: std.posix.fd_t, buf: []u8, off: u64) !void {

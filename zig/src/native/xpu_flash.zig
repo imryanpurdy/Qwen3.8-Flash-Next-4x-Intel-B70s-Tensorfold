@@ -145,6 +145,11 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     const slots: u32 = @intCast(@min(@max(o.lanes, 1), fq.MAX_SLOTS));
     // the MTP head drafts unless --no-drafts (or TF_FLASH_MTP=0); its drafts never change a token (the trunk verifies)
     fq.mtp = o.drafts and if (std.c.getenv("TF_FLASH_MTP")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+    // host RAM is one budget: the PLE table (26.8 GiB pinned, single stream needs it), the host prompt-cache tier,
+    // then spill (sized below from what is left). The table needs the tier, a 20 GiB floor and one spilled 64K stream
+    // (~5 GiB) to stay available beside it, or it streams from the checkpoint (TF_FLASH_PLE_HOST=0: always streams).
+    fq.ple.host_table = if (std.c.getenv("TF_FLASH_PLE_HOST")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+    fq.ple.host_reserve = gib(o.prompt_cache_host_gib, 0.0) + (25 << 30);
     const runner = fq.Runner.initFlashSlots(o.dir, context, 4, !resident, slots) catch |err| {
         problem.* = try std.fmt.allocPrint(a, "the XPU engine could not load {s}: {s}", .{ o.dir, @errorName(err) });
         return null;

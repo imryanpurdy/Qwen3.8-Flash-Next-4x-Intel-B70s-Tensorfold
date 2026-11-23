@@ -11,6 +11,7 @@ const plem = @import("qwen4exp_ple_dev.zig");
 const pleref = @import("qwen4exp_ple_ref.zig");
 const tp4 = @import("qwen4exp_tp4.zig");
 pub const pool = @import("qwen4exp_pool.zig");
+pub const ple = @import("qwen4exp_ple_dev.zig");
 
 /// The serving engine: TP4 (qwen4exp_tp4: dense layers and attention split across the cards, the decode
 /// step replayed from a recorded list) unless a caller sets this before init (the single-card-dense path).
