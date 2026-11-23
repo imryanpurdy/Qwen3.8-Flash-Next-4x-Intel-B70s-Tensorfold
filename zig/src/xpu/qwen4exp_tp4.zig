@@ -2078,7 +2078,117 @@ const Head = struct {
     dmap: [R]*anyopaque = undefined,
     dmap_host: []u32 = &.{},
     lo_host: [R]*anyopaque = undefined, // pinned: its scored rows' logits, [MAXS][VOCAB_PER] f32
+    // sampled drafts (notes/flash-spec-sampling-design.md): a window's sampling (null: the argmax), set by the caller
+    // in window order before chainFrom, and each pass's draft record out. Q4_SPEC_HOST=1: the host chain draws them
+    // from each pass's logits copied whole to lof_host.
+    samp: [MAXS]?Samp = @splat(null),
+    recs: [MAXS][8]Rec = undefined,
+    full: bool = false,
+    lof_host: [R]*anyopaque = undefined, // pinned (Q4_SPEC_HOST): the head's draft logits, [MAXS][nv] f32
 };
+
+/// A sampled stream's draft rule: the request's temperature, top_k (0 or > 32: 32), top_p and min_p over the head's
+/// 32 best draft-vocabulary logits; the draw keyed by (seed ^ DRAFT_SALT, the draft's position, id).
+pub const Samp = struct { seed: u64, temperature: f32, top_k: u32, top_p: f32, min_p: f32 };
+/// A draft's record: its kept candidates (best first), their q, the drawn one's index. n == 0: an argmax draft.
+pub const Rec = extern struct { n: u32 = 0, d: u32 = 0, ids: [32]u32 = undefined, q: [32]f32 = undefined };
+pub const DRAFT_SALT: u64 = 0x3c6ef372fe94f82b;
+/// q's temperature over the request's (Q4_SPEC_QT; any value is lossless, it only moves acceptance)
+pub var spec_qt: f32 = 1.0;
+
+fn mix64(v: u64) u64 {
+    var x = v;
+    x ^= x >> 30;
+    x *%= 0xBF58476D1CE4E5B9;
+    x ^= x >> 27;
+    x *%= 0x94D049BB133111EB;
+    return x ^ (x >> 31);
+}
+
+/// The draft's uniform for candidate `id`: lanes.sampling.keyBits's splitmix64, its top 24 bits (what the cards use).
+pub fn draftUniform(seed: u64, position: u64, id: u64) f32 {
+    const base = mix64(mix64((seed ^ DRAFT_SALT) +% 0x9E3779B97F4A7C15) ^ (position *% 0xD1B54A32D192ED03));
+    const bits = mix64(base ^ id);
+    return (@as(f32, @floatFromInt(bits >> 40)) + 0.5) * 0x1p-24;
+}
+
+/// The record for one draft row: `vals`/`ids` the head's best candidates, best first (value, then card and column);
+/// the request's cut over them; d drawn from the kept softmax by Gumbel-max. f32 throughout, as top_combine.
+pub fn drawRec(vals: []const f32, ids: []const u32, s: Samp, position: u64) Rec {
+    var rec: Rec = .{};
+    const kk: usize = if (s.top_k == 0 or s.top_k > 32) 32 else s.top_k;
+    const n = @min(kk, vals.len);
+    if (n == 0) return rec;
+    const t = @max(s.temperature * spec_qt, 1e-6);
+    var sc: [32]f32 = undefined;
+    for (0..n) |j| sc[j] = vals[j] / t;
+    var keep = n;
+    var e: [32]f32 = undefined;
+    var total: f32 = 0;
+    for (0..n) |j| {
+        e[j] = @exp(sc[j] - sc[0]);
+        total += e[j];
+    }
+    if (s.top_p > 0 and s.top_p < 1) {
+        var cum: f32 = 0;
+        var below: usize = 0;
+        for (0..n) |j| {
+            cum += e[j] / total;
+            if (cum < s.top_p) below += 1;
+        }
+        keep = @min(keep, below + 1);
+    }
+    if (s.min_p > 0) {
+        const floor = sc[0] + @log(s.min_p);
+        var m: usize = 0;
+        for (0..keep) |j| {
+            if (sc[j] >= floor) m += 1;
+        }
+        keep = @max(m, 1);
+    }
+    var z: f32 = 0;
+    for (0..keep) |j| z += e[j];
+    var best: usize = 0;
+    var bs = -std.math.inf(f32);
+    for (0..keep) |j| {
+        rec.ids[j] = ids[j];
+        rec.q[j] = e[j] / z;
+        const g = -@log(-@log(draftUniform(s.seed, position, ids[j])));
+        if (j == 0 or sc[j] + g > bs) {
+            best = j;
+            bs = sc[j] + g;
+        }
+    }
+    rec.n = @intCast(keep);
+    rec.d = @intCast(best);
+    return rec;
+}
+
+/// Host chain (Q4_SPEC_HOST): window x's record from the pass's whole draft logits on the four cards (lof_host).
+fn hostRec(g: *Gen4, x: usize, s: Samp, position: u64) Rec {
+    const h = g.head.?;
+    var vals: [32]f32 = undefined;
+    var ids: [32]u32 = undefined;
+    var n: usize = 0;
+    for (0..R) |r| {
+        const nv: usize = if (h.dv_on) h.dnc[r] else VOCAB_PER;
+        const row: [*]const f32 = @ptrCast(@alignCast(dv.off(h.lof_host[r], x * nv * 4)));
+        for (0..nv) |c| {
+            const v = row[c];
+            if (!std.math.isFinite(v)) continue;
+            if (n == 32 and !(v > vals[31])) continue; // ties: the earlier card and column stays
+            var j = if (n < 32) n else 31;
+            if (n < 32) n += 1;
+            while (j > 0 and v > vals[j - 1]) : (j -= 1) {
+                vals[j] = vals[j - 1];
+                ids[j] = ids[j - 1];
+            }
+            vals[j] = v;
+            ids[j] = if (h.dv_on) h.dmap_host[h.dmoff[r] + c] else @intCast(r * VOCAB_PER + c);
+        }
+    }
+    return drawRec(vals[0..n], ids[0..n], s, position);
+}
 
 const HIN_TAB: usize = 2 * MAXS * 4; // hin_host: ids, positions, then the HL table rows
 
@@ -2197,6 +2307,7 @@ fn loadHead(g: *Gen4) !void {
         h.vh[r] = try d.alloc(MAXS * WIDE * 2);
         h.hin_host[r] = try d.g.hostAlloc(HIN_TAB + MAXS * 8 * 8);
         h.lo_host[r] = try d.g.hostAlloc(MAXS * VOCAB_PER * 4);
+        if (std.c.getenv("Q4_SPEC_HOST") != null) h.lof_host[r] = try d.g.hostAlloc(MAXS * VOCAB_PER * 4);
         h.chain_host[r] = try d.g.hostAlloc(8 * MAXS * 4 + MAXS * 8 * 8);
         h.pairbuf[r] = try d.alloc(4 * 16 * 8);
         h.kpush[r] = try d.kernel(m, "pair_push4", 16);
@@ -2242,6 +2353,8 @@ fn loadHead(g: *Gen4) !void {
         h.dv_on = true;
         std.debug.print("tp4: MTP head drafts over {d} ids ({d} / {d} / {d} / {d} a card)\n", .{ h.dmap_host.len, h.dnc[0], h.dnc[1], h.dnc[2], h.dnc[3] });
     }
+    h.full = std.c.getenv("Q4_SPEC_HOST") != null;
+    if (std.c.getenv("Q4_SPEC_QT")) |v| spec_qt = std.fmt.parseFloat(f32, std.mem.span(v)) catch 1.0;
     g.head = h;
     for (0..R) |r| for (0..R) |q| if (q != r) try g.dev(r).g.makeResident(h.pairbuf[q], 4 * 16 * 8);
 }
@@ -2494,6 +2607,7 @@ fn chainDevice(g: *Gen4, hr: []const Row, k: usize, drafts: *[MAXS][8]u32, slots
     const ids: [*]const i32 = @ptrCast(@alignCast(h.ids_host));
     for (slots, 0..) |sl, x| for (0..k) |i| {
         drafts[sl][i] = @intCast(ids[i * MAXS + x]);
+        h.recs[x][i] = .{};
     };
 }
 
@@ -2543,6 +2657,7 @@ fn headCore(g: *Gen4, rows: []const Row, lasts: []const usize) !void {
         // each draft row's (max, column) over the card's quarter, down to pinned memory (not the logits)
         try d.launch(g.kargmax[r], .{ .x = @intCast(nw) }, .{ h.lo[r], g.best_dev[r].?, @as(i32, @intCast(nv)), @as(i32, @intCast(nv)) });
         try devCopy(d, h.lo_host[r], g.best_dev[r].?, nw * 8);
+        if (h.full) try devCopy(d, h.lof_host[r], h.lo[r], nw * nv * 4);
     }
 }
 
@@ -2884,6 +2999,12 @@ pub fn chainFrom(g: *Gen4, hr: []const Row, k: usize, drafts: *[MAXS][8]u32, slo
         w += 1;
     };
     for (slots, 0..) |sl, i| drafts[sl][0] = d1[i];
+    // sampled windows (Q4_SPEC_HOST): the draft drawn from its record; the draft sits two past the head row
+    for (0..slots.len) |x| h.recs[x][0] = .{};
+    if (h.full) for (slots, 0..) |sl, x| if (h.samp[x]) |s| {
+        h.recs[x][0] = hostRec(g, x, s, last[x].pos + 2);
+        drafts[sl][0] = h.recs[x][0].ids[h.recs[x][0].d];
+    };
     var i: usize = 1;
     while (i < k) : (i += 1) {
         var one: [MAXS]Row = undefined;
@@ -2893,7 +3014,14 @@ pub fn chainFrom(g: *Gen4, hr: []const Row, k: usize, drafts: *[MAXS][8]u32, slo
         try headIn(g, 0, src, slots.len);
         var dn: [MAXS]u32 = undefined;
         try headDecode(g, one[0..slots.len], &dn);
-        for (slots, 0..) |sl, x| drafts[sl][i] = dn[x];
+        for (slots, 0..) |sl, x| {
+            drafts[sl][i] = dn[x];
+            h.recs[x][i] = .{};
+            if (h.full) if (h.samp[x]) |s| {
+                h.recs[x][i] = hostRec(g, x, s, last[x].pos + 2 + i);
+                drafts[sl][i] = h.recs[x][i].ids[h.recs[x][i].d];
+            };
+        }
     }
 }
 

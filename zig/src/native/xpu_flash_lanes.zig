@@ -6,6 +6,7 @@ const lanes = @import("lanes");
 const xq = @import("xpu_flash");
 const snap_host = @import("xpu_qwen27").snap_host; // the host tier's bookkeeping, shared with the 27B
 const be = lanes.backend;
+const spec = @import("xpu_flash_spec.zig");
 const Drafter = xq.drafter.Drafter;
 const Allocator = std.mem.Allocator;
 
@@ -38,6 +39,9 @@ pub const Lanes = struct {
     mask_bits: ?[]u32 = null, // and their grammar bits, gathered
     masked_vals: ?[]f64 = null, // a structured sampled row's allowed candidates
     masked_ids: ?[]u64 = null,
+    dist: spec.Dist = .{}, // a sampled verify row's target, for the rejection rule
+    spec_rows: u64 = 0, // sampled draft rows decided by the rejection rule, and those kept
+    spec_kept: u64 = 0,
     drawn: [ring]u32 = undefined,
     next: u64 = 0,
     ids: [16]u32 = undefined, // the last verify's rows, window after window
@@ -669,7 +673,24 @@ pub const Lanes = struct {
         var row: u32 = 0;
         for (windows, out, 0..) |w, o, i| {
             const words = if (w.masks.len > 0) w.masks.len / b.widths[i] else 0;
+            // sampled chain windows with head drafts that carry records: the rejection rule (xpu_flash_spec.zig) to the
+            // first rejection; rows after it, the bonus row and host tokens: the stream's keyed draw
+            var live = w.parents == null and words == 0 and if (w.stream.sampling) |sp| spec.applies(sp) else false;
             for (0..b.widths[i]) |j| {
+                if (live and j < w.held) {
+                    const rec = &b.runner.held_rec[b.wslots[i]][j];
+                    if (rec.n > 0) {
+                        const sp = w.stream.sampling.?;
+                        try spec.target(try r.rowLogits(row), sp, &b.dist);
+                        const d = b.ids[b.wfirst[i] + 1 + j];
+                        const t = try spec.decide(&b.dist, d, rec, sp, w.positions[j]);
+                        o.sampled[j] = t;
+                        b.spec_rows += 1;
+                        if (t == d) b.spec_kept += 1 else live = false;
+                        row += 1;
+                        continue;
+                    }
+                }
                 if (words > 0 and w.stream.sampling == null) {
                     o.sampled[j] = mtok[mi];
                     mi += 1;
@@ -887,7 +908,13 @@ pub const Lanes = struct {
                 for (rows, 0..) |row, j| if (row != j) return error.TreesNotBuilt;
                 kept = @intCast(rows.len);
             } else first = try b.value(q.first orelse return error.NoFirstToken);
-            reqs[i] = .{ .slot = slot, .kept = kept, .follow = q.follow, .first = first, .start = q.start, .depth = q.depth };
+            // a sampled stream the verify's rejection rule covers drafts from the head's distribution; every other one
+            // (greedy, structured, top_k 0 or > 256) its argmax, which exact match verifies at least as well
+            var samp: ?xq.Runner.Samp = null;
+            if (q.stream.sampling) |sp| if (spec.applies(sp) and q.stream.grammar == null) {
+                samp = .{ .seed = sp.seed, .temperature = @floatCast(sp.temperature), .top_k = sp.top_k, .top_p = @floatCast(sp.top_p), .min_p = @floatCast(sp.min_p) };
+            };
+            reqs[i] = .{ .slot = slot, .kept = kept, .follow = q.follow, .first = first, .start = q.start, .depth = q.depth, .samp = samp };
         }
         try b.runner.drafts(reqs[0..requests.len]);
     }

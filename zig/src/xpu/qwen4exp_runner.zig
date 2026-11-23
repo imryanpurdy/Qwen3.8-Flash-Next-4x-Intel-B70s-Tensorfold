@@ -125,6 +125,7 @@ pub const Runner = struct {
     ids32: [l1.TMAX]i32 = @splat(0),
     // MTP: each slot's held drafts, and whether its last trunk row waits (the head's hlast) for its next token
     held: [MAX_SLOTS][8]u32 = undefined,
+    held_rec: [MAX_SLOTS][8]tp4.Rec = undefined, // each held draft's record (n 0: an argmax draft)
     nheld: [MAX_SLOTS]u32 = @splat(0),
     hpend: [MAX_SLOTS]bool = @splat(false),
     vwins: [16]struct { slot: u32, first: u32, width: u32 } = undefined, // the last verify's windows
@@ -471,7 +472,10 @@ pub const Runner = struct {
 
     /// One stream's draft request: its kept rows of the last verify (`kept`, their next tokens in `follow`) or, with
     /// kept null, its prompt's last row with the first drawn token `first`; then `depth` drafts held for it.
-    pub const DraftReq = struct { slot: u32, kept: ?u32, follow: []const u32, first: u32 = 0, start: u64, depth: u32 };
+    /// `samp`: the stream's sampled-draft rule (null: argmax drafts, for greedy streams and those verified by exact match).
+    pub const DraftReq = struct { slot: u32, kept: ?u32, follow: []const u32, first: u32 = 0, start: u64, depth: u32, samp: ?tp4.Samp = null };
+    pub const Samp = tp4.Samp;
+    pub const Rec = tp4.Rec;
 
     /// The head absorbs every request's rows in one pass and chains to the deepest request's depth; each slot holds
     /// its first `depth` drafts (held[slot]) for its next verify window.
@@ -525,10 +529,12 @@ pub const Runner = struct {
             r.hpend[q.slot] = false;
         }
         var out: [MAX_SLOTS][8]u32 = undefined;
+        for (reqs, 0..) |q, x| h.samp[x] = q.samp;
         try tp4.chainFrom(g4, hr[0..n], depth, &out, slots[0..reqs.len]);
-        for (reqs) |q| {
+        for (reqs, 0..) |q, x| {
             const k = @min(q.depth, MTP_DRAFTS);
             @memcpy(r.held[q.slot][0..k], out[q.slot][0..k]);
+            @memcpy(r.held_rec[q.slot][0..k], h.recs[x][0..k]);
             r.nheld[q.slot] = k;
         }
     }
