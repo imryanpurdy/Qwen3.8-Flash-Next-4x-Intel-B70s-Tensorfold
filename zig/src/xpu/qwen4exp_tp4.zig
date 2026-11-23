@@ -145,6 +145,11 @@ pub const MAXS: usize = 16;
 /// Load the MTP head (the server's drafter switch; Q4_MTP=1 does the same for the harness), set before init.
 pub var mtp_on = false;
 var kprof_done = false; // Q4_KPROF: the batched profile prints once
+var head_prof_set = false; // Q4_KPROF_HEAD: which head graph carries the events, and how often it has replayed
+var head_prof_done = false;
+var head_prof_at: usize = 0;
+var head_prof_card: usize = 0;
+var head_prof_replays: usize = 0;
 
 /// The server's pool: slots hold no pages until a stream starts (Gen4.poolEnsure), and the pool's capacity is set
 /// once everything else is allocated (poolCapacity). false (the harness): every slot mapped at the full context.
@@ -265,9 +270,13 @@ pub const Gen4 = struct {
         dv.mx_m4 = std.c.getenv("Q4_MX_M2") == null;
         dv.mxr_on = std.c.getenv("Q4_MXR_OFF") == null;
         dv.xmx_on = if (std.c.getenv("Q4_XMX")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
-        // prompt tile GEMMs: off (the 1,024-step gate: with them cosine mean 0.99782 / p01 0.97273, under the control's;
-        // without them 0.99818 / 0.98153, PASS). Q4_TILE=1 for the investigation.
-        dv.tile_on = dv.xmx_on and if (std.c.getenv("Q4_TILE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+        // prompt tile GEMMs, on by default: the 16-bit tiles and the MXFP8 tile (rewritten to gemm_mx's arithmetic,
+        // 2026-11-23) both give the plain path's bits (the 1,024-step gate's logits byte for byte), a prompt chunk
+        // 803 -> 620 ms. The first MXFP8 tile (activations bf16 -> fp16, block-scaled DPAS sums) failed the gate.
+        // Q4_TILE=0: neither; =w16 / =mx: one family alone.
+        const tv: []const u8 = if (std.c.getenv("Q4_TILE")) |v| std.mem.span(v) else "1";
+        dv.tile_on = dv.xmx_on and (std.mem.eql(u8, tv, "1") or std.mem.eql(u8, tv, "w16"));
+        dv.tile_mx = dv.xmx_on and (std.mem.eql(u8, tv, "1") or std.mem.eql(u8, tv, "mx"));
         dv.mxr_wide = if (std.c.getenv("Q4_MXR_WIDE") != null) 1 else 0;
         dv.mx_dpas = if (std.c.getenv("Q4_MX_DPAS")) |v| std.fmt.parseInt(u8, std.mem.span(v), 10) catch 1 else 0;
         if (std.c.getenv("Q4_GEN_HDUMP")) |e| g.hdump = std.mem.span(e);
@@ -2417,6 +2426,9 @@ fn chainDevice(g: *Gen4, hr: []const Row, k: usize, drafts: *[MAXS][8]u32, slots
         defer g.batched = was;
         g.recording = true;
         defer g.recording = false;
+        const hk: ?usize = if (std.c.getenv("Q4_KPROF_HEAD")) |v| (std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0) % R else null;
+        const profiled = hk != null and !head_prof_set;
+        if (profiled) try dv.kprofBegin(g.dev(hk.?));
         try headBody(g, hr, lasts[0..nl]);
         try pairPick(g, nw, 0);
         var one: [MAXS]Row = undefined;
@@ -2433,6 +2445,13 @@ fn chainDevice(g: *Gen4, hr: []const Row, k: usize, drafts: *[MAXS][8]u32, slots
             try headCore(g, one[0..nw], ones[0..nw]);
             try pairPick(g, nw, i);
         }
+        if (profiled) {
+            dv.kprofPause();
+            head_prof_set = true;
+            head_prof_at = at;
+            head_prof_card = hk.?;
+            head_prof_replays = 0;
+        }
         for (0..R) |r| try ze.check(g.dev(r).g.api.zeCommandListClose(ng.regs[r]));
         ng.used = g.xr;
         g.xr = 0;
@@ -2445,6 +2464,20 @@ fn chainDevice(g: *Gen4, hr: []const Row, k: usize, drafts: *[MAXS][8]u32, slots
     const G = gr.?;
     g.hclock += 1;
     G.last = g.hclock;
+    var prof = false;
+    if (head_prof_set and !head_prof_done and G == &(g.hgraphs[head_prof_at].?)) {
+        head_prof_replays += 1;
+        const want: usize = if (std.c.getenv("Q4_KPROF_B")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 12 else 12;
+        if (head_prof_replays == want) {
+            prof = true;
+            head_prof_done = true;
+            for (dv.kp.ev[0..dv.kp.n]) |e| try ze.check(g.dev(head_prof_card).g.api.zeEventHostReset(e));
+        }
+    }
+    defer if (prof) {
+        std.debug.print("tp4: draft chain replay ({d} rows, depth {d}), kernel profile of card {d}:\n", .{ B, k, head_prof_card });
+        dv.kprofEnd(g.dev(head_prof_card)) catch {};
+    };
     for (0..R) |r| try g.dev(r).sync();
     for (0..R) |r| {
         var one_ = [1]ze.H{G.regs[r]};
@@ -2539,7 +2572,19 @@ fn headReplay(g: *Gen4, rows: []const Row, lasts: []const usize) !void {
         };
         g.recording = true;
         defer g.recording = false;
+        // Q4_KPROF_HEAD=card: the first head graph recorded carries that card's timestamp events (printed at its
+        // Q4_KPROF_B-th replay, default 12); nothing else gets events
+        const hk: ?usize = if (std.c.getenv("Q4_KPROF_HEAD")) |v| (std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0) % R else null;
+        const profiled = hk != null and !head_prof_set;
+        if (profiled) try dv.kprofBegin(g.dev(hk.?));
         try headBody(g, rows, lasts);
+        if (profiled) {
+            dv.kprofPause();
+            head_prof_set = true;
+            head_prof_at = at;
+            head_prof_card = hk.?;
+            head_prof_replays = 0;
+        }
         for (0..R) |r| try ze.check(g.dev(r).g.api.zeCommandListClose(ng.regs[r]));
         ng.used = g.xr;
         g.xr = 0;
@@ -2551,6 +2596,20 @@ fn headReplay(g: *Gen4, rows: []const Row, lasts: []const usize) !void {
     const G = gr.?;
     g.hclock += 1;
     G.last = g.hclock;
+    var prof = false;
+    if (head_prof_set and !head_prof_done and G == &(g.hgraphs[head_prof_at].?)) {
+        head_prof_replays += 1;
+        const want: usize = if (std.c.getenv("Q4_KPROF_B")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 12 else 12;
+        if (head_prof_replays == want) {
+            prof = true;
+            head_prof_done = true;
+            for (dv.kp.ev[0..dv.kp.n]) |e| try ze.check(g.dev(head_prof_card).g.api.zeEventHostReset(e));
+        }
+    }
+    defer if (prof) {
+        std.debug.print("tp4: head chain replay ({d} rows), kernel profile of card {d}:\n", .{ B, head_prof_card });
+        dv.kprofEnd(g.dev(head_prof_card)) catch {};
+    };
     // the head's input rows (headIn) went up on the immediate lists: drained before the queues read them
     for (0..R) |r| try g.dev(r).sync();
     for (0..R) |r| {

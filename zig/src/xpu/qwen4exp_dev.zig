@@ -376,6 +376,11 @@ pub fn kprofBegin(d: *Dev) !void {
     kp.dev = d;
 }
 
+/// Stop attaching events to new launches, keeping the ones already attached (a recorded graph's) for kprofEnd.
+pub fn kprofPause() void {
+    kp.dev = null;
+}
+
 /// After the device drained: busy (sum of kernel durations), span (first start to last end), the
 /// top kernels by GPU time.
 pub fn kprofEnd(d: *Dev) !void {
@@ -621,7 +626,8 @@ pub fn gemm32(d: *Dev, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usize,
 const gemv_rows = 8;
 
 /// Prompt chunks (rows > 32) on the XMX tile GEMMs (Q4_TILE=0: the old tiles).
-pub var tile_on = false;
+pub var tile_on = false; // the 16-bit tile GEMMs (bf16 x bf16, fp16 x fp16) for prompt rows
+pub var tile_mx = false; // the MXFP8 tile GEMM (activations converted to fp16) for prompt rows
 
 fn tileArgs(x: *anyopaque, k: usize, rows: usize, n: usize, out_mode: i32, yld: usize) struct { g: ze.GroupCount } {
     _ = x;
@@ -668,7 +674,7 @@ pub const MxW = struct { v: *anyopaque, s: *anyopaque };
 pub fn gemmMx(d: *Dev, x: *anyopaque, w: MxW, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize, x_f16: bool) !void {
     const args = .{ x, @as(i32, @intCast(k)), w.v, w.s, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)) };
     if (xmxPick(rows, k)) |v| return d.launch(d.k.mxx[v][@intFromBool(x_f16)], .{ .x = @intCast((n + 15) / 16) }, args);
-    if (tile_on and rows > 32 and k % 32 == 0) return d.launch(d.k.tile_mx[@intFromBool(x_f16)], .{ .x = @intCast((n + 127) / 128), .y = @intCast((rows + 63) / 64) }, args);
+    if (tile_mx and rows > 32 and k % 32 == 0) return d.launch(d.k.tile_mx[@intFromBool(x_f16)], .{ .x = @intCast((n + 127) / 128), .y = @intCast((rows + 63) / 64) }, args);
     if (rows <= gemv_rows and k % 16 == 0 and std.c.getenv("Q4_NO_GEMV") == null) {
         const f = gemv_force;
         if (f.len > 0) return if (f[1] == '8')

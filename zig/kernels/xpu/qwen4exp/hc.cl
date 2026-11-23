@@ -1806,10 +1806,16 @@ KERNEL(256) void row_argmax(global const float *L, global float2 *OUT, int N, in
 Q4_GEMM_W16_TILE(bf16, intel_sub_group_bf16_bf16_matrix_mad_k16)
 Q4_GEMM_W16_TILE(f16, intel_sub_group_f16_f16_matrix_mad_k16)
 
-#define Q4_GEMM_MX_TILE(SFX, XH)                                                                   \
+// gemm_mx_tile: gemm_mx_*'s arithmetic (each 16-k step's B decoded to bf16 or fp16 as e4m3 x its block scale, exact
+// for bf16, the A rows as stored, one DPAS a step into the running total) on the 32-row x 32-column sub-group tile of
+// gemm_w16_tile. The earlier form (activations bf16 -> fp16, a 32-k block's DPAS sum scaled into the total) failed
+// the 1,024-step CPU-reference gate; this one is meant to give gemm_mx's bits, checked against them.
+#define Q4_GEMM_MX_TILE(SFX, MAD, BCVT)                                                            \
   __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(128, 1, 1)))  \
   kernel void gemm_mx_tile_##SFX(global const ushort *X, int ald, global const uchar *W, global const uchar *S, \
                                  global void *Y, int M, int N, int K, int out_mode, int yld) {     \
+    local float lut[256];                                                                          \
+    mx_lut(lut);                                                                                   \
     const int lane = get_sub_group_local_id(), sg = get_sub_group_id();                            \
     const int m0 = get_group_id(1) * 64 + (sg / 4) * 32, n0 = get_group_id(0) * 128 + (sg % 4) * 32; \
     float8 acc[4][2];                                                                              \
@@ -1817,42 +1823,23 @@ Q4_GEMM_W16_TILE(f16, intel_sub_group_f16_f16_matrix_mad_k16)
     const int na = min(n0 + lane, N - 1), nbb = min(n0 + 16 + lane, N - 1);                         \
     global const uchar *wr0 = W + (long)na * K, *wr1 = W + (long)nbb * K;                          \
     global const uchar *sr0 = S + (long)na * (K / 32), *sr1 = S + (long)nbb * (K / 32);            \
-    for (int k0 = 0; k0 < K; k0 += 32) {                                                           \
-      const uint8 w0 = vload8(0, (global const uint *)(wr0 + k0));                                 \
-      const uint8 w1 = vload8(0, (global const uint *)(wr1 + k0));                                 \
-      const float sc0 = mx_scale(sr0[k0 >> 5]) * 256.0f, sc1 = mx_scale(sr1[k0 >> 5]) * 256.0f;   \
-      int8 bl0, bh0, bl1, bh1;                                                                     \
-      {                                                                                            \
-        const int2 q0 = e4m3x4_h(w0.s0), q1 = e4m3x4_h(w0.s1), q2 = e4m3x4_h(w0.s2), q3 = e4m3x4_h(w0.s3); \
-        const int2 q4 = e4m3x4_h(w0.s4), q5 = e4m3x4_h(w0.s5), q6 = e4m3x4_h(w0.s6), q7 = e4m3x4_h(w0.s7); \
-        bl0 = (int8)(q0.x, q0.y, q1.x, q1.y, q2.x, q2.y, q3.x, q3.y);                              \
-        bh0 = (int8)(q4.x, q4.y, q5.x, q5.y, q6.x, q6.y, q7.x, q7.y);                              \
-      }                                                                                            \
-      {                                                                                            \
-        const int2 q0 = e4m3x4_h(w1.s0), q1 = e4m3x4_h(w1.s1), q2 = e4m3x4_h(w1.s2), q3 = e4m3x4_h(w1.s3); \
-        const int2 q4 = e4m3x4_h(w1.s4), q5 = e4m3x4_h(w1.s5), q6 = e4m3x4_h(w1.s6), q7 = e4m3x4_h(w1.s7); \
-        bl1 = (int8)(q0.x, q0.y, q1.x, q1.y, q2.x, q2.y, q3.x, q3.y);                              \
-        bh1 = (int8)(q4.x, q4.y, q5.x, q5.y, q6.x, q6.y, q7.x, q7.y);                              \
-      }                                                                                            \
+    for (int k0 = 0; k0 + 16 <= K; k0 += 16) {                                                     \
+      const int8 b0 = BCVT(lut, wr0 + k0, mx_scale(sr0[k0 >> 5]));                                 \
+      const int8 b1 = BCVT(lut, wr1 + k0, mx_scale(sr1[k0 >> 5]));                                 \
       _Pragma("unroll") for (int t = 0; t < 4; ++t) {                                              \
-        short8 a0, a1;                                                                             \
+        short8 a;                                                                                  \
         _Pragma("unroll") for (int r = 0; r < 8; ++r) {                                            \
-          const long xo = (long)min(m0 + t * 8 + r, M - 1) * ald + k0;                             \
-          a0[r] = XH(intel_sub_group_block_read_us((global const ushort *)(X + xo)));              \
-          a1[r] = XH(intel_sub_group_block_read_us((global const ushort *)(X + xo + 16)));         \
+          const int m = min(m0 + t * 8 + r, M - 1);                                                \
+          a[r] = as_short(intel_sub_group_block_read_us((global const ushort *)(X + (long)m * ald + k0))); \
         }                                                                                          \
-        float8 p0 = intel_sub_group_f16_f16_matrix_mad_k16(a0, bl0, (float8)(0.0f));              \
-        p0 = intel_sub_group_f16_f16_matrix_mad_k16(a1, bh0, p0);                                  \
-        float8 p1 = intel_sub_group_f16_f16_matrix_mad_k16(a0, bl1, (float8)(0.0f));               \
-        p1 = intel_sub_group_f16_f16_matrix_mad_k16(a1, bh1, p1);                                  \
-        acc[t][0] = fma(p0, (float8)(sc0), acc[t][0]);                                             \
-        acc[t][1] = fma(p1, (float8)(sc1), acc[t][1]);                                             \
+        acc[t][0] = MAD(a, b0, acc[t][0]);                                                         \
+        acc[t][1] = MAD(a, b1, acc[t][1]);                                                         \
       }                                                                                            \
     }                                                                                              \
     TILE_STORE(Y, M, N, yld, out_mode, m0, n0, acc)                                                \
   }
-Q4_GEMM_MX_TILE(bf16, XH_BF)
-Q4_GEMM_MX_TILE(f16, XH_F16)
+Q4_GEMM_MX_TILE(bf16, intel_sub_group_bf16_bf16_matrix_mad_k16, mx_b_bf16)
+Q4_GEMM_MX_TILE(f16, intel_sub_group_f16_f16_matrix_mad_k16, mx_b_f16)
 
 // ---- the prompt-chunk exchange as reduce-scatter + all-gather (half the bytes of the 3-way push, the same sums):
 // ar_rs_push3: quarter Q[t] of this rank's partial into its slot on peer t (each peer sums its own quarter);
