@@ -1661,3 +1661,50 @@ kernel void hc_upmix_x(global const ushort *ACT, global const ushort *W, global 
     if (X16) X16[(long)r * Q4_HC_D + d] = convert_half(m);
   }
 }
+
+// ---- keepWindows in two launches a card: every (window, GDN layer) entry of TAB (10 u64 each: Q, K, V, G, BETA, S,
+// CIN, P, kept rows, 0) at once. gdn_keep_step: gdn_step's recurrence over the entry's kept rows, the stream's state
+// in place (grid 16, GV, entries); gdn_keep_conv: the conv window moved over them (grid n / 256, entries).
+KERNEL(16) void gdn_keep_step(global const ulong *TAB, int GK, int GV) {
+  const int vb = get_group_id(0), h = get_group_id(1), lane = get_sub_group_local_id();
+  global const ulong *e = TAB + (long)get_group_id(2) * 10;
+  global const ushort *Q = (global const ushort *)e[0];
+  global const ushort *K = (global const ushort *)e[1];
+  global const ushort *V = (global const ushort *)e[2];
+  global const float *G = (global const float *)e[3];
+  global const float *BETA = (global const float *)e[4];
+  global float *S = (global float *)e[5];
+  const int T = (int)e[8], kh = h / (GV / GK);
+  float s[8][8];
+  for (int r = 0; r < 8; r++)
+    for (int i = 0; i < 8; i++) s[r][i] = S[((long)h * 128 + vb * 8 + r) * 128 + i * 16 + lane];
+  for (int t = 0; t < T; t++) {
+    float q[8], k[8];
+    for (int i = 0; i < 8; i++) {
+      q[i] = bf2f(Q[((long)t * GK + kh) * 128 + i * 16 + lane]);
+      k[i] = bf2f(K[((long)t * GK + kh) * 128 + i * 16 + lane]);
+    }
+    const float g = G[(long)t * GV + h], beta = BETA[(long)t * GV + h];
+    for (int r = 0; r < 8; r++) {
+      float mem = 0.0f;
+      for (int i = 0; i < 8; i++) {
+        s[r][i] *= g;
+        mem += s[r][i] * k[i];
+      }
+      mem = sub_group_reduce_add(mem);
+      const float u = (bf2f(V[((long)t * GV + h) * 128 + vb * 8 + r]) - mem) * beta;
+      for (int i = 0; i < 8; i++) s[r][i] += k[i] * u;
+    }
+  }
+  for (int r = 0; r < 8; r++)
+    for (int i = 0; i < 8; i++) S[((long)h * 128 + vb * 8 + r) * 128 + i * 16 + lane] = s[r][i];
+}
+KERNEL(256) void gdn_keep_conv(global const ulong *TAB, int ld, int n) {
+  const int i = get_global_id(0);
+  global const ulong *e = TAB + (long)get_group_id(1) * 10;
+  global half *CIN = (global half *)e[6];
+  global const half *P = (global const half *)e[7];
+  const int j = (int)e[8];
+  if (i >= n) return;
+  for (int r = 0; r < 3; r++) CIN[(long)r * n + i] = (j + r < 3) ? CIN[(long)(j + r) * n + i] : P[(long)(j + r - 3) * ld + i];
+}

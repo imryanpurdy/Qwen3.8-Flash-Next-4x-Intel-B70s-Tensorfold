@@ -4458,11 +4458,25 @@ pub fn runGen() !void {
         var dec_ns: i64 = 0;
         var cur: []f32 = pl;
         var cur_owned = false;
-        while (steps < ngen) : (steps += 1) {
+        // Q4_GEN_FORCE=ids.json: teacher-forced as gen4's (step i's logits written, then the file's i-th id fed): the
+        // single-card control along the CPU reference's path (tools/fn_ref/fid_refpath.py)
+        var force: ?[]u32 = null;
+        defer if (force) |f| gpa.free(f);
+        if (std.c.getenv("Q4_GEN_FORCE")) |v| {
+            const js = try readWhole(std.mem.span(v));
+            defer gpa.free(js);
+            var list = std.ArrayList(u32).empty;
+            var it = std.mem.tokenizeAny(u8, js, "[], \n");
+            while (it.next()) |tk| try list.append(gpa, try std.fmt.parseInt(u32, tk, 10));
+            force = try list.toOwnedSlice(gpa);
+        }
+        const nsteps = if (force) |f| @min(ngen, f.len) else ngen;
+        while (steps < nsteps) : (steps += 1) {
             if (logdump) |fd| try tp4m.writeAll(fd, std.mem.sliceAsBytes(cur[0..VOCAB]));
+            if (force) |f| next = f[steps];
             try out.append(gpa, next);
             if (logdump == null and (next == 248046 or next == 248044)) break;
-            if (steps + 1 == ngen) break;
+            if (steps + 1 == nsteps) break;
             ids32[0] = @intCast(next);
             const t1 = nowNs();
             const l1r = try forward(&g, ids32[0..1], 1, nrows + steps, null);

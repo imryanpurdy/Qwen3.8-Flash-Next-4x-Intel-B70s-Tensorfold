@@ -192,12 +192,18 @@ pub const Gen4 = struct {
     gstash: [R]?*anyopaque = @splat(null), // batched steps: each GDN layer's projection and q/k/v/g/beta rows (a window's keep replays them)
     spare: [R]?*anyopaque = @splat(null), // a verify window's end GDN state: written, never read (the keep replays the kept rows)
     kconvkeep: [R]ze.H = @splat(null),
+    kkeepstep: [R]ze.H = @splat(null), // gdn_keep_step / gdn_keep_conv: keepWindows' two launches a card
+    kkeepconv: [R]ze.H = @splat(null),
+    keep_host: [R]?*anyopaque = @splat(null), // pinned: their entry table
+    keep_tab: [R]?*anyopaque = @splat(null),
     tailbak: [MAXS]?*anyopaque = @splat(null), // card 0: a window slot's PLE window as the verify found it
     wins: [MAXS]WinRec = undefined, // the last forwardMulti's windows (keepWindows)
     nwins: usize = 0,
     win_ids: [MAXS]i32 = undefined,
     mtp: bool = false, // Q4_MTP / the server's drafter: the MTP head loaded (layer HL) with its per-slot caches
     head: ?*Head = null,
+    hgraphs: [NBG]?GraphH = @splat(null), // the head's recorded passes, keyed by their rows' slots in order
+    hclock: u64 = 0,
 
     pub fn dev(g: *Gen4, r: usize) *dv.Dev {
         return &g.tp.devs[r];
@@ -297,6 +303,10 @@ pub const Gen4 = struct {
             g.convscr[r] = try d.alloc(MAXS * 3 * NCONV_L * 2);
             g.kcommit[r] = try d.kernel(try d.module(img.hc[0..]), "gdn_conv_commit", 256);
             g.kconvkeep[r] = try d.kernel(try d.module(img.hc[0..]), "gdn_conv_keep", 256);
+            g.kkeepstep[r] = try d.kernel(try d.module(img.hc[0..]), "gdn_keep_step", 16);
+            g.kkeepconv[r] = try d.kernel(try d.module(img.hc[0..]), "gdn_keep_conv", 256);
+            g.keep_host[r] = try d.g.hostAlloc(MAXS * NLY * 10 * 8);
+            g.keep_tab[r] = try d.alloc(MAXS * NLY * 10 * 8);
             g.spare[r] = try d.alloc(GV_L * 128 * 128 * 4);
             {
                 const z = try gpa.alloc(u8, NLY * STASH_L);
@@ -1406,26 +1416,32 @@ pub fn keepWindows(g: *Gen4, keep: []const usize) !void {
     for (g.wins[0..g.nwins], keep) |w, j| if (j == 0 or j > w.width) return error.BadKeep;
     for (0..R) |r| {
         const d = g.dev(r);
+        // every (window, GDN layer) entry in one table, two launches
+        const tab: [*]u64 = @ptrCast(@alignCast(g.keep_host[r].?));
+        var ne: usize = 0;
         for (g.wins[0..g.nwins], keep) |w, j| {
             if (w.width == 1) continue;
             const st = &g.st[r][w.slot];
             for (0..NLY) |li| {
                 if (l1.isAttnLayer(li)) continue;
-                const s0 = st.s0[li] orelse return error.NotLoaded;
-                try d.launch(d.k.gdn_step, .{ .x = 16, .y = GV_L, .z = 1 }, .{
-                    dv.off(stashAt(g, r, li, ST_Q), w.first * NQK_L * 2), dv.off(stashAt(g, r, li, ST_K), w.first * NQK_L * 2),
-                    dv.off(stashAt(g, r, li, ST_V), w.first * VD_L * 2),  dv.off(stashAt(g, r, li, ST_G), w.first * GV_L * 4),
-                    dv.off(stashAt(g, r, li, ST_B), w.first * GV_L * 4),  s0,
-                    s0,                                                   g.cd[r].ga.y,
-                    @as(i32, @intCast(j)),                                @as(?*anyopaque, null),
-                    @as(?*anyopaque, null),                               @as(?*anyopaque, null),
-                    @as(?*anyopaque, null),
-                });
-                try d.launch(g.kconvkeep[r], .{ .x = NCONV_L / 256 }, .{
-                    st.cin[li] orelse return error.NotLoaded, dv.off(stashAt(g, r, li, ST_P), w.first * GDN_IN_L * 2),
-                    @as(i32, GDN_IN_L), @as(i32, @intCast(j)), @as(i32, NCONV_L),
-                });
+                const e = tab[ne * 10 ..][0..10];
+                e.* = .{
+                    @intFromPtr(dv.off(stashAt(g, r, li, ST_Q), w.first * NQK_L * 2)), @intFromPtr(dv.off(stashAt(g, r, li, ST_K), w.first * NQK_L * 2)),
+                    @intFromPtr(dv.off(stashAt(g, r, li, ST_V), w.first * VD_L * 2)),  @intFromPtr(dv.off(stashAt(g, r, li, ST_G), w.first * GV_L * 4)),
+                    @intFromPtr(dv.off(stashAt(g, r, li, ST_B), w.first * GV_L * 4)),  @intFromPtr(st.s0[li] orelse return error.NotLoaded),
+                    @intFromPtr(st.cin[li] orelse return error.NotLoaded),             @intFromPtr(dv.off(stashAt(g, r, li, ST_P), w.first * GDN_IN_L * 2)),
+                    j,                                                                 0,
+                };
+                ne += 1;
             }
+        }
+        if (ne > 0) {
+            try devCopy(d, g.keep_tab[r].?, g.keep_host[r].?, ne * 10 * 8);
+            try d.launch(g.kkeepstep[r], .{ .x = 16, .y = GV_L, .z = @intCast(ne) }, .{ g.keep_tab[r].?, @as(i32, GK_L), @as(i32, GV_L) });
+            try d.launch(g.kkeepconv[r], .{ .x = NCONV_L / 256, .y = @intCast(ne) }, .{ g.keep_tab[r].?, @as(i32, GDN_IN_L), @as(i32, NCONV_L) });
+        }
+        for (g.wins[0..g.nwins], keep) |w, j| {
+            if (w.width == 1) continue;
             if (r == 0) if (g.ple) |p| {
                 try d.launch(p.k_tail, .{ .x = @intCast(pleref.NT), .y = @intCast(WIDE / 256) }, .{
                     g.tailbak[w.slot].?, dv.off(p.normed, w.first * WIDE * 2), g.tails[w.slot][0].?, @as(i32, @intCast(j)),
@@ -2002,39 +2018,17 @@ pub fn headPrefill(g: *Gen4, toks: []const i32, pos0: usize) !void {
 /// streams in hin): attention over each slot's head cache, the MoE, the mixer, then each window's last row
 /// projected through the trunk's lm_head: drafts[w], the first maximum over the vocabulary. Window w's last
 /// head-layer row lands in hout[w] (the next draft's input streams).
-pub fn headDecode(g: *Gen4, rows: []const Row, drafts: []u32) !void {
+/// A head pass recorded for one ordered set of rows' slots (its window shape follows from them).
+const GraphH = struct { key: [MAXS]u8, n: usize, regs: [R]ze.H, used: usize, last: u64 };
+
+/// headDecode's launches, appended to each card's current list: the pinned inputs up, the pass, the scored rows'
+/// logits down to pinned memory.
+fn headBody(g: *Gen4, rows: []const Row, lasts: []const usize) !void {
+    const h = g.head.?;
     const B = rows.len;
-    if (B == 0 or B > MAXS) return error.TooManyRows;
-    const h = g.head orelse return error.NoHead;
-    errdefer endForward(g) catch {};
-    var wf: [MAXS]usize = undefined;
-    var ww: [MAXS]usize = undefined;
-    winShape(rows, &wf, &ww);
-    var lasts: [MAXS]usize = undefined;
-    var nw: usize = 0;
-    for (0..B) |b| if (wf[b] + ww[b] - 1 == b) {
-        lasts[nw] = b;
-        nw += 1;
-    };
-    const was = g.batched;
-    g.batched = true;
-    defer g.batched = was;
-    // ids, positions and the head's table rows from pinned words, appended (no host wait until the pass drains)
+    const nw = lasts.len;
     for (0..R) |r| {
         const d = g.dev(r);
-        const w: [*]i32 = @ptrCast(@alignCast(h.hin_host[r]));
-        const t: [*]u64 = @ptrCast(@alignCast(dv.off(h.hin_host[r], HIN_TAB)));
-        for (rows, 0..) |row, b| {
-            w[b] = row.id;
-            w[MAXS + b] = @intCast(row.pos);
-            const st = &g.st[r][row.slot];
-            const e = t[b * 8 ..][0..8];
-            @memset(e, 0);
-            e[0] = @intFromPtr(st.kc[HL] orelse return error.NotLoaded);
-            e[1] = @intFromPtr(st.vc[HL] orelse return error.NotLoaded);
-            e[6] = wf[b];
-            e[7] = ww[b];
-        }
         try devCopy(d, g.cd[r].ids, h.hin_host[r], B * 4);
         try devCopy(d, g.cd[r].aa.pos, dv.off(h.hin_host[r], MAXS * 4), B * 4);
         try devCopy(d, mtOf(g, r, HL), dv.off(h.hin_host[r], HIN_TAB), B * 8 * 8);
@@ -2058,13 +2052,107 @@ pub fn headDecode(g: *Gen4, rows: []const Row, drafts: []u32) !void {
         const d = g.dev(r);
         const cd = &g.cd[r];
         if (fsum) try dv.hcWritebackSum(d, cd.a, h.mix[r], B, lastSlots(g, r)) else try dv.hcWriteback(d, cd.a, h.mix[r], B);
-        for (lasts[0..nw], 0..) |b, w| try devCopy(d, dv.off(h.hout[r], w * WIDE * 2), dv.off(cd.a.h, b * WIDE * 2), WIDE * 2);
+        for (lasts, 0..) |b, w| try devCopy(d, dv.off(h.hout[r], w * WIDE * 2), dv.off(cd.a.h, b * WIDE * 2), WIDE * 2);
         try dv.hcReadout(d, cd.a, h.mix[r], B, false);
-        for (lasts[0..nw], 0..) |b, w| try devCopy(d, dv.off(h.lmx[r], w * D * 2), dv.off(cd.a.mixed, b * D * 2), D * 2);
+        for (lasts, 0..) |b, w| try devCopy(d, dv.off(h.lmx[r], w * D * 2), dv.off(cd.a.mixed, b * D * 2), D * 2);
         try dv.gemmBf16(d, h.lmx[r], g.vs.lm[r], h.lo[r], nw, VOCAB_PER, D, 0, VOCAB_PER);
         try devCopy(d, h.lo_host[r], h.lo[r], nw * VOCAB_PER * 4);
     }
-    try endForward(g);
+}
+
+/// headBody recorded once per ordered slot set (as recordB does for the trunk), then replayed on the cards' queues.
+fn headReplay(g: *Gen4, rows: []const Row, lasts: []const usize) !void {
+    const B = rows.len;
+    var key: [MAXS]u8 = @splat(0xff);
+    for (rows, 0..) |row, b| key[b] = @intCast(row.slot);
+    var gr: ?*GraphH = null;
+    for (&g.hgraphs) |*e| if (e.*) |*x| if (x.n == B and std.mem.eql(u8, &x.key, &key)) {
+        gr = x;
+    };
+    if (gr == null) {
+        var at: usize = 0;
+        for (g.hgraphs, 0..) |e, i| {
+            if (e == null) {
+                at = i;
+                break;
+            }
+            if (e.?.last < g.hgraphs[at].?.last) at = i;
+        }
+        var ng: GraphH = if (g.hgraphs[at]) |old| old else undefined;
+        const fresh = g.hgraphs[at] == null;
+        var imms: [R]ze.H = undefined;
+        for (0..R) |r| {
+            const d = g.dev(r);
+            if (fresh) ng.regs[r] = try d.g.regularList(0) else try ze.check(d.g.api.zeCommandListReset(ng.regs[r]));
+            imms[r] = d.list;
+            d.list = ng.regs[r];
+        }
+        defer for (0..R) |r| {
+            g.dev(r).list = imms[r];
+        };
+        g.recording = true;
+        defer g.recording = false;
+        try headBody(g, rows, lasts);
+        for (0..R) |r| try ze.check(g.dev(r).g.api.zeCommandListClose(ng.regs[r]));
+        ng.used = g.xr;
+        g.xr = 0;
+        ng.key = key;
+        ng.n = B;
+        g.hgraphs[at] = ng;
+        gr = &(g.hgraphs[at].?);
+    }
+    const G = gr.?;
+    g.hclock += 1;
+    G.last = g.hclock;
+    // the head's input rows (headIn) went up on the immediate lists: drained before the queues read them
+    for (0..R) |r| try g.dev(r).sync();
+    for (0..R) |r| {
+        var one = [1]ze.H{G.regs[r]};
+        try ze.check(g.dev(r).g.api.zeCommandQueueExecuteCommandLists(g.queues[r], 1, &one, null));
+    }
+    for (0..R) |r| try ze.check(g.dev(r).g.api.zeCommandQueueSynchronize(g.queues[r], std.math.maxInt(u64)));
+    for (g.evs[0 .. G.used * R]) |e| try ze.check(g.dev(0).g.api.zeEventHostReset(e));
+}
+
+pub fn headDecode(g: *Gen4, rows: []const Row, drafts: []u32) !void {
+    const B = rows.len;
+    if (B == 0 or B > MAXS) return error.TooManyRows;
+    const h = g.head orelse return error.NoHead;
+    errdefer endForward(g) catch {};
+    var wf: [MAXS]usize = undefined;
+    var ww: [MAXS]usize = undefined;
+    winShape(rows, &wf, &ww);
+    var lasts: [MAXS]usize = undefined;
+    var nw: usize = 0;
+    for (0..B) |b| if (wf[b] + ww[b] - 1 == b) {
+        lasts[nw] = b;
+        nw += 1;
+    };
+    const was = g.batched;
+    g.batched = true;
+    defer g.batched = was;
+    // ids, positions and the head's table rows from pinned words, appended (no host wait until the pass drains)
+    for (0..R) |r| {
+        const w: [*]i32 = @ptrCast(@alignCast(h.hin_host[r]));
+        const t: [*]u64 = @ptrCast(@alignCast(dv.off(h.hin_host[r], HIN_TAB)));
+        for (rows, 0..) |row, b| {
+            w[b] = row.id;
+            w[MAXS + b] = @intCast(row.pos);
+            const st = &g.st[r][row.slot];
+            const e = t[b * 8 ..][0..8];
+            @memset(e, 0);
+            e[0] = @intFromPtr(st.kc[HL] orelse return error.NotLoaded);
+            e[1] = @intFromPtr(st.vc[HL] orelse return error.NotLoaded);
+            e[6] = wf[b];
+            e[7] = ww[b];
+        }
+    }
+    if (g.want_graph and !g.xcheck and g.hdump == null) {
+        try headReplay(g, rows, lasts[0..nw]);
+    } else {
+        try headBody(g, rows, lasts[0..nw]);
+        try endForward(g);
+    }
     var best: [MAXS]f32 = @splat(-std.math.inf(f32));
     for (drafts[0..nw]) |*x| x.* = 0; // a non-finite row (never a valid draft) drafts token 0: in range, the trunk rejects it
     for (0..R) |r| {
@@ -2101,6 +2189,8 @@ fn runMtp(g: *Gen4, tok: anytype, base: []const u8, k: usize, steps: usize) !voi
     var ns_plain: i64 = 0;
     var ns_mtp: i64 = 0;
     var ns_head: i64 = 0;
+    var ns_fwd: i64 = 0;
+    var ns_keep: i64 = 0;
     var acc_depth: [8]usize = @splat(0);
     var rounds: usize = 0;
     var bad: usize = 0;
@@ -2184,6 +2274,7 @@ fn runMtp(g: *Gen4, tok: anytype, base: []const u8, k: usize, steps: usize) !voi
             }
             const t0 = l1.nowNs();
             try forwardMulti(g, rows[0..nr], pl[0 .. nr * VOCAB]);
+            ns_fwd += l1.nowNs() - t0;
             var keep: [MAXS]usize = undefined;
             var hr: [MAXS]Row = undefined;
             var nh: usize = 0;
@@ -2207,7 +2298,9 @@ fn runMtp(g: *Gen4, tok: anytype, base: []const u8, k: usize, steps: usize) !voi
                 nh += j;
                 c[sl] += j;
             }
+            const tk = l1.nowNs();
             try keepWindows(g, keep[0..nwin]);
+            ns_keep += l1.nowNs() - tk;
             ns_mtp += l1.nowNs() - t0;
             const th = l1.nowNs();
             try chainFrom(g, hr[0..nh], k, &drafts, wsl[0..nwin]);
@@ -2229,6 +2322,7 @@ fn runMtp(g: *Gen4, tok: anytype, base: []const u8, k: usize, steps: usize) !voi
             @as(f64, @floatFromInt(total)) / 1e6 / @as(f64, @floatFromInt(@max(1, rounds))), @as(f64, @floatFromInt(ns_mtp)) / 1e6 / @as(f64, @floatFromInt(@max(1, rounds))),
             @as(f64, @floatFromInt(ns_head)) / 1e6 / @as(f64, @floatFromInt(@max(1, rounds))), @as(f64, @floatFromInt(toks)) * 1e9 / @as(f64, @floatFromInt(total)),
         });
+        std.debug.print("mtp: a round's forwardMulti {d:.2} ms, keepWindows {d:.2} ms\n", .{ @as(f64, @floatFromInt(ns_fwd)) / 1e6 / @as(f64, @floatFromInt(@max(1, rounds))), @as(f64, @floatFromInt(ns_keep)) / 1e6 / @as(f64, @floatFromInt(@max(1, rounds))) });
         std.debug.print("mtp: windows keeping 1..{d} rows:", .{k + 1});
         for (acc_depth[0 .. k + 1]) |x| std.debug.print(" {d}", .{x});
         std.debug.print("\n", .{});
