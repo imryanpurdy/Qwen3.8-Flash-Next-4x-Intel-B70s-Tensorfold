@@ -1,12 +1,18 @@
 //! The TP4 engine's shared KV pool (notes/flash-pool-design.md in the ops repo): every slot's paged caches (K, V,
 //! the indexer's raw and pooled keys, a buffer an attention layer) are ranges of reserved device address space at the
-//! full context; 2 MiB physical pages are mapped under them as streams need them, from one pool a card. Kernels,
-//! stream tables and recorded steps keep the ranges' pointers, which never move.
+//! full context; 2 MiB physical pages are mapped under them as streams grow, from one pool a card. Kernels, stream
+//! tables and recorded steps keep the ranges' pointers, which never move.
 //!
-//! A slot keeps its mapped pages after its stream ends (a map costs ~165 us). `reserved` is the tokens the slot's
-//! stream may reach (0: free); pages above pages(reserved) in a buffer are the slot's surplus, which another slot
-//! may take, from the top. The lane host's ledger promises at most `capacity` pages over the running streams, and
-//! every mapped page is promised or surplus, so `ensure` always finds the pages a promised stream needs.
+//! A map costs ~0.2-1 ms and the driver serializes them, so in the server a mapper thread owns every map and unmap:
+//! it keeps each slot mapped toward its `target` (the decode thread's position plus AHEAD) and publishes `extent`,
+//! the tokens a slot's pages cover, once they are mapped and zeroed. The decode thread only raises `hard` (the
+//! tokens its next forward touches) and `target`, and waits for `extent >= hard`. A slot keeps its pages after its
+//! stream ends; pages above what a slot needs are surplus another slot may take, top first. Taking a page lowers the
+//! owner's extent first and re-reads its `hard` after (both sequentially consistent, as the decode thread's store of
+//! `hard` and load of `extent`): either the mapper sees the new need and gives the page back, or the decode thread
+//! sees the lowered extent and waits.
+//!
+//! The mapper is the only writer of the page lists once it runs; before it (the harness) `ensure` maps in place.
 const std = @import("std");
 const ze = @import("ze");
 const dv = @import("qwen4exp_dev.zig");
@@ -16,8 +22,10 @@ pub const KINDS = 4;
 /// Bytes a token in each kind of buffer: K and V (one 256-wide head of bf16), raw indexer key (128 bf16), pooled
 /// indexer key (128 bf16 a 4-key block).
 pub const kind_bytes = [KINDS]usize{ 512, 512, 256, 64 };
-/// Rows past a request's prompt and reply a stream may write: the verify window and draft chain (17) and 256 more.
+/// Rows past a stream's position a forward may write: the verify window and draft chain (17) and 256 more.
 pub const SLACK: usize = 17 + 256;
+/// Tokens the mapper maps a live slot ahead of its position (a K/V buffer gains a page every 4,096 tokens).
+pub const AHEAD: usize = 4096;
 const R = 4;
 const MAXL = 16; // paged layers at most (12 attention layers and the MTP head)
 const MAXS = 16;
@@ -26,16 +34,27 @@ pub fn pagesOf(kind: usize, tokens: usize) usize {
     return (tokens * kind_bytes[kind] + PAGE - 1) / PAGE;
 }
 
-/// The tokens a request's stream may reach: what the ledger prices and what prefill maps.
-pub fn reserveTokens(prompt: usize, max_tokens: usize, context: usize) usize {
-    return @min(prompt + max_tokens + SLACK, context);
+/// Tokens `n` pages of `kind` cover.
+fn tokensOf(kind: usize, n: usize) usize {
+    return n * PAGE / kind_bytes[kind];
 }
 
-/// Pages a stream of `tokens` maps over `layers` paged layers.
+/// Pages a stream of `tokens` tokens maps over `layers` paged layers.
 pub fn streamPages(layers: usize, tokens: usize) usize {
     var n: usize = 0;
     for (0..KINDS) |k| n += pagesOf(k, tokens);
     return n * layers;
+}
+
+fn sleepNs(ns: u64) void {
+    var ts: std.c.timespec = .{ .sec = @intCast(ns / std.time.ns_per_s), .nsec = @intCast(ns % std.time.ns_per_s) };
+    while (std.c.nanosleep(&ts, &ts) != 0) {}
+}
+
+fn nowNs() u64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 }
 
 pub const Pool = struct {
@@ -47,11 +66,21 @@ pub const Pool = struct {
     span: [KINDS]usize, // bytes a buffer of each kind spans (whole pages)
     slot_bytes: usize, // bytes of address space a slot a card
     base: [R]*anyopaque, // one reservation a card, slots one after another
-    capacity: usize, // pages a card the pool may hold (set by the host once the rest is allocated)
+    capacity: usize, // pages a card the pool may hold (the server sets it once the rest is allocated)
     created: usize = 0, // physical pages made a card
     free: [R]std.ArrayList(ze.H) = @splat(.empty),
     pages: [MAXS][MAXL][KINDS][R]std.ArrayList(ze.H) = @splat(@splat(@splat(@splat(.empty)))),
-    reserved: [MAXS]usize = @splat(0),
+    // shared with the decode thread (atomics)
+    target: [MAXS]usize = @splat(0), // tokens the mapper maps the slot toward
+    hard: [MAXS]usize = @splat(0), // tokens the slot's next forward touches (0: no stream)
+    extent: [MAXS]usize = @splat(0), // tokens the slot's mapped, zeroed pages cover (published by the mapper)
+    starved: bool = false, // the mapper found no page for a slot below its target
+    quit: bool = false,
+    // the mapper's own
+    lists: [R]ze.H = @splat(null), // its immediate lists a card (zero fills)
+    thread: ?std.Thread = null,
+    maps: u64 = 0,
+    map_ns: u64 = 0,
     gpa: std.mem.Allocator,
 
     pub fn init(gpa: std.mem.Allocator, devs: [R]*dv.Dev, ctx: usize, nslots: usize, nlayers: usize) !Pool {
@@ -76,7 +105,7 @@ pub const Pool = struct {
         return dv.off(p.base[r], off);
     }
 
-    /// Pages a card mapped now, over every slot.
+    /// Pages a card mapped now, over every slot (the mapper's view).
     pub fn mappedPages(p: *const Pool) usize {
         var n: usize = 0;
         for (0..p.nslots) |sl| for (0..p.nlayers) |pl| for (0..KINDS) |k| {
@@ -85,34 +114,35 @@ pub const Pool = struct {
         return n;
     }
 
-    /// Bytes of slot `sl`'s `kind` buffers its reservation covers (what a sweep over a stream's caches may touch).
-    pub fn reservedBytes(p: *const Pool, sl: usize, kind: usize) usize {
-        return pagesOf(kind, p.reserved[sl]) * PAGE;
+    /// Tokens slot `sl`'s pages cover now (what the host guard checks a row against).
+    pub fn covered(p: *const Pool, sl: usize) usize {
+        return @atomicLoad(usize, &p.extent[sl], .seq_cst);
     }
 
-    /// Slot `sl` holds a stream of up to `tokens` tokens: its missing pages mapped (zeroed), from the free list, new
-    /// pages up to capacity, then other slots' surplus. The cards must not be running slot `sl`'s kernels.
-    pub fn ensure(p: *Pool, sl: usize, tokens_: usize) !void {
-        const tokens = @min(tokens_, p.ctx);
-        var missing: usize = 0;
+    /// The extent the page lists give slot `sl`: the least any buffer covers.
+    fn listExtent(p: *const Pool, sl: usize) usize {
+        var e: usize = p.ctx;
         for (0..p.nlayers) |pl| for (0..KINDS) |k| {
-            missing += pagesOf(k, tokens) -| p.pages[sl][pl][k][0].items.len;
+            e = @min(e, tokensOf(k, p.pages[sl][pl][k][0].items.len));
         };
-        const fresh = p.capacity -| p.created;
-        if (missing > p.free[0].items.len + fresh) try p.reclaim(sl, missing - p.free[0].items.len - fresh);
+        return e;
+    }
+
+    // ------------------------------------------------------------------ the harness: maps in place, no mapper
+
+    /// Slot `sl` mapped (zeroed) to `tokens` tokens now, on the decode thread's lists, before any mapper runs.
+    pub fn ensure(p: *Pool, sl: usize, tokens_: usize) !void {
+        std.debug.assert(p.thread == null);
+        const tokens = @min(tokens_, p.ctx);
         for (0..p.nlayers) |pl| for (0..KINDS) |k| {
             const want = pagesOf(k, tokens);
-            const have = p.pages[sl][pl][k][0].items.len;
-            if (want <= have) continue;
-            for (have..want) |i| {
-                const from_free = p.free[0].items.len > 0;
-                if (!from_free) {
-                    if (p.created >= p.capacity) return error.PoolFull;
-                    p.created += 1;
-                }
+            while (p.pages[sl][pl][k][0].items.len < want) {
+                const i = p.pages[sl][pl][k][0].items.len;
+                if (p.created >= p.capacity) return error.PoolFull;
+                p.created += 1;
                 for (0..R) |r| {
                     const d = p.devs[r];
-                    const h = if (from_free) p.free[r].pop().? else try d.g.physicalPage(&p.vm, PAGE);
+                    const h = try d.g.physicalPage(&p.vm, PAGE);
                     const at = dv.off(p.buf(r, sl, pl, k), i * PAGE);
                     try ze.check(p.vm.zeVirtualMemMap(d.g.context, at, PAGE, h, 0, 1));
                     try p.pages[sl][pl][k][r].append(p.gpa, h);
@@ -121,35 +151,166 @@ pub const Pool = struct {
                 }
             }
         };
-        p.reserved[sl] = tokens;
-        if (missing > 0) for (p.devs) |d| try d.sync();
+        for (p.devs) |d| try d.sync();
+        @atomicStore(usize, &p.extent[sl], p.listExtent(sl), .seq_cst);
+        @atomicStore(usize, &p.hard[sl], tokens, .seq_cst);
+        @atomicStore(usize, &p.target[sl], tokens, .seq_cst);
     }
 
-    /// The stream in slot `sl` ended: its pages stay mapped, all of them surplus now.
-    pub fn release(p: *Pool, sl: usize) void {
-        p.reserved[sl] = 0;
-    }
+    // ------------------------------------------------------------------ the decode thread's side
 
-    /// `n` pages back to the free list from other slots' surplus (the top pages of their buffers).
-    fn reclaim(p: *Pool, sl: usize, n_: usize) !void {
-        var n = n_;
-        for (p.devs) |d| try d.sync(); // a taken page's last reader (the slot's previous stream) is done
-        var other: usize = 0;
-        while (other < p.nslots and n > 0) : (other += 1) {
-            if (other == sl) continue;
-            for (0..p.nlayers) |pl| for (0..KINDS) |k| {
-                const keep = pagesOf(k, p.reserved[other]);
-                while (n > 0 and p.pages[other][pl][k][0].items.len > keep) {
-                    const i = p.pages[other][pl][k][0].items.len - 1;
-                    for (0..R) |r| {
-                        const at = dv.off(p.buf(r, other, pl, k), i * PAGE);
-                        try ze.check(p.vm.zeVirtualMemUnmap(p.devs[r].g.context, at, PAGE));
-                        try p.free[r].append(p.gpa, p.pages[other][pl][k][r].pop().?);
-                    }
-                    n -= 1;
-                }
-            };
+    /// Slot `sl`'s next forward touches rows below `tokens`: map toward `tokens + AHEAD`, and wait (bounded: 2 s
+    /// without progress) until its pages cover `tokens`.
+    pub fn need(p: *Pool, sl: usize, tokens_: usize) !void {
+        const tokens = @min(tokens_, p.ctx);
+        _ = @atomicRmw(usize, &p.hard[sl], .Max, tokens, .seq_cst);
+        _ = @atomicRmw(usize, &p.target[sl], .Max, @min(tokens + AHEAD, p.ctx), .seq_cst);
+        if (@atomicLoad(usize, &p.extent[sl], .seq_cst) >= tokens) return;
+        var last = @atomicLoad(usize, &p.extent[sl], .seq_cst);
+        var since = nowNs();
+        while (true) {
+            const e = @atomicLoad(usize, &p.extent[sl], .seq_cst);
+            if (e >= tokens) return;
+            if (e != last) {
+                last = e;
+                since = nowNs();
+            } else if (nowNs() - since > 2 * std.time.ns_per_s) return if (@atomicLoad(bool, &p.starved, .seq_cst)) error.PoolFull else error.PoolStalled;
+            sleepNs(50_000);
         }
-        if (n > 0) return error.PoolFull;
+    }
+
+    /// The stream in slot `sl` ended and its kernels are done (the caller synced the cards): every page surplus.
+    pub fn release(p: *Pool, sl: usize) void {
+        @atomicStore(usize, &p.hard[sl], 0, .seq_cst);
+        @atomicStore(usize, &p.target[sl], 0, .seq_cst);
+    }
+
+    /// Pages a card held or promised to running streams' next forwards, and pages the pool may still give
+    /// (free, unmade, surplus above every slot's need): what admission weighs a prompt against.
+    pub fn room(p: *const Pool) usize {
+        var used: usize = 0;
+        for (0..p.nslots) |sl| used += streamPages(p.nlayers, @atomicLoad(usize, &p.hard[sl], .seq_cst));
+        return p.capacity -| used;
+    }
+
+    // ------------------------------------------------------------------ the mapper thread
+
+    pub fn startMapper(p: *Pool) !void {
+        for (0..R) |r| p.lists[r] = try p.devs[r].g.immediate(1, 0); // the copy engine: fills beside the rounds
+        p.thread = try std.Thread.spawn(.{}, run, .{p});
+    }
+
+    pub fn stopMapper(p: *Pool) void {
+        @atomicStore(bool, &p.quit, true, .seq_cst);
+        if (p.thread) |t| t.join();
+        p.thread = null;
+    }
+
+    fn run(p: *Pool) void {
+        while (!@atomicLoad(bool, &p.quit, .seq_cst)) {
+            const did = p.step() catch |e| blk: {
+                std.log.err("kv pool: mapper: {s}", .{@errorName(e)});
+                break :blk false;
+            };
+            if (!did) sleepNs(1_000_000);
+        }
+    }
+
+    /// One page mapped for the neediest slot below its target; false: nothing to do (or no page to be had).
+    fn step(p: *Pool) !bool {
+        // the neediest slot: least extent above its hard need, below its target
+        var pick: ?usize = null;
+        var margin: isize = std.math.maxInt(isize);
+        for (0..p.nslots) |sl| {
+            const t = @atomicLoad(usize, &p.target[sl], .seq_cst);
+            const e = p.listExtent(sl);
+            if (e >= t) continue;
+            const m = @as(isize, @intCast(e)) - @as(isize, @intCast(@atomicLoad(usize, &p.hard[sl], .seq_cst)));
+            if (m < margin) {
+                margin = m;
+                pick = sl;
+            }
+        }
+        const sl = pick orelse {
+            @atomicStore(bool, &p.starved, false, .seq_cst);
+            return false;
+        };
+        // its buffer that covers least
+        var bpl: usize = 0;
+        var bk: usize = 0;
+        var least: usize = std.math.maxInt(usize);
+        for (0..p.nlayers) |pl| for (0..KINDS) |k| {
+            const c = tokensOf(k, p.pages[sl][pl][k][0].items.len);
+            if (c < least) {
+                least = c;
+                bpl = pl;
+                bk = k;
+            }
+        };
+        var hs: [R]ze.H = undefined;
+        if (p.free[0].items.len > 0) {
+            for (0..R) |r| hs[r] = p.free[r].pop().?;
+        } else if (p.created < p.capacity) {
+            for (0..R) |r| hs[r] = try p.devs[r].g.physicalPage(&p.vm, PAGE);
+            p.created += 1;
+        } else if (!try p.steal(sl, &hs)) {
+            @atomicStore(bool, &p.starved, true, .seq_cst);
+            return false;
+        }
+        const t0 = nowNs();
+        const i = p.pages[sl][bpl][bk][0].items.len;
+        for (0..R) |r| {
+            const d = p.devs[r];
+            const at = dv.off(p.buf(r, sl, bpl, bk), i * PAGE);
+            try ze.check(p.vm.zeVirtualMemMap(d.g.context, at, PAGE, hs[r], 0, 1));
+            const zero: u8 = 0;
+            try ze.check(p.vm.zeCommandListAppendMemoryFill(p.lists[r], at, &zero, 1, PAGE, null, 0, null));
+        }
+        for (0..R) |r| try ze.check(p.devs[r].g.api.zeCommandListHostSynchronize(p.lists[r], std.math.maxInt(u64)));
+        for (0..R) |r| try p.pages[sl][bpl][bk][r].append(p.gpa, hs[r]);
+        p.maps += R;
+        p.map_ns += nowNs() - t0;
+        @atomicStore(usize, &p.extent[sl], p.listExtent(sl), .seq_cst);
+        return true;
+    }
+
+    /// A page set (one a card) taken from another slot's top, for slot `for_sl`: first pages above every slot's
+    /// target, then above its hard need. False: none.
+    fn steal(p: *Pool, for_sl: usize, hs: *[R]ze.H) !bool {
+        for ([_]bool{ true, false }) |above_target| {
+            for (0..p.nslots) |o| {
+                if (o == for_sl) continue;
+                const keep_t = if (above_target) @atomicLoad(usize, &p.target[o], .seq_cst) else @atomicLoad(usize, &p.hard[o], .seq_cst);
+                for (0..p.nlayers) |pl| for (0..KINDS) |k| {
+                    const n = p.pages[o][pl][k][0].items.len;
+                    if (n == 0 or n <= pagesOf(k, keep_t)) continue;
+                    // lower the owner's published extent past this page, then re-read its need (see the top)
+                    const after = @min(p.listExtentWithout(o, pl, k), tokensOf(k, n - 1));
+                    @atomicStore(usize, &p.extent[o], after, .seq_cst);
+                    if (@atomicLoad(usize, &p.hard[o], .seq_cst) > after) {
+                        @atomicStore(usize, &p.extent[o], p.listExtent(o), .seq_cst);
+                        continue;
+                    }
+                    for (0..R) |r| {
+                        const at = dv.off(p.buf(r, o, pl, k), (n - 1) * PAGE);
+                        try ze.check(p.vm.zeVirtualMemUnmap(p.devs[r].g.context, at, PAGE));
+                        hs[r] = p.pages[o][pl][k][r].pop().?;
+                    }
+                    @atomicStore(usize, &p.extent[o], p.listExtent(o), .seq_cst);
+                    return true;
+                };
+            }
+        }
+        return false;
+    }
+
+    /// listExtent of slot `sl` with buffer (pl, k) one page shorter.
+    fn listExtentWithout(p: *const Pool, sl: usize, pl0: usize, k0: usize) usize {
+        var e: usize = p.ctx;
+        for (0..p.nlayers) |pl| for (0..KINDS) |k| {
+            const n = p.pages[sl][pl][k][0].items.len - @intFromBool(pl == pl0 and k == k0);
+            e = @min(e, tokensOf(k, n));
+        };
+        return e;
     }
 };

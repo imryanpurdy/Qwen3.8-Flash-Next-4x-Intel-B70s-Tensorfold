@@ -214,16 +214,22 @@ pub const Runner = struct {
         return r;
     }
 
-    /// Slot `slot` may hold a stream of `tokens` tokens (its pages mapped); release: the stream ended.
-    pub fn poolEnsure(r: *Runner, slot: u32, tokens: usize) !void {
-        if (r.gen4) |g4| try g4.poolEnsure(slot, tokens);
+    /// The KV pool (tp4.Gen4.pool*): want maps a slot toward `tokens` in the background, need waits for it,
+    /// release hands a finished stream's pages back, start sets the capacity and starts the mapper.
+    pub fn poolWant(r: *Runner, slot: u32, tokens: usize) void {
+        if (r.gen4) |g4| g4.poolWant(slot, tokens);
+    }
+    pub fn poolNeed(r: *Runner, slot: u32, tokens: usize) !void {
+        if (r.gen4) |g4| try g4.poolNeed(slot, tokens);
     }
     pub fn poolRelease(r: *Runner, slot: u32) void {
-        if (r.gen4) |g4| g4.poolRelease(slot);
+        if (r.gen4) |g4| g4.poolRelease(slot) catch |e| std.log.err("kv pool: release of slot {d}: {s}", .{ slot, @errorName(e) });
     }
-    /// Pages a card the KV pool may hold; pages a stream of `tokens` tokens maps.
-    pub fn poolCapacity(r: *Runner, pages: usize) void {
-        if (r.gen4) |g4| g4.poolCapacity(pages);
+    pub fn poolStart(r: *Runner, pages: usize) !void {
+        if (r.gen4) |g4| try g4.poolStart(pages);
+    }
+    pub fn poolRoom(r: *const Runner) usize {
+        return if (r.gen4) |g4| g4.poolRoom() else 0;
     }
     pub fn poolStreamPages(r: *const Runner, tokens: usize) usize {
         return if (r.gen4) |g4| g4.poolStreamPages(tokens) else 0;
@@ -742,7 +748,10 @@ pub const Runner = struct {
     pub fn restoreSlot(r: *Runner, slot: u32, s: *Snap) !void {
         if (r.gen4 != null) try r.select(slot);
         if (slot != r.slot) return error.BadSlot;
-        if (r.gen4) |g4| return r.restoreSlot4(g4, s);
+        if (r.gen4) |g4| {
+            try g4.poolNeed(slot, s.at + pool.SLACK); // the rows the restore writes, mapped first
+            return r.restoreSlot4(g4, s);
+        }
         if (s.tier != .device) return error.SnapOnHost;
         const g = r.gen orelse return error.NotLoaded;
         const d = r.d.dev;

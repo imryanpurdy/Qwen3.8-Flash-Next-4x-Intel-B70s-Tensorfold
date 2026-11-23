@@ -378,20 +378,33 @@ pub const Gen4 = struct {
         return g;
     }
 
-    /// Slot `sl` may hold a stream of `tokens` tokens: the pages it lacks mapped (kvp.Pool.ensure).
-    pub fn poolEnsure(g: *Gen4, sl: usize, tokens: usize) !void {
+    /// Slot `sl`'s rows below `tokens` mapped before this returns (the mapper maps them; kvp.Pool.need).
+    pub fn poolNeed(g: *Gen4, sl: usize, tokens: usize) !void {
         if (sl >= g.nslots) return error.BadSlot;
-        try g.pool.ensure(sl, tokens);
+        try g.pool.need(sl, tokens);
     }
 
-    /// Slot `sl`'s stream ended: its pages stay mapped, surplus to the next stream that needs pages.
-    pub fn poolRelease(g: *Gen4, sl: usize) void {
+    /// The mapper maps slot `sl` toward `tokens` in the background (a prompt's length at its start).
+    pub fn poolWant(g: *Gen4, sl: usize, tokens: usize) void {
+        _ = @atomicRmw(usize, &g.pool.target[sl], .Max, @min(tokens, g.pool.ctx), .seq_cst);
+    }
+
+    /// Slot `sl`'s stream ended: once the cards are done with it, its pages are surplus to other slots.
+    pub fn poolRelease(g: *Gen4, sl: usize) !void {
+        for (0..R) |r| try g.dev(r).sync();
         g.pool.release(sl);
     }
 
-    /// Pages a card the pool may hold, and pages a stream of `tokens` tokens maps.
-    pub fn poolCapacity(g: *Gen4, pages: usize) void {
+    /// The server's pool: `pages` a card at most, the mapper started.
+    pub fn poolStart(g: *Gen4, pages: usize) !void {
         g.pool.capacity = pages;
+        try g.pool.startMapper();
+    }
+    pub fn poolRoom(g: *const Gen4) usize {
+        return g.pool.room();
+    }
+    pub fn poolStats(g: *const Gen4) struct { mapped: usize, created: usize, maps: u64, map_ns: u64 } {
+        return .{ .mapped = g.pool.mappedPages(), .created = g.pool.created, .maps = g.pool.maps, .map_ns = g.pool.map_ns };
     }
     pub fn poolStreamPages(g: *const Gen4, tokens: usize) usize {
         return kvp.streamPages(g.pool.nlayers, tokens);
@@ -438,10 +451,13 @@ pub const Gen4 = struct {
         if (g.head) |h| for (0..R) |r| {
             const d = g.dev(r);
             const cd = &g.cd[r];
-            // only the slot's reserved pages: the rest of its ranges may be unmapped
+            // only rows the slot's stream holds (its hard need, mapped): pages above it may be unmapped or taken by
+            // the mapper at any time. A restore raises it to the restored rows first; a fresh prompt's head writes
+            // every row it reads.
+            const z = @min(@atomicLoad(usize, &g.pool.hard[g.active], .seq_cst), g.pool.covered(g.active));
             const bufs = [_]struct { p: ?*anyopaque, n: usize }{
-                .{ .p = cd.kc[HL], .n = g.pool.reservedBytes(g.active, 0) },     .{ .p = cd.vc[HL], .n = g.pool.reservedBytes(g.active, 1) },
-                .{ .p = cd.qsa.ikc[HL], .n = g.pool.reservedBytes(g.active, 2) }, .{ .p = cd.qsa.pooled[HL], .n = g.pool.reservedBytes(g.active, 3) },
+                .{ .p = cd.kc[HL], .n = z * 512 },     .{ .p = cd.vc[HL], .n = z * 512 },
+                .{ .p = cd.qsa.ikc[HL], .n = z * 256 }, .{ .p = cd.qsa.pooled[HL], .n = z / 4 * 4 * 64 },
             };
             for (bufs) |b| {
                 if (b.n == 0) continue;
@@ -1240,7 +1256,8 @@ pub fn forwardRows(g: *Gen4, ids: []const i32, rows: usize, pos0: usize, want: u
 pub fn forwardRowsNext(g: *Gen4, ids: []const i32, rows: usize, pos0: usize, want: usize, out: []f32, next: ?[]const i32) !void {
     if (rows > TMAX or want > T or want > rows) return error.TooManyRows;
     // the slot's reservation, not the context: pages above it may be unmapped, and a fault would reset the card
-    if (pos0 + rows > g.pool.reserved[g.active]) return error.ContextFull;
+    if (pos0 + rows > l1.ctx_len) return error.ContextFull;
+    try g.pool.need(g.active, pos0 + rows + kvp.SLACK);
     if (rows == 1 and want == 1 and g.want_graph) {
         if (g.graphs[g.active] == null) try record(g);
         try pleIds(g, ids, 1);
@@ -1521,7 +1538,8 @@ pub fn forwardMulti(g: *Gen4, rows: []const Row, out: []f32) !void {
     if (g.nwins != 0) return error.WindowsNotKept;
     g.nwins = 0;
     for (rows, 0..) |row, i| {
-        if (row.slot >= g.nslots or row.pos + 1 > g.pool.reserved[row.slot]) return error.ContextFull;
+        if (row.slot >= g.nslots or row.pos + 1 > l1.ctx_len) return error.ContextFull;
+        try g.pool.need(row.slot, row.pos + 1 + kvp.SLACK);
         // a slot's rows are one window: consecutive rows at consecutive positions
         const cont = i > 0 and rows[i - 1].slot == row.slot;
         if (cont and row.pos != rows[i - 1].pos + 1) return error.BadWindow;

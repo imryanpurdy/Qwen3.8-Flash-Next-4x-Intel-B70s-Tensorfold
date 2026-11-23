@@ -108,6 +108,13 @@ fn gib(v: ?f64, default: f64) u64 {
     return if (g > 0) std.math.lossyCast(u64, g * (1 << 30)) else 0;
 }
 
+/// A request is admitted when the KV pool has room for its prompt and the mapper's lead beside the running streams'
+/// needs (they grow as they decode; the pool's pages are mapped on demand).
+fn poolFits(ctx: *anyopaque, prompt: u32, _: u32) bool {
+    const runner: *fq.Runner = @ptrCast(@alignCast(ctx));
+    return runner.poolRoom() >= runner.poolStreamPages(@min(prompt + fq.pool.SLACK + fq.pool.AHEAD, runner.context));
+}
+
 /// The engine on the four cards: `context` tokens a stream, one stream at a time (the lane host queues).
 pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]const u8) !?api.Opened {
     const context: u32 = @intCast(o.context orelse 32768);
@@ -135,6 +142,22 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
             budget = room;
         }
     }
+    {
+        // the KV pool: what every card has left after load, less the kept states' budget and 1.5 GiB of headroom
+        const free = runner.minFreeVram();
+        const pool_bytes = free -| budget -| (3 << 29);
+        const pages = pool_bytes / fq.pool.PAGE;
+        if (pages < runner.poolStreamPages(4096)) {
+            problem.* = try std.fmt.allocPrint(a, "the XPU engine has {d:.1} GiB a card left for the KV pool after load and the prompt cache; a stream needs more", .{@as(f64, @floatFromInt(pool_bytes)) / (1 << 30)});
+            return null;
+        }
+        runner.poolStart(pages) catch |err| {
+            problem.* = try std.fmt.allocPrint(a, "the XPU engine could not start its KV pool: {s}", .{@errorName(err)});
+            return null;
+        };
+        const per_tok = runner.poolStreamPages(65536);
+        std.log.info("flash-next-xpu: KV pool {d:.1} GiB a card: ~{d}K tokens across {d} streams of up to {d} (pages mapped as streams grow)", .{ @as(f64, @floatFromInt(pages * fq.pool.PAGE)) / (1 << 30), pages * 64 / per_tok, slots, context });
+    }
     const host_budget = gib(o.prompt_cache_host_gib, 0.0);
     const h = try gpa.create(Served);
     errdefer gpa.destroy(h);
@@ -154,7 +177,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     h.wall = .{ .io = io };
     h.core = lanes.Engine.init(gpa, &h.cfg, h.back.backend(), h.wall.clock());
     errdefer h.core.deinit();
-    h.host = api.LaneHost.init(gpa, io, &h.core, .{ .name = "flash-next-xpu", .draft_sources = .{ .drafter = null, .mtp = runner.hasHead() }, .lanes = slots, .context_window = context, .prefill_step = 0, .structures = true });
+    h.host = api.LaneHost.init(gpa, io, &h.core, .{ .name = "flash-next-xpu", .draft_sources = .{ .drafter = null, .mtp = runner.hasHead() }, .lanes = slots, .context_window = context, .prefill_step = 0, .structures = true, .admit = .{ .ctx = runner, .fits = poolFits } });
     if (budget > 0) {
         h.cache = api.prompt_cache.Store.init(gpa, .{ .ptr = h, .vtable = &.{ .bytes = Snaps.bytes, .save = Snaps.save, .restore = Snaps.restore, .drop = Snaps.drop } }, .{ .planned = true, .grid = 64 }, budget);
         h.host.cache = &h.cache.?;

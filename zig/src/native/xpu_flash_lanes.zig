@@ -99,7 +99,7 @@ pub const Lanes = struct {
     pub fn measure(b: *Lanes) !void {
         const r = b.runner;
         const slot = b.slots - 1;
-        try r.poolEnsure(slot, 1024); // 128 prompt rows and windows of up to 16: well inside
+        try r.poolNeed(slot, 1024); // 128 prompt rows and windows of up to 16: well inside
         defer r.poolRelease(slot);
         try r.select(slot);
         try r.reset();
@@ -228,8 +228,9 @@ pub const Lanes = struct {
         const ids = s.prompt();
         if (ids.len == 0 or ids.len + s.max_new + 17 > b.runner.context) return error.PromptTooLong;
         const r = b.runner;
-        // the pages the ledger promised this request (the same reserveTokens), mapped before any restore or pass
-        try r.poolEnsure(slot, xq.pool.reserveTokens(ids.len, s.max_new, b.runner.context));
+        // the mapper maps the slot toward the prompt's end while the pass runs; each chunk (and a restore) waits only
+        // for its own rows
+        r.poolWant(slot, ids.len + xq.pool.SLACK);
         try r.select(slot);
         try r.reset();
         b.tapped = 0;
