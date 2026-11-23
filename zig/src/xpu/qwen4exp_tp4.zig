@@ -232,6 +232,7 @@ pub const Gen4 = struct {
         dv.hc_fuse = std.c.getenv("Q4_HC_UNFUSED") == null;
         dv.mx_m4 = std.c.getenv("Q4_MX_M2") == null;
         dv.mxr_on = std.c.getenv("Q4_MXR_OFF") == null;
+        dv.xmx_on = if (std.c.getenv("Q4_XMX")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         dv.mxr_wide = if (std.c.getenv("Q4_MXR_WIDE") != null) 1 else 0;
         dv.mx_dpas = if (std.c.getenv("Q4_MX_DPAS")) |v| std.fmt.parseInt(u8, std.mem.span(v), 10) catch 1 else 0;
         if (std.c.getenv("Q4_GEN_HDUMP")) |e| g.hdump = std.mem.span(e);
@@ -643,7 +644,7 @@ fn initCard(g: *Gen4, r: usize) !void {
         .kpfold = try d.kernel(mr, "fn_moe_partial_fold", 128),
         .kplan1 = try d.kernel(mr, "fn_route_plan1", 128),
         .kgu = try d.kernel(try d.module(kb.expert8[0..]), "fn_expert_gemv1_gu", 128),
-        .kks = try d.kernel(try d.module(kb.expert8[0..]), "fn_expert_ks", 128),
+        .kks = try d.kernel(try d.module(kb.expert8[0..]), if (dv.xmx_on) "fn_expert_kx" else "fn_expert_ks", 128),
         .a = try dv.hcAlloc(d, TMAX),
         .ga = try dv.gdnAlloc(d, TMAX),
         .aa = undefined,
@@ -2611,6 +2612,76 @@ fn runSyncProbe(g: *Gen4) !void {
     }
 }
 
+/// Q4_XMX_PROBE=1 (card 0): the v3 decode floors (notes/flash-v3-design.md §7.1). Each per-card dense shape at
+/// 1..64 rows through today's path (gemmMx) and the XMX family (gemm_mx_x*), 20 launches each under the kernel
+/// profiler, and each XMX result's largest difference from today's, relative to the largest output.
+fn runXmxProbe(g: *Gen4) !void {
+    const d = g.dev(0);
+    const m = try d.module(img.hc[0..]);
+    const Shape = struct { n: usize, k: usize, name: []const u8 };
+    const shapes = [_]Shape{
+        .{ .n = 4120, .k = 2560, .name = "GDN in" },        .{ .n = 2560, .k = 1536, .name = "GDN/attn out" },
+        .{ .n = 3584, .k = 2560, .name = "attn qkv" },      .{ .n = 640, .k = 2560, .name = "indexer" },
+        .{ .n = 160, .k = 2560, .name = "shared g/u" },     .{ .n = 2560, .k = 160, .name = "shared down" },
+        .{ .n = 324, .k = 10240, .name = "HC down (as MX)" }, .{ .n = 10240, .k = 320, .name = "HC up (as MX)" },
+        .{ .n = 62080, .k = 2560, .name = "lm_head (as MX)" },
+    };
+    const variants = [_]struct { name: [:0]const u8, mt: usize, ks: u32 }{
+        .{ .name = "gemm_mx_x1k4_bf16", .mt = 1, .ks = 4 },  .{ .name = "gemm_mx_x1k8_bf16", .mt = 1, .ks = 8 },
+        .{ .name = "gemm_mx_x1k16_bf16", .mt = 1, .ks = 16 }, .{ .name = "gemm_mx_x2k8_bf16", .mt = 2, .ks = 8 },
+        .{ .name = "gemm_mx_x4k8_bf16", .mt = 4, .ks = 8 },  .{ .name = "gemm_mx_x8k8_bf16", .mt = 8, .ks = 8 },
+    };
+    var kh: [variants.len]ze.H = undefined;
+    for (variants, 0..) |v, i| kh[i] = try d.kernel(m, v.name, 16 * v.ks);
+    var rng = std.Random.DefaultPrng.init(7);
+    const R_ = rng.random();
+    const maxn: usize = 62080 * 2560;
+    const wv = try gpa.alloc(u8, maxn);
+    defer gpa.free(wv);
+    for (wv) |*b| b.* = @intCast(R_.intRangeAtMost(u8, 0, 0x7E) | (if (R_.boolean()) @as(u8, 0x80) else 0));
+    const ws = try gpa.alloc(u8, maxn / 32);
+    defer gpa.free(ws);
+    for (ws) |*b| b.* = R_.intRangeAtMost(u8, 118, 124);
+    const xs = try gpa.alloc(u16, 64 * 10240);
+    defer gpa.free(xs);
+    for (xs) |*x| x.* = ck.toBf16((R_.float(f32) - 0.5) * 4.0);
+    const W = try d.upload(wv);
+    const S = try d.upload(ws);
+    const Xd = try d.upload(std.mem.sliceAsBytes(xs));
+    const Ya = try d.alloc(64 * 62080 * 4);
+    const Yb = try d.alloc(64 * 62080 * 4);
+    const ya = try gpa.alloc(f32, 64 * 62080);
+    defer gpa.free(ya);
+    const yb = try gpa.alloc(f32, 64 * 62080);
+    defer gpa.free(yb);
+    for (shapes) |sh| for ([_]usize{ 1, 2, 4, 8, 16, 32, 64 }) |M| {
+        const w: dv.MxW = .{ .v = W, .s = S };
+        try dv.gemmMx(d, Xd, w, Ya, M, sh.n, sh.k, 0, sh.n, false);
+        try d.sync();
+        try d.read(Ya, std.mem.sliceAsBytes(ya[0 .. M * sh.n]));
+        var ymax: f32 = 0;
+        for (ya[0 .. M * sh.n]) |v| ymax = @max(ymax, @abs(v));
+        std.debug.print("xmxprobe: {s} N {d} K {d}, {d} rows ({d:.1} MB of weights)\n", .{ sh.name, sh.n, sh.k, M, @as(f64, @floatFromInt(sh.n * sh.k)) / 1e6 });
+        for (variants, 0..) |v, i| {
+            if (v.mt * 8 < M or (M <= 8 and v.mt > 1) or (M > 8 and v.ks != 8)) continue;
+            try d.launch(kh[i], .{ .x = @intCast((sh.n + 15) / 16) }, .{ Xd, @as(i32, @intCast(sh.k)), W, S, Yb, @as(i32, @intCast(M)), @as(i32, @intCast(sh.n)), @as(i32, @intCast(sh.k)), @as(i32, 0), @as(i32, @intCast(sh.n)) });
+            try d.sync();
+            try d.read(Yb, std.mem.sliceAsBytes(yb[0 .. M * sh.n]));
+            var dmax: f32 = 0;
+            for (ya[0 .. M * sh.n], yb[0 .. M * sh.n]) |a, b| dmax = @max(dmax, @abs(a - b));
+            std.debug.print("xmxprobe:   {s}: max |diff| / max |y| = {e:.2}\n", .{ v.name, dmax / @max(ymax, 1e-30) });
+        }
+        try dv.kprofBegin(d);
+        for (0..20) |_| try dv.gemmMx(d, Xd, w, Ya, M, sh.n, sh.k, 0, sh.n, false);
+        for (variants, 0..) |v, i| {
+            if (v.mt * 8 < M or (M <= 8 and v.mt > 1) or (M > 8 and v.ks != 8)) continue;
+            for (0..20) |_| try d.launch(kh[i], .{ .x = @intCast((sh.n + 15) / 16) }, .{ Xd, @as(i32, @intCast(sh.k)), W, S, Yb, @as(i32, @intCast(M)), @as(i32, @intCast(sh.n)), @as(i32, @intCast(sh.k)), @as(i32, 0), @as(i32, @intCast(sh.n)) });
+        }
+        try d.sync();
+        try dv.kprofEnd(d);
+    };
+}
+
 pub fn runGen4() !void {
     if (l1.serverPid()) |pid| {
         std.debug.print("gen4: the :8022 server (pid {d}) holds the cards; stop it first (flash-stop.sh)\n", .{pid});
@@ -2639,6 +2710,7 @@ pub fn runGen4() !void {
     var chunk: usize = 0;
     if (std.c.getenv("Q4_CHUNK")) |v| chunk = @min(TMAX, std.fmt.parseInt(usize, std.mem.span(v), 10) catch TMAX);
     if (std.c.getenv("Q4_SYNC_PROBE") != null) return runSyncProbe(g);
+    if (std.c.getenv("Q4_XMX_PROBE") != null) return runXmxProbe(g);
     if (std.c.getenv("Q4_MTP_GEN")) |v| return runMtp(g, &tok, ptxt, std.fmt.parseInt(usize, std.mem.span(v), 10) catch 1, ngen);
     if (std.c.getenv("Q4_WIN_GATE")) |v| return runWinGate(g, &tok, ptxt, std.fmt.parseInt(usize, std.mem.span(v), 10) catch 2, ngen);
     if (std.c.getenv("Q4_MULTI")) |v| return runMulti(g, &tok, ptxt, @min(64, std.fmt.parseInt(usize, std.mem.span(v), 10) catch 16));

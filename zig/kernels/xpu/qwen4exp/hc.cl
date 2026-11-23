@@ -1467,3 +1467,122 @@ KERNEL(256) void probe_gbar(global volatile int *C, int nbar) {
     barrier(CLK_GLOBAL_MEM_FENCE);
   }
 }
+
+// ---- v3 decode on the XMX (notes/flash-v3-design.md §2): gemm_mx_x{MT}k{KS}_* = X[M][K] . W[N][K]^T, MXFP8 weights,
+// M <= 8 MT rows. A work-group of KS sub-groups takes 16 columns (a lane a column); sub-group s takes a 1/KS slice of
+// K. A 32-k block: the lane's 32 weights e4m3 -> fp16 (the bits shifted: exact, subnormals too, x 2^-8), two DPAS
+// m8n16k16 into a block sum, which the column's e8m0 scale (x 256) carries into the total; the KS partials summed in
+// SLM. Activations as fp16 (exact for bf16 values in fp16's normal range). Reorders the K sum: the CPU reference gates it.
+static inline int2 e4m3x4_h(uint x) {
+  const uint lo = ((x & 0x80u) << 8) | ((x & 0x7Fu) << 7) | ((x & 0x8000u) << 16) | ((x & 0x7F00u) << 15);
+  const uint hi = ((x & 0x800000u) >> 8) | ((x & 0x7F0000u) >> 9) | (x & 0x80000000u) | ((x & 0x7F000000u) >> 1);
+  return (int2)(as_int(lo), as_int(hi));
+}
+#define XH_BF(v) as_short(convert_half(bf2f(v)))
+#define XH_F16(v) as_short(v)
+#define Q4_GEMM_MXX(MT, KS, SFX, XH)                                                               \
+  __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(16 * KS, 1, 1)))          \
+  kernel void gemm_mx_x##MT##k##KS##_##SFX(global const ushort *X, int ald, global const uchar *W, global const uchar *S, \
+                                           global void *Y, int M, int N, int K, int out_mode, int yld) {   \
+    local float part[KS][8 * MT][16];                                                              \
+    const int lane = get_sub_group_local_id(), sg = get_sub_group_id();                            \
+    const int n0 = get_group_id(0) * 16, n = min(n0 + lane, N - 1);                                \
+    const int nb = K / 32, per = (nb + KS - 1) / KS, b0 = sg * per, b1 = min(nb, b0 + per);        \
+    float8 acc[MT];                                                                                \
+    _Pragma("unroll") for (int t = 0; t < MT; ++t) acc[t] = (float8)(0.0f);                        \
+    global const uchar *wr = W + (long)n * K;                                                      \
+    global const uchar *sr = S + (long)n * nb;                                                     \
+    for (int b = b0; b < b1; b++) {                                                                \
+      const int k0 = b * 32;                                                                       \
+      const uint8 w = vload8(0, (global const uint *)(wr + k0));                                   \
+      const int2 q0 = e4m3x4_h(w.s0), q1 = e4m3x4_h(w.s1), q2 = e4m3x4_h(w.s2), q3 = e4m3x4_h(w.s3); \
+      const int2 q4 = e4m3x4_h(w.s4), q5 = e4m3x4_h(w.s5), q6 = e4m3x4_h(w.s6), q7 = e4m3x4_h(w.s7); \
+      const int8 blo = (int8)(q0.x, q0.y, q1.x, q1.y, q2.x, q2.y, q3.x, q3.y);                     \
+      const int8 bhi = (int8)(q4.x, q4.y, q5.x, q5.y, q6.x, q6.y, q7.x, q7.y);                     \
+      const float sc = mx_scale(sr[b]) * 256.0f;                                                   \
+      _Pragma("unroll") for (int t = 0; t < MT; ++t) {                                             \
+        short8 a0, a1;                                                                             \
+        _Pragma("unroll") for (int r = 0; r < 8; ++r) {                                            \
+          const int m = t * 8 + r;                                                                 \
+          const bool live = m < M;                                                                 \
+          const long xo = (long)(live ? m : 0) * ald + k0 + lane;                                  \
+          a0[r] = live ? XH(X[xo]) : (short)0;                                                     \
+          a1[r] = live ? XH(X[xo + 16]) : (short)0;                                                \
+        }                                                                                          \
+        float8 p = intel_sub_group_f16_f16_matrix_mad_k16(a0, blo, (float8)(0.0f));                 \
+        p = intel_sub_group_f16_f16_matrix_mad_k16(a1, bhi, p);                                    \
+        acc[t] = fma(p, (float8)(sc), acc[t]);                                                     \
+      }                                                                                            \
+    }                                                                                              \
+    _Pragma("unroll") for (int t = 0; t < MT; ++t)                                                 \
+      _Pragma("unroll") for (int r = 0; r < 8; ++r) part[sg][t * 8 + r][lane] = acc[t][r];          \
+    barrier(CLK_LOCAL_MEM_FENCE);                                                                  \
+    for (int m = sg; m < M && m < 8 * MT; m += KS) {                                               \
+      float s = 0.0f;                                                                              \
+      _Pragma("unroll") for (int q = 0; q < KS; ++q) s += part[q][m][lane];                        \
+      if (n0 + lane >= N) continue;                                                                \
+      const long at = (long)m * yld + n0 + lane;                                                   \
+      if (out_mode == 0) ((global float *)Y)[at] = s;                                              \
+      else if (out_mode == 1) ((global ushort *)Y)[at] = f2bf(s);                                  \
+      else if (out_mode == 2) ((global half *)Y)[at] = convert_half_rte(s);                        \
+      else ((global float *)Y)[at] = rbf(s);                                                       \
+    }                                                                                              \
+  }
+#define Q4_MXX_ALL(MT, KS) Q4_GEMM_MXX(MT, KS, bf16, XH_BF) Q4_GEMM_MXX(MT, KS, f16, XH_F16)
+Q4_MXX_ALL(1, 4)
+Q4_MXX_ALL(1, 8)
+Q4_MXX_ALL(1, 16)
+Q4_MXX_ALL(2, 8)
+Q4_MXX_ALL(4, 8)
+Q4_MXX_ALL(8, 8)
+
+// gemm_w16_x{MT}k{KS}_{bf16,f16} = X[M][K] . W[N][K]^T with 16-bit weights (bf16 x bf16 or fp16 x fp16, the weights
+// as stored: HC, router, lm_head, PLE): gemm_mx_x's shape (a lane a column, KS sub-groups over K, SLM sum), the B
+// tile straight from the weights, DPAS m8n16k16 twice a 32-k block. Reorders the K sum: the CPU reference gates it.
+#define Q4_GEMM_W16X(MT, KS, SFX, MAD)                                                             \
+  __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(16 * KS, 1, 1)))          \
+  kernel void gemm_w16_x##MT##k##KS##_##SFX(global const ushort *X, int ald, global const ushort *W,        \
+                                            global void *Y, int M, int N, int K, int out_mode, int yld) {   \
+    local float part[KS][8 * MT][16];                                                              \
+    const int lane = get_sub_group_local_id(), sg = get_sub_group_id();                            \
+    const int n0 = get_group_id(0) * 16, n = min(n0 + lane, N - 1);                                \
+    const int nb = K / 32, per = (nb + KS - 1) / KS, b0 = sg * per, b1 = min(nb, b0 + per);        \
+    float8 acc[MT];                                                                                \
+    _Pragma("unroll") for (int t = 0; t < MT; ++t) acc[t] = (float8)(0.0f);                        \
+    global const ushort *wr = W + (long)n * K;                                                     \
+    for (int b = b0; b < b1; b++) {                                                                \
+      const int k0 = b * 32;                                                                       \
+      const uint16 w = vload16(0, (global const uint *)(wr + k0));                                 \
+      const int8 blo = as_int8(w.lo), bhi = as_int8(w.hi);                                         \
+      _Pragma("unroll") for (int t = 0; t < MT; ++t) {                                             \
+        short8 a0, a1;                                                                             \
+        _Pragma("unroll") for (int r = 0; r < 8; ++r) {                                            \
+          const int m = t * 8 + r;                                                                 \
+          const bool live = m < M;                                                                 \
+          const long xo = (long)(live ? m : 0) * ald + k0 + lane;                                  \
+          a0[r] = live ? as_short(X[xo]) : (short)0;                                               \
+          a1[r] = live ? as_short(X[xo + 16]) : (short)0;                                          \
+        }                                                                                          \
+        acc[t] = MAD(a0, blo, acc[t]);                                                             \
+        acc[t] = MAD(a1, bhi, acc[t]);                                                             \
+      }                                                                                            \
+    }                                                                                              \
+    _Pragma("unroll") for (int t = 0; t < MT; ++t)                                                 \
+      _Pragma("unroll") for (int r = 0; r < 8; ++r) part[sg][t * 8 + r][lane] = acc[t][r];          \
+    barrier(CLK_LOCAL_MEM_FENCE);                                                                  \
+    for (int m = sg; m < M && m < 8 * MT; m += KS) {                                               \
+      float s = 0.0f;                                                                              \
+      _Pragma("unroll") for (int q = 0; q < KS; ++q) s += part[q][m][lane];                        \
+      if (n0 + lane >= N) continue;                                                                \
+      const long at = (long)m * yld + n0 + lane;                                                   \
+      if (out_mode == 0) ((global float *)Y)[at] = s;                                              \
+      else if (out_mode == 1) ((global ushort *)Y)[at] = f2bf(s);                                  \
+      else if (out_mode == 2) ((global half *)Y)[at] = convert_half_rte(s);                        \
+      else ((global float *)Y)[at] = rbf(s);                                                       \
+    }                                                                                              \
+  }
+#define Q4_W16X_ALL(MT, KS) Q4_GEMM_W16X(MT, KS, bf16, intel_sub_group_bf16_bf16_matrix_mad_k16) Q4_GEMM_W16X(MT, KS, f16, intel_sub_group_f16_f16_matrix_mad_k16)
+Q4_W16X_ALL(1, 4)
+Q4_W16X_ALL(1, 16)
+Q4_W16X_ALL(2, 8)
+Q4_W16X_ALL(4, 8)

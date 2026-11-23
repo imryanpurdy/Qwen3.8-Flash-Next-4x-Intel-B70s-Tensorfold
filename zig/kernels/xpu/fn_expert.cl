@@ -527,3 +527,84 @@ kernel void fn_expert_ks(__global const ushort *x, uint x_stride, __global const
   }
 }
 
+
+// fn_expert_kx (v3, notes/flash-v3-design.md §2.4): fn_expert_ks with an item's rows on the XMX together. Each 16x32
+// weight tile of the item's expert is decoded once and carries up to 8 member rows in one DPAS A tile (fn_expert_ks
+// re-reads and re-decodes the tile for every row). Same arguments, grid and K split; rows past 8 take further
+// passes. The per-(column, 16-k) e4m3 scale multiplies all 8 rows' partial at once.
+__attribute__((intel_reqd_sub_group_size(SG))) __attribute__((reqd_work_group_size(WGL, 1, 1)))
+kernel void fn_expert_kx(__global const ushort *x, uint x_stride, __global const uint *members,
+                         __global const uint *items, __global const uint *out_base,
+                         __global const uchar *w0, __global const uchar *bases0, __global const ushort *abs_rows0,
+                         __global const uchar *abs_bytes0, __global const float *gsc0, __global float *out0,
+                         __global const uchar *w1, __global const uchar *bases1, __global const ushort *abs_rows1,
+                         __global const uchar *abs_bytes1, __global const float *gsc1, __global float *out1,
+                         __global const float *lut, uint n, uint k, uint groups, uint wgs, uint mats, uint item_count) {
+  local float part[SGW][8][SG];
+  const uint lane = get_sub_group_local_id(), sg = get_sub_group_id();
+  const uint per_mat = item_count * wgs;
+  const uint mat = get_group_id(0) / per_mat;
+  const uint rest = get_group_id(0) % per_mat;
+  const uint it = rest / wgs;
+  const uint bpw = SGW / KSPLIT;
+  const uint cb = (rest % wgs) * bpw + sg / KSPLIT, slice = sg % KSPLIT;
+  const uint nblk = n / 16u;
+  const bool live = mat < mats && it < item_count && cb < nblk && items[3 * it + 2] != 0u;
+  __global const uchar *w = mat ? w1 : w0;
+  __global const uchar *bases = mat ? bases1 : bases0;
+  __global const ushort *abs_rows = mat ? abs_rows1 : abs_rows0;
+  __global const uchar *abs_bytes = mat ? abs_bytes1 : abs_bytes0;
+  __global const float *gscales = mat ? gsc1 : gsc0;
+  __global float *out = mat ? out1 : out0;
+  const uint cnt_wg = (mat < mats && it < item_count) ? items[3 * it + 2] : 0u;
+  const uint cnt = live ? cnt_wg : 0u;
+  const uint e = live ? items[3 * it] : 0u, first = live ? items[3 * it + 1] : 0u;
+  const uint cols = k / 16u;
+  const uint gper = groups / KSPLIT, gbeg = slice * gper, gend = gbeg + gper;
+  __global const uchar *wp = w + ((ulong)e * nblk + cb) * (ulong)groups * 272u;
+  const uchar base = live ? intel_sub_group_block_read_uc((__global uchar *)(bases + (ulong)e * n + cb * 16u)) : 0;
+  const uint ord = (live && base == ABS_BASE) ? abs_rows[(ulong)e * n + cb * 16u + lane] : 0u;
+  for (uint r0 = 0; r0 < cnt_wg; r0 += 8u) {
+    const uint nr = min(8u, cnt_wg - r0);
+    float8 acc = (float8)(0.0f);
+    if (r0 < cnt) {
+      __global const ushort *xr[8];
+#pragma unroll
+      for (uint r = 0; r < 8; r++) xr[r] = x + (ulong)members[first + r0 + min(r, nr - 1u)] * x_stride;
+      for (uint g = gbeg; g < gend; g++) {
+        const __global uchar *tp = wp + (ulong)g * 272u;
+        const uint4 wv = vload4(0, (__global const uint *)(tp + lane * 16u));
+        const uchar nb = intel_sub_group_block_read_uc((__global uchar *)(tp + 256u));
+        float s0, s1;
+        if (base == ABS_BASE) {
+          s0 = lut[abs_bytes[(ulong)ord * cols + 2u * g]];
+          s1 = lut[abs_bytes[(ulong)ord * cols + 2u * g + 1u]];
+        } else {
+          s0 = lut[base + (nb & 15u)];
+          s1 = lut[base + (nb >> 4)];
+        }
+#pragma unroll
+        for (uint t = 0; t < 2; t++) {
+          const int8 b = t ? dec16(wv.z, wv.w) : dec16(wv.x, wv.y);
+          short8 a;
+#pragma unroll
+          for (uint r = 0; r < 8; r++) a[r] = r < nr ? (short)xr[r][g * 32u + t * 16u + lane] : (short)0;
+          const float8 p = intel_sub_group_f16_f16_matrix_mad_k16(a, b, (float8)(0.0f));
+          acc = fma(p, (float8)(t ? s1 : s0), acc);
+        }
+      }
+    }
+#pragma unroll
+    for (uint r = 0; r < 8; r++) part[sg][r][lane] = acc[r];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (slice == 0 && r0 < cnt) {
+      const float gs = gscales[(ulong)e * nblk + cb];
+      for (uint r = 0; r < nr; r++) {
+        float tot = part[sg][r][lane];
+        for (uint q = 1; q < KSPLIT; q++) tot += part[sg + q][r][lane];
+        out[(ulong)(out_base[it] + r0 + r) * n + cb * 16u + lane] = tot * gs;
+      }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+}

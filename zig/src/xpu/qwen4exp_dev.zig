@@ -30,6 +30,9 @@ pub const CK: usize = 64;
 pub const Kernels = struct {
     // decode GEMVs for 2..8 rows at the one-row shapes (gemv_mx_r*, gemv_r*): [rows class 2/4/8][shape][x fp16]
     mxr: [3][4][2]ze.H = @splat(@splat(@splat(null))),
+    // v3: the XMX decode family gemm_mx_x{MT}k{KS} for 1..32 rows: [variant][x fp16]
+    mxx: [MXX_NAMES.len][2]ze.H = @splat(@splat(null)),
+    w16x: [MXX_NAMES.len][2]ze.H = @splat(@splat(null)), // the 16-bit-weight XMX family: [variant][fp16 weights]
     r16_bf: [3]ze.H = @splat(null), // lm_head (bf16 weights)
     r16_f16: [3]ze.H = @splat(null), // the router (fp16 weights)
     hc_writeback_norm: ze.H = null,
@@ -153,6 +156,22 @@ pub const Dev = struct {
                     t[a][b][0] = try d.kern(mhc, "gemv_mx_" ++ nm ++ "_bf16", 256);
                     t[a][b][1] = try d.kern(mhc, "gemv_mx_" ++ nm ++ "_f16", 256);
                 };
+                break :blk t;
+            },
+            .mxx = blk: {
+                var t: [MXX_NAMES.len][2]ze.H = undefined;
+                inline for (MXX_NAMES, 0..) |nm, a| {
+                    t[a][0] = try d.kern(mhc, "gemm_mx_" ++ nm ++ "_bf16", MXX_KS[a] * 16);
+                    t[a][1] = try d.kern(mhc, "gemm_mx_" ++ nm ++ "_f16", MXX_KS[a] * 16);
+                }
+                break :blk t;
+            },
+            .w16x = blk: {
+                var t: [MXX_NAMES.len][2]ze.H = undefined;
+                inline for (MXX_NAMES, 0..) |nm, a| {
+                    t[a][0] = try d.kern(mhc, "gemm_w16_" ++ nm ++ "_bf16", MXX_KS[a] * 16);
+                    t[a][1] = try d.kern(mhc, "gemm_w16_" ++ nm ++ "_f16", MXX_KS[a] * 16);
+                }
                 break :blk t;
             },
             .r16_bf = .{ try d.kern(mhc, "gemv_r2c8d1_bf16", 256), try d.kern(mhc, "gemv_r4c4d1_bf16", 256), try d.kern(mhc, "gemv_r8c2d1_bf16", 256) },
@@ -454,12 +473,13 @@ pub fn hcReadout(d: *Dev, a: HcA, w: HcW, rows: usize, has_inj: bool) !void {
 
 /// Whether hcReadoutX writes the fp16 copy of mixed itself at this row count (the fused decode readout).
 pub fn hcWritesX16(rows: usize) bool {
-    return hc_fuse and rows <= 8 and std.c.getenv("Q4_HC_OLD") == null;
+    return !xmx_on and hc_fuse and rows <= 8 and std.c.getenv("Q4_HC_OLD") == null;
 }
 
 /// `x16` (nullable): with the fused decode readout (hcWritesX16), mixed's fp16 copy is written there too.
 pub fn hcReadoutX(d: *Dev, a: HcA, w: HcW, rows: usize, has_inj: bool, x16: ?*anyopaque) !void {
-    if (rows > hc_dense_rows and w.injp != null) return hcReadoutDense(d, a, w, rows, has_inj);
+    // XMX on: every row count takes the GEMM readout (its down, inject and up GEMMs on the XMX family)
+    if ((xmx_on or rows > hc_dense_rows) and w.injp != null) return hcReadoutDense(d, a, w, rows, has_inj);
     if (hcWritesX16(rows)) {
         // hc_down_v, then reduce + up + mix in one kernel (hc_upmix_f, the same arithmetic)
         const nsg: u32 = @intCast(rows * NDN * S);
@@ -539,7 +559,16 @@ pub fn gemm32(d: *Dev, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usize,
 /// Decode rows (<= 8) take the column-per-sub-group GEMV; prompt chunks the 64-row DPAS tile.
 const gemv_rows = 8;
 
+fn w16x(d: *Dev, f16w: bool, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize) !bool {
+    const v = xmxPick(rows, k) orelse return false;
+    try d.launch(d.k.w16x[v][@intFromBool(f16w)], .{ .x = @intCast((n + 15) / 16) }, .{
+        x, @as(i32, @intCast(k)), w, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)),
+    });
+    return true;
+}
+
 pub fn gemmBf16(d: *Dev, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize) !void {
+    if (try w16x(d, false, x, w, y, rows, n, k, out_mode, yld)) return;
     if (rows == 1 and n >= 16384 and k % 16 == 0 and std.c.getenv("Q4_GEMV_C1") == null) // narrow outputs keep one column a sub-group (occupancy)
         return d.launch(d.k.gemv_c8_bf16, .{ .x = @intCast((n + 127) / 128) }, .{
             x, @as(i32, @intCast(k)), w, y, @as(i32, 1), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)),
@@ -564,6 +593,7 @@ pub const MxW = struct { v: *anyopaque, s: *anyopaque };
 /// gemmBf16/gemmF16 over the widened plane (e4m3 x 2^e is exact in both), at half the bytes read.
 pub fn gemmMx(d: *Dev, x: *anyopaque, w: MxW, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize, x_f16: bool) !void {
     const args = .{ x, @as(i32, @intCast(k)), w.v, w.s, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)) };
+    if (xmxPick(rows, k)) |v| return d.launch(d.k.mxx[v][@intFromBool(x_f16)], .{ .x = @intCast((n + 15) / 16) }, args);
     if (rows <= gemv_rows and k % 16 == 0 and std.c.getenv("Q4_NO_GEMV") == null) {
         const f = gemv_force;
         if (f.len > 0) return if (f[1] == '8')
@@ -624,6 +654,20 @@ const MXR_NAMES = [3][4][]const u8{
 const MXR_COLS = [3][4]usize{ .{ 8, 4, 2, 1 }, .{ 4, 2, 2, 1 }, .{ 2, 2, 1, 1 } };
 const R16_COLS = [3]usize{ 8, 4, 2 };
 const R16F_COLS = [3]usize{ 2, 2, 1 };
+/// The XMX decode family (Q4_XMX=0: off): x1k4 for short K, x1k16 for 1-8 rows, x2k8 for 9-16, x4k8 for 17-32
+/// (xmxprobe 2026-11-23: faster than every GEMV at every row count up to 32 on the per-card shapes, card 0).
+const MXX_NAMES = [_][]const u8{ "x1k4", "x1k16", "x2k8", "x4k8" };
+const MXX_KS = [_]u32{ 4, 16, 8, 8 };
+pub var xmx_on = false; // the TP4 engine turns it on (initOpts); the single-card control keeps the GEMVs
+
+fn xmxPick(rows: usize, k: usize) ?usize {
+    if (!xmx_on or k % 32 != 0) return null;
+    if (rows <= 8) return if (k < 1024) 0 else 1;
+    if (rows <= 16) return 2;
+    if (rows <= 32) return 3;
+    return null;
+}
+
 pub var mxr_wide: usize = 0; // Q4_MXR_WIDE=1: the wide shapes at the mid kernel
 pub var mxr_on = true; // Q4_MXR_OFF: the old 2..8-row picks (gemv_mx_c4, m4d2) for the A/B
 
@@ -639,6 +683,7 @@ fn gemmTiled(d: *Dev, kern: ze.H, x: *anyopaque, w: *anyopaque, y: *anyopaque, r
 }
 
 pub fn gemmF16(d: *Dev, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize) !void {
+    if (try w16x(d, true, x, w, y, rows, n, k, out_mode, yld)) return;
     if (rows == 1 and n >= 16384 and k % 16 == 0 and std.c.getenv("Q4_GEMV_C1") == null) // narrow outputs keep one column a sub-group (occupancy)
         return d.launch(d.k.gemv_c8_f16, .{ .x = @intCast((n + 127) / 128) }, .{
             x, @as(i32, @intCast(k)), w, y, @as(i32, 1), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)),
