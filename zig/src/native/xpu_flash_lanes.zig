@@ -73,6 +73,7 @@ pub const Lanes = struct {
     admitted: [xq.MAX_SLOTS]u64 = @splat(0), // admission order (the youngest goes first among equals)
     seq: u64 = 0,
     vrounds: u64 = 0,
+    fill_at: [xq.MAX_SLOTS]?usize = @splat(null), // a prompt pass in steps (prefillStepFn): the next row it runs
     dead: [xq.MAX_SLOTS]bool = @splat(false), // the mapper never let go of it: never handed out again (fail closed)
     /// Pinned host the spills may hold, bytes over all four cards (--kv-spill-gib; TF_FLASH_SPILL_GIB).
     spill_budget: u64 = 40 << 30,
@@ -93,7 +94,7 @@ pub const Lanes = struct {
     }
 
     pub fn backend(b: *Lanes) be.Backend {
-        return .{ .ptr = b, .vtable = &.{ .prefill = prefillFn, .prefill_features = prefillFeaturesFn, .features = featuresFn, .first = firstFn, .first_masked = firstMaskedFn, .queue = queueFn, .read = readFn, .verify = verifyFn, .keep = keepFn, .draft = draftFn, .release = releaseFn } };
+        return .{ .ptr = b, .vtable = &.{ .prefill = prefillFn, .prefill_step = prefillStepFn, .prefill_features = prefillFeaturesFn, .features = featuresFn, .first = firstFn, .first_masked = firstMaskedFn, .queue = queueFn, .read = readFn, .verify = verifyFn, .keep = keepFn, .draft = draftFn, .release = releaseFn } };
     }
 
     /// What the round loop reads: chains of up to 16 rows, all streams' windows in one shared forward, DFlash2 drafts
@@ -236,6 +237,48 @@ pub const Lanes = struct {
 
     /// A stream's prompt into its slot (a free one, slot 0 last); its last row's logits are kept when it samples.
     fn prefillSlot(b: *Lanes, s: *lanes.Stream, slot: u32) !void {
+        var at = try b.beginSlot(s, slot);
+        const ids = s.prompt();
+        while (at < ids.len) at = try b.chunkSlot(s, slot, at);
+        try b.finishSlot(s, slot);
+    }
+
+    /// A prompt pass in steps between decode rounds (the lane host's fills): the first call takes a slot and sets
+    /// the pass up, each call runs one chunk, true once the prompt is in. Chunks are cut exactly as prefillSlot
+    /// cuts them (a whole pass and a stepped one give the same bits), so `max_rows` is not used to cut further.
+    fn prefillStepFn(ptr: *anyopaque, s: *lanes.Stream, max_rows: u32) anyerror!bool {
+        _ = max_rows;
+        const b = self(ptr);
+        try b.settle();
+        const slot = if (b.slotOf(s)) |sl| sl else blk: {
+            const sl = b.freeSlot() orelse return error.NoFreeSlot;
+            b.owners[sl] = s;
+            errdefer {
+                b.owners[sl] = null;
+                b.runner.poolRelease(sl);
+            }
+            b.seq += 1;
+            b.admitted[sl] = b.seq;
+            b.poolPressure(.{ .slot = sl, .pages = b.runner.poolStreamPages(@min(s.prompt().len + xq.pool.SLACK + 256, b.runner.context)) });
+            b.fill_at[sl] = try b.beginSlot(s, sl);
+            break :blk sl;
+        };
+        errdefer b.fill_at[slot] = null;
+        const ids = s.prompt();
+        var at = b.fill_at[slot] orelse return error.NotFilling;
+        if (at < ids.len) {
+            try b.runner.select(slot);
+            at = try b.chunkSlot(s, slot, at);
+            b.fill_at[slot] = at;
+        }
+        if (at < ids.len) return false;
+        b.fill_at[slot] = null;
+        try b.finishSlot(s, slot);
+        return true;
+    }
+
+    /// prefillSlot's start: the slot reset, a kept state restored; the row the pass goes on from.
+    fn beginSlot(b: *Lanes, s: *lanes.Stream, slot: u32) !usize {
         const ids = s.prompt();
         if (ids.len == 0 or ids.len + s.max_new + 17 > b.runner.context) return error.PromptTooLong;
         const r = b.runner;
@@ -249,12 +292,7 @@ pub const Lanes = struct {
         if (b.drafter) |d| {
             try d.use(slot);
             d.reset();
-            r.taps_on = true;
             b.prompt_skip = @intCast(ids.len -| xq.drafter.WIN);
-        }
-        defer {
-            r.taps_on = false;
-            b.prompt_skip = 0;
         }
         s.cached = 0;
         var at: usize = 0;
@@ -279,20 +317,34 @@ pub const Lanes = struct {
             s.cached = at_host;
         }
         if (b.drafter != null) b.prompt_skip = @intCast((ids.len -| xq.drafter.WIN) -| at);
-        // chunks cut where the request's chunks and the cache's marks are, as a fresh pass cuts them
-        while (at < ids.len) {
-            if (s.isCancelled()) return error.Cancelled;
-            var end = xq.chunkEnd(at, ids.len);
-            for (s.chunks) |cut| if (cut > at and cut < end) {
-                end = cut;
-            };
-            for (s.reuse.marks) |mark| if (mark > at and mark < end) {
-                end = mark;
-            };
-            try r.prompt(ids[at..end], end == ids.len);
-            at = end;
-            if (std.mem.indexOfScalar(u32, s.reuse.marks, @intCast(at)) != null) if (s.reuse.hook) |k| k.at(k.ptr, s, @intCast(at));
-        }
+        return at;
+    }
+
+    /// One chunk of slot `slot`'s prompt pass from row `at` (the slot selected); the row after it. Chunks are cut
+    /// where the request's chunks and the cache's marks are, as a fresh pass cuts them.
+    fn chunkSlot(b: *Lanes, s: *lanes.Stream, slot: u32, at: usize) !usize {
+        const ids = s.prompt();
+        const r = b.runner;
+        if (s.isCancelled()) return error.Cancelled;
+        r.taps_on = b.drafter != null;
+        defer r.taps_on = false;
+        if (b.drafter) |d| try d.use(slot);
+        var end = xq.chunkEnd(at, ids.len);
+        for (s.chunks) |cut| if (cut > at and cut < end) {
+            end = cut;
+        };
+        for (s.reuse.marks) |mark| if (mark > at and mark < end) {
+            end = mark;
+        };
+        try r.prompt(ids[at..end], end == ids.len);
+        if (std.mem.indexOfScalar(u32, s.reuse.marks, @intCast(end)) != null) if (s.reuse.hook) |k| k.at(k.ptr, s, @intCast(end));
+        return end;
+    }
+
+    /// prefillSlot's end: a sampled or structured stream's first-row logits kept.
+    fn finishSlot(b: *Lanes, s: *lanes.Stream, slot: u32) !void {
+        const r = b.runner;
+        b.prompt_skip = 0;
         if (s.sampling != null or s.grammar != null) {
             const row = try r.logits();
             const keep = b.first_logits[slot] orelse try b.gpa.alloc(f32, row.len);
@@ -748,7 +800,7 @@ pub const Lanes = struct {
         var best_key: [3]u64 = undefined;
         for (0..b.slots) |i| {
             const s = b.owners[i] orelse continue;
-            if (b.spilled[i] or (keep != null and keep.? == i)) continue;
+            if (b.spilled[i] or b.fill_at[i] != null or (keep != null and keep.? == i)) continue; // never a filling one
             const recent: u64 = @intFromBool(b.resumed_at[i] != 0 and b.vrounds - b.resumed_at[i] < 32);
             const key = [3]u64{ recent, s.served orelse 0, std.math.maxInt(u64) - b.admitted[i] };
             if (best == null or std.mem.order(u64, &key, &best_key) == .lt) {
@@ -797,6 +849,7 @@ pub const Lanes = struct {
         const b = self(ptr);
         b.settle() catch {};
         const slot = b.slotOf(s) orelse return;
+        b.fill_at[slot] = null;
         if (!b.unspill(slot)) {
             b.dead[slot] = true;
             b.owners[slot] = null;
