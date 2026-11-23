@@ -57,8 +57,10 @@ fn nowNs() u64 {
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 }
 
-/// A slot's spill state; the decode thread moves none -> out_req and out -> in_req, the mapper the rest.
-pub const Spill = enum(u8) { none, out_req, out, in_req, in_done };
+/// A slot's spill state. The decode thread moves none -> out_req, out -> in_req, and cancels out_req -> none or
+/// in_req -> out (cmpxchg); the mapper takes out_req -> out_working -> out and in_req -> in_working -> in_done (cmpxchg
+/// first, so a pending request is cancelled or worked on, never both).
+pub const Spill = enum(u8) { none, out_req, out_working, out, in_req, in_working, in_done };
 
 pub const Pool = struct {
     devs: [R]*dv.Dev,
@@ -232,11 +234,14 @@ pub const Pool = struct {
     /// One page mapped for the neediest slot below its target; false: nothing to do (or no page to be had).
     fn step(p: *Pool) !bool {
         for (0..p.nslots) |sl| switch (@atomicLoad(Spill, &p.spill[sl], .seq_cst)) {
-            .out_req => {
+            .out_req => if (@cmpxchgStrong(Spill, &p.spill[sl], .out_req, .out_working, .seq_cst, .seq_cst) == null) {
                 try p.spillOut(sl);
                 return true;
             },
-            .in_req => if (try p.resumeIn(sl)) return true,
+            .in_req => if (@cmpxchgStrong(Spill, &p.spill[sl], .in_req, .in_working, .seq_cst, .seq_cst) == null) {
+                if (try p.resumeIn(sl)) return true;
+                @atomicStore(Spill, &p.spill[sl], .in_req, .seq_cst); // no room yet: nothing done, pending again
+            },
             else => {},
         };
         // the neediest slot: least extent above its hard need, below its target
@@ -343,7 +348,7 @@ pub const Pool = struct {
     /// A spill or resume is pending or running.
     pub fn busy(p: *const Pool) bool {
         for (0..p.nslots) |sl| switch (@atomicLoad(Spill, &p.spill[sl], .seq_cst)) {
-            .out_req => return true, // a copy-out always ends with pages freed; a resume may wait for room
+            .out_req, .out_working, .in_working => return true, // work that ends; a pending resume may wait for room
             else => {},
         };
         return false;
@@ -358,12 +363,34 @@ pub const Pool = struct {
         if (@atomicLoad(Spill, &p.spill[sl], .seq_cst) == .in_done) @atomicStore(Spill, &p.spill[sl], .none, .seq_cst);
     }
 
-    /// The decode thread: a spilled stream ended while out: its host copy freed (the mapper is not touching it).
+    /// The decode thread: a spilled stream ended while out (or its pending resume was cancelled to out): its host
+    /// copy freed (the mapper is not touching it).
     pub fn dropSpilled(p: *Pool, sl: usize) void {
         if (@atomicLoad(Spill, &p.spill[sl], .seq_cst) != .out) return;
-        for (0..R) |r| if (p.host[sl][r]) |h| p.devs[r].g.free(h);
-        p.host[sl] = @splat(null);
+        p.freeHost(sl);
         @atomicStore(Spill, &p.spill[sl], .none, .seq_cst);
+    }
+
+    /// A pending request withdrawn: out_req -> none (its pages never left) or in_req -> out. False: the mapper has it.
+    pub fn cancel(p: *Pool, sl: usize) bool {
+        if (@cmpxchgStrong(Spill, &p.spill[sl], .out_req, .none, .seq_cst, .seq_cst) == null) return true;
+        if (@cmpxchgStrong(Spill, &p.spill[sl], .in_req, .out, .seq_cst, .seq_cst) == null) return true;
+        return false;
+    }
+
+    // the spill buffers are the pool's own (p.host), so they skip the Gpu's owned-memory map, which the decode
+    // thread mutates (keepMem): only the Level Zero calls, from the mapper thread
+    fn hostAlloc(p: *Pool, r: usize, n: usize) !*anyopaque {
+        var h: ?*anyopaque = null;
+        const g = &p.devs[r].g;
+        try ze.check(g.api.zeMemAllocHost(g.context, &.{}, n, 4096, &h));
+        return h orelse error.OutOfHostMemory;
+    }
+    fn freeHost(p: *Pool, sl: usize) void {
+        for (0..R) |r| if (p.host[sl][r]) |h| {
+            _ = p.devs[r].g.api.zeMemFree(p.devs[r].g.context, h);
+        };
+        p.host[sl] = @splat(null);
     }
 
     fn spillOut(p: *Pool, sl: usize) !void {
@@ -376,7 +403,7 @@ pub const Pool = struct {
         p.spill_pages[sl] = n;
         if (n > 0) for (0..R) |r| {
             const d = p.devs[r];
-            const h = try d.g.hostAlloc(n * PAGE);
+            const h = try p.hostAlloc(r, n * PAGE);
             p.host[sl][r] = h;
             var at: usize = 0;
             for (0..p.nlayers) |pl| for (0..KINDS) |k| {
@@ -410,14 +437,14 @@ pub const Pool = struct {
     /// The spilled slot's pages back (false: not enough pages yet; the decode thread asked too early).
     fn resumeIn(p: *Pool, sl: usize) !bool {
         const n = p.spill_pages[sl];
-        // pages to be had: free, unmade, other slots' surplus above their targets (resumes never take prefetch)
+        // pages to be had: free, unmade, other slots' pages above their hard needs (what steal takes)
         var have = p.free[0].items.len + (p.capacity -| p.created);
         if (have < n) {
             for (0..p.nslots) |o| {
                 if (o == sl or @atomicLoad(Spill, &p.spill[o], .seq_cst) != .none) continue;
-                const t = @atomicLoad(usize, &p.target[o], .seq_cst);
+                const h = @atomicLoad(usize, &p.hard[o], .seq_cst); // what steal may take: above the hard need
                 for (0..p.nlayers) |pl| for (0..KINDS) |k| {
-                    have += p.pages[o][pl][k][0].items.len -| pagesOf(k, t);
+                    have += p.pages[o][pl][k][0].items.len -| pagesOf(k, h);
                 };
             }
             if (have < n) return false;
@@ -449,8 +476,7 @@ pub const Pool = struct {
             };
         }
         for (0..R) |r| try ze.check(p.devs[r].g.api.zeCommandListHostSynchronize(p.lists[r], std.math.maxInt(u64)));
-        for (0..R) |r| if (p.host[sl][r]) |h| p.devs[r].g.free(h);
-        p.host[sl] = @splat(null);
+        p.freeHost(sl);
         @atomicStore(usize, &p.hard[sl], p.resume_need[sl], .seq_cst);
         @atomicStore(usize, &p.target[sl], @min(p.resume_need[sl] + AHEAD, p.ctx), .seq_cst);
         @atomicStore(usize, &p.extent[sl], p.listExtent(sl), .seq_cst);

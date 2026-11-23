@@ -73,6 +73,7 @@ pub const Lanes = struct {
     admitted: [xq.MAX_SLOTS]u64 = @splat(0), // admission order (the youngest goes first among equals)
     seq: u64 = 0,
     vrounds: u64 = 0,
+    dead: [xq.MAX_SLOTS]bool = @splat(false), // the mapper never let go of it: never handed out again (fail closed)
     /// Pinned host the spills may hold, bytes over all four cards (--kv-spill-gib; TF_FLASH_SPILL_GIB).
     spill_budget: u64 = 40 << 30,
 
@@ -423,7 +424,7 @@ pub const Lanes = struct {
         var k: u32 = b.slots;
         while (k > 0) {
             k -= 1;
-            if (b.owners[k] == null) return k;
+            if (b.owners[k] == null and !b.dead[k]) return k;
         }
         return null;
     }
@@ -651,7 +652,7 @@ pub const Lanes = struct {
             // running: its next 256 tokens; spilling (marked or copying out) or coming back: every page it holds
             // or is taking, plus that
             if (!b.spilled[i]) used += b.needPages(@intCast(i)) else switch (p.state(i)) {
-                .out_req, .in_req, .in_done => used += @max(p.spill_pages[i], b.needPages(@intCast(i))),
+                .out_req, .out_working, .in_req, .in_working, .in_done => used += @max(p.spill_pages[i], b.needPages(@intCast(i))),
                 .none => used += b.needPages(@intCast(i)), // marked, not handed over yet: still mapped
                 .out => {},
             }
@@ -659,13 +660,17 @@ pub const Lanes = struct {
         return used;
     }
 
+    /// Pinned host the spills hold or are about to (marked ones by their soon need, sized at copy-out).
     fn spillBytes(b: *const Lanes) u64 {
         const p = b.runner.kvPool() orelse return 0;
         var n: u64 = 0;
         for (0..b.slots) |i| if (b.spilled[i]) {
-            n += @as(u64, b.needPages(@intCast(i))) * xq.pool.PAGE * 4;
+            const pages: u64 = switch (p.state(i)) {
+                .out, .in_req, .in_working => p.spill_pages[i],
+                else => @max(p.spill_pages[i], b.needPages(@intCast(i))),
+            };
+            n += pages * xq.pool.PAGE * 4;
         };
-        _ = p;
         return n;
     }
 
@@ -702,7 +707,7 @@ pub const Lanes = struct {
         // one resume at a time, with 64 pages of margin over everything the running streams need soon
         if (oldest) |i| {
             var busy = false;
-            for (0..b.slots) |j| busy = busy or (b.spilled[j] and p.state(j) == .in_req);
+            for (0..b.slots) |j| busy = busy or (b.spilled[j] and (p.state(j) == .in_req or p.state(j) == .in_working));
             if (!busy and !b.poolShort(p.spill_pages[i] + 64)) p.resumeRequest(i);
         }
     }
@@ -792,40 +797,93 @@ pub const Lanes = struct {
         const b = self(ptr);
         b.settle() catch {};
         const slot = b.slotOf(s) orelse return;
-        b.unspill(slot);
+        if (!b.unspill(slot)) {
+            b.dead[slot] = true;
+            b.owners[slot] = null;
+            return;
+        }
         b.owners[slot] = null;
         b.runner.poolRelease(slot);
+        b.wakeOne();
     }
 
-    /// A stream that ends while spilled: wait (bounded) for the mapper to finish with it, then drop its host copy.
-    fn unspill(b: *Lanes, slot: u32) void {
-        if (!b.spilled[slot]) return;
-        const p = b.runner.kvPool() orelse return;
-        if (b.spill_mark[slot]) { // never handed over: its pages are still mapped
-            b.spill_mark[slot] = false;
-        } else {
-            var waited: usize = 0;
-            while ((p.state(slot) == .out_req or p.state(slot) == .in_req) and waited < 60_000) : (waited += 1) {
-                var ts: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
-                _ = std.c.nanosleep(&ts, null);
-            }
+    /// A stream that ends while spilled: a pending request withdrawn, work in the mapper waited for (bounded), the
+    /// host copy dropped. False: the mapper still holds the slot after 60 s; the caller never frees it (fail closed).
+    fn unspill(b: *Lanes, slot: u32) bool {
+        if (!b.spilled[slot]) return true;
+        const p = b.runner.kvPool() orelse return true;
+        b.spill_mark[slot] = false; // never handed over: its pages are still mapped, the slot's as before
+        var waited: usize = 0;
+        while (true) : (waited += 1) {
             switch (p.state(slot)) {
-                .out => p.dropSpilled(slot),
-                .in_done => p.resumed(slot),
-                .none => {},
-                else => std.log.err("flash: slot {d} ended mid-spill and the mapper did not finish in 60 s", .{slot}),
+                .none => break,
+                .out => {
+                    p.dropSpilled(slot);
+                    break;
+                },
+                .in_done => {
+                    p.resumed(slot);
+                    break;
+                },
+                .out_req, .in_req => if (p.cancel(slot)) continue,
+                .out_working, .in_working => {},
             }
+            if (waited >= 60_000) {
+                std.log.err("flash: slot {d} ended mid-spill and the mapper did not finish in 60 s: the slot is retired", .{slot});
+                return false;
+            }
+            var ts: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+            _ = std.c.nanosleep(&ts, null);
         }
         b.spilled[slot] = false;
+        return true;
+    }
+
+    /// No stream runs (the last one just ended) while some are paused by the pool: nobody would reach verify to
+    /// bring them back, so one comes back here: a marked one is simply unpaused (its pages never left), a spilled
+    /// one resumes with a bounded wait.
+    fn wakeOne(b: *Lanes) void {
+        const p = b.runner.kvPool() orelse return;
+        for (0..b.slots) |i| if (b.owners[i] != null and !b.spilled[i] and !b.owners[i].?.paused) return;
+        var pick: ?usize = null;
+        for (0..b.slots) |i| if (b.owners[i] != null and b.spilled[i] and (pick == null or b.spill_seq[i] < b.spill_seq[pick.?])) {
+            pick = i;
+        };
+        const i = pick orelse return;
+        var waited: usize = 0;
+        while (waited < 60_000) : (waited += 1) {
+            if (b.spill_mark[i]) b.spill_mark[i] = false;
+            switch (p.state(i)) {
+                .none, .in_done => {
+                    p.resumed(i);
+                    b.spilled[i] = false;
+                    b.resumed_at[i] = b.vrounds;
+                    b.owners[i].?.paused = false;
+                    std.log.info("flash: slot {d} back (no stream was running) at {d} tokens", .{ i, b.runner.posOf(@intCast(i)) });
+                    return;
+                },
+                .out_req => _ = p.cancel(i),
+                .out => p.resumeRequest(i),
+                else => {},
+            }
+            var ts: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+            _ = std.c.nanosleep(&ts, null);
+        }
+        std.log.err("flash: slot {d} did not come back from the host tier in 60 s", .{i});
     }
 
     /// A stream the lone driver ended: out of its slot, and out of Drafted's streams if it came from the lanes.
     fn forget(b: *Lanes, s: *lanes.Stream) void {
         if (b.wrap) |w| return w.backend().release(s); // its release reaches releaseFn
         if (b.slotOf(s)) |slot| {
-            b.unspill(slot);
+            if (!b.unspill(slot)) {
+                b.dead[slot] = true;
+                b.owners[slot] = null;
+                return;
+            }
             b.owners[slot] = null;
             b.runner.poolRelease(slot);
+            b.wakeOne();
         }
     }
 
