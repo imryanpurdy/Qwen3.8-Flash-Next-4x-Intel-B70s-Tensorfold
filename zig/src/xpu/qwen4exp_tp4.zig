@@ -168,6 +168,7 @@ pub const Gen4 = struct {
     ple: ?*plem.Ple = null,
     hist: [2]u32 = .{ pleref.eos, pleref.eos },
     pleIdsBuf: [TMAX][16]usize = undefined,
+    pleIdsNext: [TMAX][16]usize = undefined, // the next prompt chunk's n-gram ids (forwardRowsNext's prefetch)
     xcheck: bool = false,
     hdump: ?[]const u8 = null,
     hostpos: bool = false, // Q4_TP_HOSTPOS: the position-as-argument path (the A/B for the recorded one)
@@ -1161,6 +1162,12 @@ fn pickPick(cd: *Card) *anyopaque {
 
 /// Rows at positions pos0..: the last `want` rows' logits into out ([want][VOCAB]).
 pub fn forwardRows(g: *Gen4, ids: []const i32, rows: usize, pos0: usize, want: usize, out: []f32) !void {
+    return forwardRowsNext(g, ids, rows, pos0, want, out, null);
+}
+
+/// forwardRows for a prompt chunk with the next chunk's ids (`next`, at pos0 + rows): its PLE rows are gathered on
+/// the host while this chunk runs on the cards, into the other pinned plane.
+pub fn forwardRowsNext(g: *Gen4, ids: []const i32, rows: usize, pos0: usize, want: usize, out: []f32, next: ?[]const i32) !void {
     if (rows > TMAX or want > T or want > rows) return error.TooManyRows;
     if (pos0 + rows > l1.ctx_len) return error.ContextFull;
     if (rows == 1 and want == 1 and g.want_graph) {
@@ -1170,8 +1177,25 @@ pub fn forwardRows(g: *Gen4, ids: []const i32, rows: usize, pos0: usize, want: u
     }
     errdefer endForward(g) catch {};
     try setInputs(g, ids, rows, pos0);
-    try pleHost(g, ids, rows);
+    const pre = if (g.ple) |p| p.pref_at == pos0 and p.pref_rows == rows else false;
+    if (pre) try pleIds(g, ids, rows) else try pleHost(g, ids, rows);
+    if (g.ple) |p| p.pref_at = std.math.maxInt(usize);
     try body(g, ids, rows, pos0, want);
+    // the next chunk's PLE rows into the other plane while the cards run this one (this chunk's copy was appended
+    // from the current plane already)
+    if (next) |nx| if (g.ple) |p| if (p.mode == .stream and !g.plerun and nx.len > 0 and nx.len <= TMAX) {
+        const h0 = g.hist;
+        const bufs = &g.pleIdsNext;
+        for (nx, 0..) |id, r| {
+            const h1: u32 = if (r >= 1) @intCast(nx[r - 1]) else h0[1];
+            const hz: u32 = if (r >= 2) @intCast(nx[r - 2]) else if (r == 1) h0[1] else h0[0];
+            pleref.idsFor(@intCast(id), h1, hz, &bufs[r]);
+        }
+        std.mem.swap(*anyopaque, &p.hstage, &p.hstage2);
+        try p.gatherHost(bufs[0..nx.len], nx.len);
+        p.pref_at = pos0 + rows;
+        p.pref_rows = nx.len;
+    };
     try endForward(g);
     if (want > 0) {
         const q = try gpa.alloc(f32, want * VOCAB_PER);
@@ -2953,7 +2977,8 @@ pub fn runGen4() !void {
         const prof = kpre != null and nchunk == 1;
         if (prof) try dv.kprofBegin(g.dev(kpre.?));
         const tc = l1.nowNs();
-        try forwardRows(g, ids32[at..end], end - at, at, if (end == pids.len) 1 else 0, pl);
+        const nend = if (end < pids.len) (if (chunk == 0) l1.chunkEnd(end, pids.len) else @min(end + chunk, pids.len)) else end;
+        try forwardRowsNext(g, ids32[at..end], end - at, at, if (end == pids.len) 1 else 0, pl, if (nend > end) ids32[end..nend] else null);
         // with the head (Q4_MTP): its prompt rows as the server runs them, timed apart (Q4_KPROF_PREFILL profiles them)
         if (g.head != null) {
             const th = l1.nowNs();

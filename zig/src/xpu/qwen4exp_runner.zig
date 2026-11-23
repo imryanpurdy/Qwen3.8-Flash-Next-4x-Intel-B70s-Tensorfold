@@ -265,6 +265,11 @@ pub const Runner = struct {
     }
 
     fn run(r: *Runner, ids: []const u32, want: usize, chunk: bool) !void {
+        return r.runNext(ids, want, chunk, null);
+    }
+
+    /// run, with the next prompt chunk's ids (its PLE rows prefetched while this one runs on the cards).
+    fn runNext(r: *Runner, ids: []const u32, want: usize, chunk: bool, next: ?[]const u32) !void {
         if (r.pos + ids.len > r.context) return error.ContextFull;
         const t0 = l1.nowNs();
         defer if (r.timing and ids.len == 1) {
@@ -274,7 +279,12 @@ pub const Runner = struct {
         };
         for (ids, 0..) |t, i| r.ids32[i] = @intCast(t);
         if (r.gen4) |g4| {
-            try tp4.forwardRows(g4, r.ids32[0..ids.len], ids.len, r.pos, want, r.logit_rows);
+            var nx: [l1.TMAX]i32 = undefined;
+            const nxs: ?[]const i32 = if (next) |n| blk: {
+                for (n, 0..) |t, i| nx[i] = @intCast(t);
+                break :blk nx[0..n.len];
+            } else null;
+            try tp4.forwardRowsNext(g4, r.ids32[0..ids.len], ids.len, r.pos, want, r.logit_rows, nxs);
             if (g4.head != null and chunk) {
                 // a prompt chunk: the head's rows for it (one-row steps are the lane rounds', absorbed by drafts())
                 try tp4.headPromptChunk(g4, r.slot, r.ids32[0..ids.len], r.pos, r.hpend[r.slot]);
@@ -291,7 +301,8 @@ pub const Runner = struct {
         while (at < ids.len) {
             const end = chunkEnd(at, ids.len);
             const want: usize = if (last and end == ids.len) 1 else 0;
-            try r.run(ids[at..end], want, true);
+            const nend = if (end < ids.len) chunkEnd(end, ids.len) else end;
+            try r.runNext(ids[at..end], want, true, if (nend > end) ids[end..nend] else null);
             if (want == 1) r.last = l1.argmaxRow(r.logit_rows, 0, VOCAB);
             at = end;
         }

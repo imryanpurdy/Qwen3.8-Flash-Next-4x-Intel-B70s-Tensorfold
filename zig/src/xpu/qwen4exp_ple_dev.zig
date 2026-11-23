@@ -57,6 +57,9 @@ pub const Ple = struct {
     table_bytes: u64 = 0,
     stage: *anyopaque = undefined,
     hstage: *anyopaque = undefined, // pinned host plane, maxrows*16*90
+    hstage2: *anyopaque = undefined, // the other one: the next prompt chunk's rows gathered while this one runs
+    pref_at: usize = std.math.maxInt(usize), // the chunk (position, rows) hstage already holds (prefetched)
+    pref_rows: usize = 0,
 
     k_embed: ze.H = null,
     k_norm: ze.H = null,
@@ -151,6 +154,7 @@ pub const Ple = struct {
 
         p.stage = try d0.alloc(maxrows * HEADS * ROW_BYTES);
         p.hstage = try d0.g.hostAlloc(maxrows * HEADS * ROW_BYTES);
+        p.hstage2 = try d0.g.hostAlloc(maxrows * HEADS * ROW_BYTES);
         p.stage_host = try gpa.alloc(u8, maxrows * HEADS * ROW_BYTES);
 
         p.embed = try d0.alloc(maxrows * D * 2);
