@@ -235,14 +235,21 @@ pub const Runner = struct {
         return if (r.gen4) |g4| g4.poolStreamPages(tokens) else 0;
     }
 
-    /// The least VRAM any card has left after load (its core total less what the engine allocated).
-    pub fn minFreeVram(r: *Runner) u64 {
-        const g4 = r.gen4 orelse return 0;
+    /// The least VRAM any card has left after load (its core total less what the engine allocated). Fails closed:
+    /// an unreadable or implausible total is an error, never 0 or a guess (the owner's rule, 2026-11-23: the prompt-cache clamp
+    /// and the KV pool size depend on it).
+    pub fn minFreeVram(r: *Runner) !u64 {
+        const g4 = r.gen4 orelse return error.NotLoaded;
         var least: u64 = std.math.maxInt(u64);
         for (0..4) |k| {
             const d = g4.dev(k);
-            const total = d.g.coreMemory() catch return 0;
-            least = @min(least, total -| d.g.deviceBytes());
+            const total = try d.g.coreMemory();
+            const used = d.g.deviceBytes();
+            if (total < (16 << 30) or total > (256 << 30) or used >= total) {
+                std.log.err("flash-next-xpu: card {d} reports {d} bytes of VRAM with {d} allocated: not believable", .{ k, total, used });
+                return error.ImplausibleVram;
+            }
+            least = @min(least, total - used);
         }
         return least;
     }

@@ -57,6 +57,9 @@ fn nowNs() u64 {
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 }
 
+/// A slot's spill state; the decode thread moves none -> out_req and out -> in_req, the mapper the rest.
+pub const Spill = enum(u8) { none, out_req, out, in_req, in_done };
+
 pub const Pool = struct {
     devs: [R]*dv.Dev,
     vm: ze.VmApi,
@@ -75,6 +78,16 @@ pub const Pool = struct {
     hard: [MAXS]usize = @splat(0), // tokens the slot's next forward touches (0: no stream)
     extent: [MAXS]usize = @splat(0), // tokens the slot's mapped, zeroed pages cover (published by the mapper)
     starved: bool = false, // the mapper found no page for a slot below its target
+    // spills (§3): a paused stream's pages to pinned host and back, done by the mapper
+    spill: [MAXS]Spill = @splat(.none),
+    host: [MAXS][R]?*anyopaque = @splat(@splat(null)), // a spilled slot's pages, a card, buffer after buffer
+    held: [MAXS][MAXL][KINDS]usize = @splat(@splat(@splat(0))), // pages each buffer had when it spilled
+    spill_pages: [MAXS]usize = @splat(0), // their total a card
+    resume_need: [MAXS]usize = @splat(0), // the hard need it resumes with
+    spills: u64 = 0,
+    spill_ns: u64 = 0,
+    resumes: u64 = 0,
+    resume_ns: u64 = 0,
     quit: bool = false,
     // the mapper's own
     lists: [R]ze.H = @splat(null), // its immediate lists a card (zero fills)
@@ -218,6 +231,14 @@ pub const Pool = struct {
 
     /// One page mapped for the neediest slot below its target; false: nothing to do (or no page to be had).
     fn step(p: *Pool) !bool {
+        for (0..p.nslots) |sl| switch (@atomicLoad(Spill, &p.spill[sl], .seq_cst)) {
+            .out_req => {
+                try p.spillOut(sl);
+                return true;
+            },
+            .in_req => if (try p.resumeIn(sl)) return true,
+            else => {},
+        };
         // the neediest slot: least extent above its hard need, below its target
         var pick: ?usize = null;
         var margin: isize = std.math.maxInt(isize);
@@ -279,7 +300,7 @@ pub const Pool = struct {
     fn steal(p: *Pool, for_sl: usize, hs: *[R]ze.H) !bool {
         for ([_]bool{ true, false }) |above_target| {
             for (0..p.nslots) |o| {
-                if (o == for_sl) continue;
+                if (o == for_sl or @atomicLoad(Spill, &p.spill[o], .seq_cst) != .none) continue;
                 const keep_t = if (above_target) @atomicLoad(usize, &p.target[o], .seq_cst) else @atomicLoad(usize, &p.hard[o], .seq_cst);
                 for (0..p.nlayers) |pl| for (0..KINDS) |k| {
                     const n = p.pages[o][pl][k][0].items.len;
@@ -302,6 +323,133 @@ pub const Pool = struct {
             }
         }
         return false;
+    }
+
+    // ------------------------------------------------------------------ spills
+
+    /// The decode thread: slot `sl`'s stream is paused and its kernels are done (the caller synced): the mapper
+    /// copies every mapped page to pinned host and frees them.
+    pub fn spillRequest(p: *Pool, sl: usize) void {
+        std.debug.assert(@atomicLoad(Spill, &p.spill[sl], .seq_cst) == .none);
+        p.resume_need[sl] = @atomicLoad(usize, &p.hard[sl], .seq_cst);
+        @atomicStore(Spill, &p.spill[sl], .out_req, .seq_cst);
+    }
+
+    /// The decode thread: a spilled slot comes back (pages mapped, rows copied in, its need as it left).
+    pub fn resumeRequest(p: *Pool, sl: usize) void {
+        if (@atomicLoad(Spill, &p.spill[sl], .seq_cst) == .out) @atomicStore(Spill, &p.spill[sl], .in_req, .seq_cst);
+    }
+
+    pub fn state(p: *const Pool, sl: usize) Spill {
+        return @atomicLoad(Spill, &p.spill[sl], .seq_cst);
+    }
+
+    /// The decode thread, after in_done: the slot is a running stream's again.
+    pub fn resumed(p: *Pool, sl: usize) void {
+        if (@atomicLoad(Spill, &p.spill[sl], .seq_cst) == .in_done) @atomicStore(Spill, &p.spill[sl], .none, .seq_cst);
+    }
+
+    /// The decode thread: a spilled stream ended while out: its host copy freed (the mapper is not touching it).
+    pub fn dropSpilled(p: *Pool, sl: usize) void {
+        if (@atomicLoad(Spill, &p.spill[sl], .seq_cst) != .out) return;
+        for (0..R) |r| if (p.host[sl][r]) |h| p.devs[r].g.free(h);
+        p.host[sl] = @splat(null);
+        @atomicStore(Spill, &p.spill[sl], .none, .seq_cst);
+    }
+
+    fn spillOut(p: *Pool, sl: usize) !void {
+        const t0 = nowNs();
+        var n: usize = 0;
+        for (0..p.nlayers) |pl| for (0..KINDS) |k| {
+            p.held[sl][pl][k] = p.pages[sl][pl][k][0].items.len;
+            n += p.held[sl][pl][k];
+        };
+        p.spill_pages[sl] = n;
+        if (n > 0) for (0..R) |r| {
+            const d = p.devs[r];
+            const h = try d.g.hostAlloc(n * PAGE);
+            p.host[sl][r] = h;
+            var at: usize = 0;
+            for (0..p.nlayers) |pl| for (0..KINDS) |k| {
+                const m = p.held[sl][pl][k];
+                if (m > 0) try ze.check(d.g.api.zeCommandListAppendMemoryCopy(p.lists[r], dv.off(h, at * PAGE), p.buf(r, sl, pl, k), m * PAGE, null, 0, null));
+                at += m;
+            };
+        };
+        for (0..R) |r| try ze.check(p.devs[r].g.api.zeCommandListHostSynchronize(p.lists[r], std.math.maxInt(u64)));
+        @atomicStore(usize, &p.extent[sl], 0, .seq_cst);
+        for (0..p.nlayers) |pl| for (0..KINDS) |k| {
+            for (0..R) |r| {
+                const list = &p.pages[sl][pl][k][r];
+                var i = list.items.len;
+                while (i > 0) {
+                    i -= 1;
+                    try ze.check(p.vm.zeVirtualMemUnmap(p.devs[r].g.context, dv.off(p.buf(r, sl, pl, k), i * PAGE), PAGE));
+                    try p.free[r].append(p.gpa, list.items[i]);
+                }
+                list.clearRetainingCapacity();
+            }
+        };
+        @atomicStore(usize, &p.hard[sl], 0, .seq_cst);
+        @atomicStore(usize, &p.target[sl], 0, .seq_cst);
+        p.spills += 1;
+        p.spill_ns += nowNs() - t0;
+        std.log.info("kv pool: slot {d} spilled, {d} pages a card, {d:.2} s", .{ sl, n, @as(f64, @floatFromInt(nowNs() - t0)) / 1e9 });
+        @atomicStore(Spill, &p.spill[sl], .out, .seq_cst);
+    }
+
+    /// The spilled slot's pages back (false: not enough pages yet; the decode thread asked too early).
+    fn resumeIn(p: *Pool, sl: usize) !bool {
+        const n = p.spill_pages[sl];
+        // pages to be had: free, unmade, other slots' surplus above their targets (resumes never take prefetch)
+        var have = p.free[0].items.len + (p.capacity -| p.created);
+        if (have < n) {
+            for (0..p.nslots) |o| {
+                if (o == sl or @atomicLoad(Spill, &p.spill[o], .seq_cst) != .none) continue;
+                const t = @atomicLoad(usize, &p.target[o], .seq_cst);
+                for (0..p.nlayers) |pl| for (0..KINDS) |k| {
+                    have += p.pages[o][pl][k][0].items.len -| pagesOf(k, t);
+                };
+            }
+            if (have < n) return false;
+        }
+        const t0 = nowNs();
+        for (0..p.nlayers) |pl| for (0..KINDS) |k| {
+            for (0..p.held[sl][pl][k]) |i| {
+                var hs: [R]ze.H = undefined;
+                if (p.free[0].items.len > 0) {
+                    for (0..R) |r| hs[r] = p.free[r].pop().?;
+                } else if (p.created < p.capacity) {
+                    for (0..R) |r| hs[r] = try p.devs[r].g.physicalPage(&p.vm, PAGE);
+                    p.created += 1;
+                } else if (!try p.steal(sl, &hs)) return error.PoolFull; // counted above: cannot happen
+                for (0..R) |r| {
+                    try ze.check(p.vm.zeVirtualMemMap(p.devs[r].g.context, dv.off(p.buf(r, sl, pl, k), i * PAGE), PAGE, hs[r], 0, 1));
+                    try p.pages[sl][pl][k][r].append(p.gpa, hs[r]);
+                }
+            }
+        };
+        for (0..R) |r| {
+            const d = p.devs[r];
+            const h = p.host[sl][r] orelse continue;
+            var at: usize = 0;
+            for (0..p.nlayers) |pl| for (0..KINDS) |k| {
+                const m = p.held[sl][pl][k];
+                if (m > 0) try ze.check(d.g.api.zeCommandListAppendMemoryCopy(p.lists[r], p.buf(r, sl, pl, k), dv.off(h, at * PAGE), m * PAGE, null, 0, null));
+                at += m;
+            };
+        }
+        for (0..R) |r| try ze.check(p.devs[r].g.api.zeCommandListHostSynchronize(p.lists[r], std.math.maxInt(u64)));
+        for (0..R) |r| if (p.host[sl][r]) |h| p.devs[r].g.free(h);
+        p.host[sl] = @splat(null);
+        @atomicStore(usize, &p.hard[sl], p.resume_need[sl], .seq_cst);
+        @atomicStore(usize, &p.target[sl], @min(p.resume_need[sl] + AHEAD, p.ctx), .seq_cst);
+        @atomicStore(usize, &p.extent[sl], p.listExtent(sl), .seq_cst);
+        p.resumes += 1;
+        p.resume_ns += nowNs() - t0;
+        std.log.info("kv pool: slot {d} resumed, {d} pages a card, {d:.2} s", .{ sl, n, @as(f64, @floatFromInt(nowNs() - t0)) / 1e9 });
+        @atomicStore(Spill, &p.spill[sl], .in_done, .seq_cst);
+        return true;
     }
 
     /// listExtent of slot `sl` with buffer (pl, k) one page shorter.
