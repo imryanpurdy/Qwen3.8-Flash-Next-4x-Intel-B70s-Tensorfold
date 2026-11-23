@@ -211,7 +211,8 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
             problem.* = try std.fmt.allocPrint(a, "the XPU engine could not read the host's available memory ({s}), which its spill budget needs", .{@errorName(err)});
             return null;
         };
-        var spill = avail -| host_budget -| (20 << 30);
+        // at most the design's 40 GiB by default (a long CPU reference on this box needs the rest); MemAvailable caps it
+        var spill = @min(avail -| host_budget -| (20 << 30), 40 << 30);
         if (std.c.getenv("TF_FLASH_SPILL_GIB")) |v| {
             const g = std.fmt.parseFloat(f64, std.mem.span(v)) catch {
                 problem.* = try std.fmt.allocPrint(a, "TF_FLASH_SPILL_GIB is not a number: {s}", .{std.mem.span(v)});

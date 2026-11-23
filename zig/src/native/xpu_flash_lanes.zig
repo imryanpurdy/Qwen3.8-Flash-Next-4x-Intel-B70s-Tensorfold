@@ -257,6 +257,11 @@ pub const Lanes = struct {
         const slot = if (b.slotOf(s)) |sl| sl else blk: {
             // not yet begun: a prompt the pool cannot hold now, even by spilling decoding streams, waits (the lane
             // host keeps the rounds going and asks again) instead of starving mid-pass
+            // one larger than the whole pool can never fit: refused, never deferred forever (fail closed)
+            if (b.runner.kvPool()) |p| if (b.runner.poolStreamPages(@min(s.prompt().len + xq.pool.SLACK + 256, b.runner.context)) > p.capacity) {
+                std.log.err("flash: a {d}-token prompt needs more pages than the whole KV pool ({d} a card): refused", .{ s.prompt().len, p.capacity });
+                return error.PromptTooLong;
+            };
             if (!b.admits(@intCast(s.prompt().len))) return false;
             const sl = b.freeSlot() orelse return error.NoFreeSlot;
             b.owners[sl] = s;
