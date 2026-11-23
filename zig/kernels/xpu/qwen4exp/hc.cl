@@ -1586,3 +1586,78 @@ Q4_W16X_ALL(1, 4)
 Q4_W16X_ALL(1, 16)
 Q4_W16X_ALL(2, 8)
 Q4_W16X_ALL(4, 8)
+
+// ---- v3 HC decode readout (rows <= 8): down and inject in one XMX GEMM (gemm_w16_x over the stacked 324-row plane),
+// hc_act324 for the activation and gates, then hc_upmix_x: the up projection on the XMX with the gate and the
+// 4-stream mean in its epilogue (hc_mix_dense's rounding), mixed and its fp16 copy written once.
+KERNEL(256) void hc_act324(global const float *Y, global ushort *ACT, global float *XS, global ushort *INJ, int HAS_INJ) {
+  local float a_s[Q4_HC_LOW];
+  const int r = get_group_id(0), i = get_local_id(0);
+  for (int c = i; c < Q4_HC_LOW; c += 256) {
+    const float v = rbf(rbf(Y[(long)r * Q4_HC_NDN + c]) / (float)Q4_HC_S);
+    const float a = rbf(silu_f(v));
+    ACT[(long)r * Q4_HC_LOW + c] = f2bf(a);
+    a_s[c] = a;
+  }
+  if (HAS_INJ && i < Q4_HC_S) {
+    const float v = rbf(rbf(Y[(long)r * Q4_HC_NDN + Q4_HC_LOW + i]) / (float)Q4_HC_S);
+    INJ[(long)r * Q4_HC_S + i] = f2bf(2.0f * rbf(sigmoid_f(v)));
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (i < Q4_HC_XS) {
+    float sum = 0.0f;
+    for (int k = 0; k < 32; ++k) { const float a2 = a_s[i * 32 + k]; sum += a2 * a2; }
+    XS[(long)r * Q4_HC_XS + i] = sum;
+  }
+}
+
+#define KSU 2
+__attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(16 * KSU, 1, 1)))
+kernel void hc_upmix_x(global const ushort *ACT, global const ushort *W, global const ushort *NORMED, global ushort *MIXED,
+                       global half *X16, int M) {
+  local float part[KSU][Q4_HC_S][8][16];
+  const int lane = get_sub_group_local_id(), sg = get_sub_group_id();
+  const int d = get_group_id(0) * 16 + lane;
+  const int nb = Q4_HC_LOW / 32, per = (nb + KSU - 1) / KSU, b0 = sg * per, b1 = min(nb, b0 + per);
+  float8 acc[Q4_HC_S];
+#pragma unroll
+  for (int s = 0; s < Q4_HC_S; ++s) acc[s] = (float8)(0.0f);
+  for (int b = b0; b < b1; b++) {
+    const int k0 = b * 32;
+    short8 a0, a1;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      const bool live = r < M;
+      const long xo = (long)(live ? r : 0) * Q4_HC_LOW + k0 + lane;
+      a0[r] = live ? as_short(ACT[xo]) : (short)0;
+      a1[r] = live ? as_short(ACT[xo + 16]) : (short)0;
+    }
+#pragma unroll
+    for (int s = 0; s < Q4_HC_S; ++s) {
+      const uint16 w = vload16(0, (global const uint *)(W + (long)(s * Q4_HC_D + d) * Q4_HC_LOW + k0));
+      acc[s] = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, as_int8(w.lo), acc[s]);
+      acc[s] = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, as_int8(w.hi), acc[s]);
+    }
+  }
+#pragma unroll
+  for (int s = 0; s < Q4_HC_S; ++s)
+#pragma unroll
+    for (int r = 0; r < 8; ++r) part[sg][s][r][lane] = acc[s][r];
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (sg != 0) return;
+  for (int r = 0; r < M; ++r) {
+    float total = 0.0f;
+#pragma unroll
+    for (int s = 0; s < Q4_HC_S; ++s) {
+      float g = part[0][s][r][lane];
+#pragma unroll
+      for (int q = 1; q < KSU; ++q) g += part[q][s][r][lane];
+      const float gated = rbf(sigmoid_f(rbf(g)));
+      const float nv = bf2f(NORMED[((long)r * Q4_HC_S + s) * Q4_HC_D + d]);
+      total += rbf(gated * nv);
+    }
+    const float m = rbf(total / (float)Q4_HC_S);
+    MIXED[(long)r * Q4_HC_D + d] = f2bf(m);
+    if (X16) X16[(long)r * Q4_HC_D + d] = convert_half(m);
+  }
+}

@@ -33,6 +33,8 @@ pub const Kernels = struct {
     // v3: the XMX decode family gemm_mx_x{MT}k{KS} for 1..32 rows: [variant][x fp16]
     mxx: [MXX_NAMES.len][2]ze.H = @splat(@splat(null)),
     w16x: [MXX_NAMES.len][2]ze.H = @splat(@splat(null)), // the 16-bit-weight XMX family: [variant][fp16 weights]
+    hc_act324: ze.H = null,
+    hc_upmix_x: ze.H = null,
     r16_bf: [3]ze.H = @splat(null), // lm_head (bf16 weights)
     r16_f16: [3]ze.H = @splat(null), // the router (fp16 weights)
     hc_writeback_norm: ze.H = null,
@@ -176,6 +178,8 @@ pub const Dev = struct {
             },
             .r16_bf = .{ try d.kern(mhc, "gemv_r2c8d1_bf16", 256), try d.kern(mhc, "gemv_r4c4d1_bf16", 256), try d.kern(mhc, "gemv_r8c2d1_bf16", 256) },
             .r16_f16 = .{ try d.kern(mhc, "gemv_r2c2d4_f16", 256), try d.kern(mhc, "gemv_r4c2d4_f16", 256), try d.kern(mhc, "gemv_r8c1d4_f16", 256) },
+            .hc_act324 = try d.kern(mhc, "hc_act324", 256),
+            .hc_upmix_x = try d.kern(mhc, "hc_upmix_x", 32),
             .hc_writeback_norm = try d.kern(mhc, "hc_writeback_norm", 256),
             .hc_wb_pss = try d.kern(mhc, "hc_wb_pss", 256),
             .gemv_c8_bf16 = try d.kern(mhc, "gemv_c8_bf16", 256),
@@ -473,12 +477,19 @@ pub fn hcReadout(d: *Dev, a: HcA, w: HcW, rows: usize, has_inj: bool) !void {
 
 /// Whether hcReadoutX writes the fp16 copy of mixed itself at this row count (the fused decode readout).
 pub fn hcWritesX16(rows: usize) bool {
-    return !xmx_on and hc_fuse and rows <= 8 and std.c.getenv("Q4_HC_OLD") == null;
+    return hc_fuse and rows <= 8 and std.c.getenv("Q4_HC_OLD") == null;
 }
 
 /// `x16` (nullable): with the fused decode readout (hcWritesX16), mixed's fp16 copy is written there too.
 pub fn hcReadoutX(d: *Dev, a: HcA, w: HcW, rows: usize, has_inj: bool, x16: ?*anyopaque) !void {
-    // XMX on: every row count takes the GEMM readout (its down, inject and up GEMMs on the XMX family)
+    // XMX on, decode rows: down + inject in one XMX GEMM over the stacked plane, the activation, then up and mix on
+    // the XMX in one kernel (with mixed's fp16 copy when the fused readout owes it)
+    if (xmx_on and rows <= 8 and w.injp != null) {
+        try gemmBf16(d, a.normed, w.down, a.yd, rows, NDN, WIDE, 0, NDN);
+        try d.launch(d.k.hc_act324, .{ .x = @intCast(rows) }, .{ a.yd, a.act, a.xs, a.inj, @as(i32, @intFromBool(has_inj)) });
+        try d.launch(d.k.hc_upmix_x, .{ .x = @intCast(D / 16) }, .{ a.act, w.up, a.normed, a.mixed, if (hcWritesX16(rows)) x16 else null, @as(i32, @intCast(rows)) });
+        return;
+    }
     if ((xmx_on or rows > hc_dense_rows) and w.injp != null) return hcReadoutDense(d, a, w, rows, has_inj);
     if (hcWritesX16(rows)) {
         // hc_down_v, then reduce + up + mix in one kernel (hc_upmix_f, the same arithmetic)
