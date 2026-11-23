@@ -38,7 +38,7 @@ while anything else has the cards open.
 
 ## Results
 
-Measured through the API on the hardware above, the pinned engine built by `start.sh`, default flags, nothing else
+Measured through the API on the hardware above, the pinned engine (built with the toolchain `start.sh` pins), default flags, nothing else
 on the server. Greedy chats, thinking off, 256 tokens a reply.
 
 | Concurrent streams | Aggregate | Per stream | Each reply identical to the same request alone |
