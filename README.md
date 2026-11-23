@@ -27,24 +27,25 @@ git clone --recursive <this repository> && cd <it>
 
 `./start.sh --help` lists the optional flags (`--port`, `--host`, `--models DIR`, `--name`, `--parallel`,
 `--context`, `--host-cache-gib`, and `--prepare`: build and download only, no GPU use). Needs: `git`, `curl`, `python3`, `ocloc`, the `xe` driver, the Level Zero runtime,
-membership of the `render` group. The first start builds the engine (Zig 0.17.0 and oneDNN's nGEN headers are fetched
-at pinned versions) and downloads the checkpoint; later starts take 1-3 minutes.
+membership of the `render` group, `python3-venv`. From a fresh clone on this box: the engine build took ~4 minutes
+(Zig 0.17.0 and oneDNN's nGEN headers are fetched at pinned versions), the checkpoint download ~25 minutes at
+~65 MB/s (unauthenticated; set `HF_TOKEN` for Hugging Face's higher limits), then serving 62 s after `./start.sh`.
+`--prepare` does the build and download while another engine still holds the cards. `start.sh` refuses to start
+while anything else has the cards open.
 
 ## Results
 
-Measured through the API on the hardware above with the default flags, on engine commit `056f997ed` (the tables)
-and on the pinned commit (single stream: 123.9 tok/s, the same 12 replies token for token); the pinned commit changes
-only comments, NOTICE, a test-harness guard and an opt-in timer on top of it. Greedy chats, thinking off, 256 tokens a
-reply.
+Measured through the API on the hardware above, the pinned engine built by `start.sh`, default flags, nothing else
+on the server. Greedy chats, thinking off, 256 tokens a reply.
 
 | Concurrent streams | Aggregate | Per stream | Each reply identical to the same request alone |
 | ---: | ---: | ---: | ---: |
-| 1 | 131.2 tok/s | 136.6 tok/s | 1/1 |
-| 4 | 167.7 tok/s | 44.2 tok/s | 4/4 |
-| 8 | 223.0 tok/s | 29.3 tok/s | 8/8 |
-| 16 | 322.2 tok/s | 21.5 tok/s | 16/16 |
+| 1 | 131.3 tok/s | 136.6 tok/s | 1/1 |
+| 4 | 168.2 tok/s | 44.4 tok/s | 4/4 |
+| 8 | 223.3 tok/s | 29.3 tok/s | 8/8 |
+| 16 | 321.8 tok/s | 21.5 tok/s | 16/16 |
 
-Single stream, 12 different chats one after another: 123.3 tok/s mean (104.0-148.9). MTP drafting runs up to 3 tokens
+Single stream, 12 different chats one after another: 123.9 tok/s mean. MTP drafting runs up to 3 tokens
 ahead for one or two streams (acceptance by depth 80% / 73% / 78%); from 3 streams it decodes plain.
 
 | Prompt | Time to first token | Prefill | Same prompt again (prompt cache) |
