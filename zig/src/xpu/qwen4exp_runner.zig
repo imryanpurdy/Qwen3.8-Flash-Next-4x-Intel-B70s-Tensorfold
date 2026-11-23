@@ -146,7 +146,8 @@ pub const Runner = struct {
         ple: ?*anyopaque = null,
         hist: [2]u32 = .{ pleref.eos, pleref.eos },
         // TP4: every layer's state is per card (its GDN heads, its K/V head, its copy of the indexer caches)
-        card: [NLY][4]?*anyopaque = @splat(@splat(null)),
+        card: [tp4.HL + 1][4]?*anyopaque = @splat(@splat(null)), // [HL]: the MTP head's cache, an attention layer's pieces
+        hlast: [4]?*anyopaque = @splat(null), // the head's pending row (the prompt's last trunk row), each card's copy
 
         pub const Tier = enum { device, host };
     };
@@ -490,8 +491,15 @@ pub const Runner = struct {
     fn idxKeeper(ai: usize) usize {
         return ai % 4;
     }
+    /// TP4 snapshot layers: the trunk's, then the MTP head's cache (HL) when it is loaded.
+    fn snapLayers(head: bool) usize {
+        return NLY + @intFromBool(head);
+    }
+    fn isAttn4(li: usize) bool {
+        return li == tp4.HL or l1.isAttnLayer(li);
+    }
     fn layerBytes4(li: usize, at: usize, k: usize) usize {
-        if (!l1.isAttnLayer(li)) return tp4.GV_L * 128 * 128 * 4 + 3 * tp4.NCONV_L * 2;
+        if (!isAttn4(li)) return tp4.GV_L * 128 * 128 * 4 + 3 * tp4.NCONV_L * 2;
         const ai = li / 4;
         var n: usize = 0;
         if (kvKeeper(k, ai) == k) n += 2 * at * 512;
@@ -503,9 +511,10 @@ pub const Runner = struct {
     pub fn snapTotalBytes(r: *const Runner, at: u32) usize {
         if (r.gen4 == null) return r.snapBytes(at) * r.tp;
         var m: usize = PLE_TAIL;
-        for (0..NLY) |li| for (0..4) |k| {
+        for (0..snapLayers(r.hasHead())) |li| for (0..4) |k| {
             m += layerBytes4(li, at, k);
         };
+        if (r.hasHead()) m += 4 * l1.WIDE * 2;
         return m;
     }
 
@@ -515,7 +524,8 @@ pub const Runner = struct {
             var most: usize = 0;
             for (0..4) |k| {
                 var m: usize = if (k == 0) PLE_TAIL else 0;
-                for (0..NLY) |li| m += layerBytes4(li, at, k);
+                for (0..snapLayers(r.hasHead())) |li| m += layerBytes4(li, at, k);
+                if (r.hasHead()) m += l1.WIDE * 2;
                 most = @max(most, m);
             }
             return most;
@@ -548,7 +558,7 @@ pub const Runner = struct {
     fn pieces4(g4: *tp4.Gen4, k: usize, li: usize, at: usize) [4]Piece {
         const cd = &g4.cd[k];
         const none: Piece = .{ .p = null, .n = 0 };
-        if (!l1.isAttnLayer(li)) return .{ .{ .p = cd.s0[li], .n = tp4.GV_L * 128 * 128 * 4 }, .{ .p = cd.cin[li], .n = 3 * tp4.NCONV_L * 2 }, none, none };
+        if (!isAttn4(li)) return .{ .{ .p = cd.s0[li], .n = tp4.GV_L * 128 * 128 * 4 }, .{ .p = cd.cin[li], .n = 3 * tp4.NCONV_L * 2 }, none, none };
         var out: [4]Piece = .{ none, none, none, none };
         const ai = li / 4;
         if (kvKeeper(k, ai) == k) {
@@ -565,7 +575,12 @@ pub const Runner = struct {
     fn saveSlot4(r: *Runner, g4: *tp4.Gen4, at: u32) !Snap {
         var s: Snap = .{ .at = at, .bytes = r.snapBytes(at), .hist = g4.hist };
         errdefer r.dropSnap(s);
-        for (0..NLY) |li| for (0..4) |k| {
+        if (g4.head) |h| if (r.hpend[r.slot]) for (0..4) |k| {
+            const b = try g4.dev(k).alloc(l1.WIDE * 2);
+            s.hlast[k] = b;
+            try copyOn(g4.dev(k), b, h.hlast[r.slot][k], l1.WIDE * 2);
+        };
+        for (0..snapLayers(g4.head != null)) |li| for (0..4) |k| {
             const n = layerBytes4(li, at, k);
             if (n == 0) continue;
             const d = g4.dev(k);
@@ -591,10 +606,12 @@ pub const Runner = struct {
         if (s.tier != .device) return error.SnapOnHost;
         try g4.resetStates();
         const at: usize = s.at;
-        for (0..NLY) |li| for (0..4) |k| {
+        // the head's cache only if the state has it (a state kept without the head leaves it zeroed: cold drafts)
+        const nl = if (g4.head != null and s.card[tp4.HL][0] != null) snapLayers(true) else NLY;
+        for (0..nl) |li| for (0..4) |k| {
             const d = g4.dev(k);
             const cd = &g4.cd[k];
-            if (!l1.isAttnLayer(li)) {
+            if (!isAttn4(li)) {
                 const b = s.card[li][k] orelse return error.BadSnap;
                 try copyOn(d, cd.s0[li] orelse return error.NotLoaded, b, tp4.GV_L * 128 * 128 * 4);
                 try copyOn(d, cd.cin[li] orelse return error.NotLoaded, off(b, tp4.GV_L * 128 * 128 * 4), 3 * tp4.NCONV_L * 2);
@@ -614,6 +631,11 @@ pub const Runner = struct {
             try copyOn(d, cd.qsa.pooled[li] orelse return error.NotLoaded, off(ix, io + at * IDX_ROW), at / 4 * IDX_ROW);
         };
         if (g4.ple) |p| if (s.ple) |b| try copyOn(g4.dev(0), p.tail, b, PLE_TAIL);
+        r.hpend[r.slot] = false;
+        if (g4.head) |h| if (s.hlast[0] != null) {
+            for (0..4) |k| try copyOn(g4.dev(k), h.hlast[r.slot][k], s.hlast[k].?, l1.WIDE * 2);
+            r.hpend[r.slot] = true;
+        };
         g4.hist = s.hist;
         for (0..4) |k| try g4.dev(k).sync();
         r.pos = s.at;
@@ -624,7 +646,13 @@ pub const Runner = struct {
     /// TP4 tier moves: every per-card buffer to pinned host (`to_host`) or back to its card.
     fn moveSnap4(g4: *tp4.Gen4, s: *Snap, to_host: bool) !void {
         var moved: Snap = s.*;
-        for (0..NLY) |li| for (0..4) |k| {
+        for (&moved.hlast, s.hlast, 0..) |*dst, src_, k| if (src_) |src| {
+            const d = g4.dev(k);
+            const b = if (to_host) try d.g.hostAlloc(l1.WIDE * 2) else try d.alloc(l1.WIDE * 2);
+            try copyOn(d, b, src, l1.WIDE * 2);
+            dst.* = b;
+        };
+        for (0..tp4.HL + 1) |li| for (0..4) |k| {
             const src = s.card[li][k] orelse continue;
             const d = g4.dev(k);
             const n = layerBytes4(li, s.at, k);
@@ -639,7 +667,8 @@ pub const Runner = struct {
             moved.ple = dst;
         }
         for (0..4) |k| try g4.dev(k).sync();
-        for (0..NLY) |li| for (0..4) |k| if (s.card[li][k]) |b| g4.dev(k).g.free(b);
+        for (0..tp4.HL + 1) |li| for (0..4) |k| if (s.card[li][k]) |b| g4.dev(k).g.free(b);
+        for (s.hlast, 0..) |x, k| if (x) |b| g4.dev(k).g.free(b);
         if (s.ple) |b| g4.dev(0).g.free(b);
         moved.tier = if (to_host) .host else .device;
         s.* = moved;
@@ -716,7 +745,8 @@ pub const Runner = struct {
     pub fn dropSnap(r: *Runner, s: Snap) void {
         if (r.gen4) |g4| {
             for (0..4) |k| g4.dev(k).sync() catch {};
-            for (0..NLY) |li| for (0..4) |k| if (s.card[li][k]) |b| g4.dev(k).g.free(b);
+            for (0..tp4.HL + 1) |li| for (0..4) |k| if (s.card[li][k]) |b| g4.dev(k).g.free(b);
+            for (s.hlast, 0..) |x, k| if (x) |b| g4.dev(k).g.free(b);
             if (s.ple) |b| g4.dev(0).g.free(b);
             return;
         }
