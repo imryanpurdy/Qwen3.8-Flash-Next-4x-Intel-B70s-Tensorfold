@@ -1953,6 +1953,11 @@ const Head = struct {
     hlast: [MAXS][R]*anyopaque = undefined, // a slot's last prompt row's trunk streams
     vh: [R]*anyopaque = undefined, // [MAXS][WIDE] bf16: the last verify's rows' trunk streams (the kept rows' absorb)
     hin_host: [R]*anyopaque = undefined, // pinned: a decode pass's ids (MAXS i32), positions (MAXS i32), HL table rows
+    chain_host: [R]*anyopaque = undefined, // pinned: the chain passes' positions (8 x MAXS i32), then their HL table rows
+    ids_host: *anyopaque = undefined, // pinned (card 0): each pass's combined draft ids, 8 x MAXS i32
+    pairbuf: [R]*anyopaque = undefined, // [4 ranks][16] (max, column): every card's draft picks, peer-written
+    kpush: [R]ze.H = undefined,
+    kcomb: [R]ze.H = undefined,
     lo_host: [R]*anyopaque = undefined, // pinned: its scored rows' logits, [MAXS][VOCAB_PER] f32
 };
 
@@ -2072,12 +2077,18 @@ fn loadHead(g: *Gen4) !void {
         h.vh[r] = try d.alloc(MAXS * WIDE * 2);
         h.hin_host[r] = try d.g.hostAlloc(HIN_TAB + MAXS * 8 * 8);
         h.lo_host[r] = try d.g.hostAlloc(MAXS * VOCAB_PER * 4);
+        h.chain_host[r] = try d.g.hostAlloc(8 * MAXS * 4 + MAXS * 8 * 8);
+        h.pairbuf[r] = try d.alloc(4 * 16 * 8);
+        h.kpush[r] = try d.kernel(m, "pair_push4", 16);
+        h.kcomb[r] = try d.kernel(m, "pair_combine", 16);
+        if (r == 0) h.ids_host = try d.g.hostAlloc(8 * MAXS * 4);
         for (0..MAXS) |sl| h.hlast[sl][r] = try d.alloc(WIDE * 2);
         h.exp[r][0] = try packHeadMat(d, c, "gate_proj", MOE, HID, r);
         h.exp[r][1] = try packHeadMat(d, c, "up_proj", MOE, HID, r);
         h.exp[r][2] = try packHeadMat(d, c, "down_proj", HID, MOE, r);
     }
     g.head = h;
+    for (0..R) |r| for (0..R) |q| if (q != r) try g.dev(r).g.makeResident(h.pairbuf[q], 4 * 16 * 8);
 }
 
 fn devCopy(d: *dv.Dev, dst: *anyopaque, src: *anyopaque, n: usize) !void {
@@ -2150,21 +2161,180 @@ pub fn headPrefill(g: *Gen4, toks: []const i32, pos0: usize) !void {
 /// streams in hin): attention over each slot's head cache, the MoE, the mixer, then each window's last row
 /// projected through the trunk's lm_head: drafts[w], the first maximum over the vocabulary. Window w's last
 /// head-layer row lands in hout[w] (the next draft's input streams).
-/// A head pass recorded for one ordered set of rows' slots (its window shape follows from them).
-const GraphH = struct { key: [MAXS]u8, n: usize, regs: [R]ze.H, used: usize, last: u64 };
+/// A head pass recorded for one ordered set of rows' slots (its window shape follows from them); with depth > 0, the
+/// whole chain (the absorb pass, then depth - 1 one-row passes on the device's own picks).
+const GraphH = struct { key: [MAXS]u8, n: usize, depth: usize = 0, regs: [R]ze.H, used: usize, last: u64 };
+
+/// The cards' draft picks of the pass just run (row_argmax pairs in best_dev) exchanged and combined into every
+/// card's cd.ids (the next pass's tokens), card 0's copy to pinned ids_host[pass].
+fn pairPick(g: *Gen4, nw: usize, pass: usize) !void {
+    const h = g.head.?;
+    const i = g.xr;
+    if (i >= NEX) return error.TooManyExchanges;
+    g.xr += 1;
+    const n: i32 = @intCast(nw);
+    for (0..R) |r| {
+        const d = g.dev(r);
+        try d.launch(h.kpush[r], .{ .x = 1 }, .{ g.best_dev[r].?, h.pairbuf[0], h.pairbuf[1], h.pairbuf[2], h.pairbuf[3], @as(i32, @intCast(r)), n });
+        var dst: [3]*anyopaque = undefined;
+        var k: usize = 0;
+        for (0..R) |q| if (q != r) {
+            dst[k] = h.pairbuf[q];
+            k += 1;
+        };
+        const last: i32 = (@as(i32, @intCast(r)) * 16 + n - 1) * 2 + 1;
+        try d.launch(g.cd[r].kfenceq, .{ .x = 1 }, .{ dst[0], dst[1], dst[2], last, last, last, g.cd[r].sink });
+        try ze.check(d.g.api.zeCommandListAppendSignalEvent(d.list, g.evs[i * R + r]));
+    }
+    for (0..R) |r| {
+        const d = g.dev(r);
+        var w: [3]ze.H = undefined;
+        var k: usize = 0;
+        for (0..R) |q| if (q != r) {
+            w[k] = g.evs[i * R + q];
+            k += 1;
+        };
+        try ze.check(d.g.api.zeCommandListAppendWaitOnEvents(d.list, 3, &w));
+        try d.launch(h.kcomb[r], .{ .x = 1 }, .{ h.pairbuf[r], n, g.cd[r].ids, @as(i32, VOCAB_PER) });
+    }
+    try devCopy(g.dev(0), dv.off(h.ids_host, pass * MAXS * 4), g.cd[0].ids, nw * 4);
+}
+
+/// The whole chain for `hr` (absorb rows) to `k` drafts, recorded once per (slots, k) and replayed: the absorb pass,
+/// then k - 1 one-row passes whose tokens are the previous pass's picks on the cards. drafts[sl][0..k).
+fn chainDevice(g: *Gen4, hr: []const Row, k: usize, drafts: *[MAXS][8]u32, slots: []const usize, lastpos: []const usize) !void {
+    const h = g.head.?;
+    const B = hr.len;
+    const nw = slots.len;
+    var wf: [MAXS]usize = undefined;
+    var ww: [MAXS]usize = undefined;
+    winShape(hr, &wf, &ww);
+    var lasts: [MAXS]usize = undefined;
+    var nl: usize = 0;
+    for (0..B) |b| if (wf[b] + ww[b] - 1 == b) {
+        lasts[nl] = b;
+        nl += 1;
+    };
+    // pinned inputs: the absorb pass's ids/positions/table, each chain pass's positions, the chain passes' table
+    for (0..R) |r| {
+        const w: [*]i32 = @ptrCast(@alignCast(h.hin_host[r]));
+        const t: [*]u64 = @ptrCast(@alignCast(dv.off(h.hin_host[r], HIN_TAB)));
+        for (hr, 0..) |row, b| {
+            w[b] = row.id;
+            w[MAXS + b] = @intCast(row.pos);
+            const st = &g.st[r][row.slot];
+            const e = t[b * 8 ..][0..8];
+            @memset(e, 0);
+            e[0] = @intFromPtr(st.kc[HL] orelse return error.NotLoaded);
+            e[1] = @intFromPtr(st.vc[HL] orelse return error.NotLoaded);
+            e[6] = wf[b];
+            e[7] = ww[b];
+        }
+        const cp: [*]i32 = @ptrCast(@alignCast(h.chain_host[r]));
+        const ct: [*]u64 = @ptrCast(@alignCast(dv.off(h.chain_host[r], 8 * MAXS * 4)));
+        for (slots, 0..) |sl, x| {
+            for (1..k) |i| cp[i * MAXS + x] = @intCast(lastpos[x] + i);
+            const st = &g.st[r][sl];
+            const e = ct[x * 8 ..][0..8];
+            @memset(e, 0);
+            e[0] = @intFromPtr(st.kc[HL] orelse return error.NotLoaded);
+            e[1] = @intFromPtr(st.vc[HL] orelse return error.NotLoaded);
+            e[6] = x;
+            e[7] = 1;
+        }
+    }
+    var key: [MAXS]u8 = @splat(0xff);
+    for (hr, 0..) |row, b| key[b] = @intCast(row.slot);
+    var gr: ?*GraphH = null;
+    for (&g.hgraphs) |*e| if (e.*) |*x| if (x.n == B and x.depth == k and std.mem.eql(u8, &x.key, &key)) {
+        gr = x;
+    };
+    if (gr == null) {
+        var at: usize = 0;
+        for (g.hgraphs, 0..) |e, i| {
+            if (e == null) {
+                at = i;
+                break;
+            }
+            if (e.?.last < g.hgraphs[at].?.last) at = i;
+        }
+        var ng: GraphH = if (g.hgraphs[at]) |old| old else undefined;
+        const fresh = g.hgraphs[at] == null;
+        var imms: [R]ze.H = undefined;
+        for (0..R) |r| {
+            const d = g.dev(r);
+            if (fresh) ng.regs[r] = try d.g.regularList(0) else try ze.check(d.g.api.zeCommandListReset(ng.regs[r]));
+            imms[r] = d.list;
+            d.list = ng.regs[r];
+        }
+        defer for (0..R) |r| {
+            g.dev(r).list = imms[r];
+        };
+        const was = g.batched;
+        g.batched = true;
+        defer g.batched = was;
+        g.recording = true;
+        defer g.recording = false;
+        try headBody(g, hr, lasts[0..nl]);
+        try pairPick(g, nw, 0);
+        var one: [MAXS]Row = undefined;
+        for (slots, 0..) |sl, x| one[x] = .{ .slot = sl, .id = 0, .pos = 0 };
+        var ones: [MAXS]usize = undefined;
+        for (0..nw) |x| ones[x] = x;
+        for (1..k) |i| {
+            for (0..R) |r| {
+                const d = g.dev(r);
+                try devCopy(d, h.hin[r], h.hout[r], nw * WIDE * 2);
+                try devCopy(d, g.cd[r].aa.pos, dv.off(h.chain_host[r], i * MAXS * 4), nw * 4);
+                if (i == 1) try devCopy(d, mtOf(g, r, HL), dv.off(h.chain_host[r], 8 * MAXS * 4), nw * 8 * 8);
+            }
+            try headCore(g, one[0..nw], ones[0..nw]);
+            try pairPick(g, nw, i);
+        }
+        for (0..R) |r| try ze.check(g.dev(r).g.api.zeCommandListClose(ng.regs[r]));
+        ng.used = g.xr;
+        g.xr = 0;
+        ng.key = key;
+        ng.n = B;
+        ng.depth = k;
+        g.hgraphs[at] = ng;
+        gr = &(g.hgraphs[at].?);
+    }
+    const G = gr.?;
+    g.hclock += 1;
+    G.last = g.hclock;
+    for (0..R) |r| try g.dev(r).sync();
+    for (0..R) |r| {
+        var one_ = [1]ze.H{G.regs[r]};
+        try ze.check(g.dev(r).g.api.zeCommandQueueExecuteCommandLists(g.queues[r], 1, &one_, null));
+    }
+    for (0..R) |r| try ze.check(g.dev(r).g.api.zeCommandQueueSynchronize(g.queues[r], std.math.maxInt(u64)));
+    for (g.evs[0 .. G.used * R]) |e| try ze.check(g.dev(0).g.api.zeEventHostReset(e));
+    const ids: [*]const i32 = @ptrCast(@alignCast(h.ids_host));
+    for (slots, 0..) |sl, x| for (0..k) |i| {
+        drafts[sl][i] = @intCast(ids[i * MAXS + x]);
+    };
+}
 
 /// headDecode's launches, appended to each card's current list: the pinned inputs up, the pass, the scored rows'
 /// logits down to pinned memory.
 fn headBody(g: *Gen4, rows: []const Row, lasts: []const usize) !void {
     const h = g.head.?;
     const B = rows.len;
-    const nw = lasts.len;
     for (0..R) |r| {
         const d = g.dev(r);
         try devCopy(d, g.cd[r].ids, h.hin_host[r], B * 4);
         try devCopy(d, g.cd[r].aa.pos, dv.off(h.hin_host[r], MAXS * 4), B * 4);
         try devCopy(d, mtOf(g, r, HL), dv.off(h.hin_host[r], HIN_TAB), B * 8 * 8);
     }
+    return headCore(g, rows, lasts);
+}
+
+/// A head pass with its inputs already on the cards (ids in cd.ids, positions, its HL table rows, streams in hin).
+fn headCore(g: *Gen4, rows: []const Row, lasts: []const usize) !void {
+    const h = g.head.?;
+    const B = rows.len;
+    const nw = lasts.len;
     for (0..R) |r| try headEntry(g, r, B);
     for (0..R) |r| {
         try dv.hcReadout(g.dev(r), g.cd[r].a, g.layers[HL][r].dA, B, true);
@@ -2480,6 +2650,19 @@ fn chain(g: *Gen4, hr: []const Row, k: usize, drafts: *[MAXS][8]u32) !void {
 /// The head over `hr` (each slot's absorbed rows, a window a slot in `slots` order), then the chain to k drafts.
 pub fn chainFrom(g: *Gen4, hr: []const Row, k: usize, drafts: *[MAXS][8]u32, slots: []const usize) !void {
     const h = g.head.?;
+    if (k >= 1 and k <= 8 and g.want_graph and !g.xcheck and g.hdump == null and std.c.getenv("Q4_CHAIN_HOST") == null) {
+        // the whole chain on the cards, one replay
+        var wf0: [MAXS]usize = undefined;
+        var ww0: [MAXS]usize = undefined;
+        winShape(hr, &wf0, &ww0);
+        var lp: [MAXS]usize = undefined;
+        var x: usize = 0;
+        for (0..hr.len) |b| if (wf0[b] + ww0[b] - 1 == b) {
+            lp[x] = hr[b].pos;
+            x += 1;
+        };
+        return chainDevice(g, hr, k, drafts, slots, lp[0..x]);
+    }
     var d1: [MAXS]u32 = undefined;
     try headDecode(g, hr, &d1);
     var last: [MAXS]Row = undefined;

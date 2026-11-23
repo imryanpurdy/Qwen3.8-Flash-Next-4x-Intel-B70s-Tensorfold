@@ -1888,3 +1888,32 @@ KERNEL(16) void ar_fence_q(global const volatile float *D0, global const volatil
                            int a0, int a1, int a2, global float *SINK) {
   if (get_global_id(0) == 0) SINK[0] = D0[a0] + D1[a1] + D2[a2];
 }
+
+// ---- the MTP chain on the cards: each card's draft rows' (max, column) pairs into every card's pair plane (a rank's
+// 16 slots), then pair_combine: the first maximum over the cards (rank order: the lowest column on ties) as the next
+// pass's token ids, without the host.
+KERNEL(16) void pair_push4(global const float2 *SRC, global float2 *D0, global float2 *D1, global float2 *D2,
+                           global float2 *D3, int rank, int nw) {
+  const int w = get_global_id(0);
+  if (w >= nw) return;
+  const float2 v = SRC[w];
+  D0[rank * 16 + w] = v;
+  D1[rank * 16 + w] = v;
+  D2[rank * 16 + w] = v;
+  D3[rank * 16 + w] = v;
+}
+KERNEL(16) void pair_combine(global const float2 *PB, int nw, global int *IDS, int VP) {
+  const int w = get_global_id(0);
+  if (w >= nw) return;
+  float best = -INFINITY;
+  int id = 0;
+  for (int q = 0; q < 4; q++) {
+    const float2 p = PB[q * 16 + w];
+    const int col = as_int(p.y);
+    if (col >= 0 && col < VP && p.x > best) {
+      best = p.x;
+      id = q * VP + col;
+    }
+  }
+  IDS[w] = id;
+}
