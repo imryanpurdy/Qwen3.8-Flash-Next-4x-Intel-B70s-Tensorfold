@@ -59,7 +59,7 @@ const ATT_IN_L: usize = AQW_L + 2 * 256; // 3584: then k, then v of the card's K
 const OD_L: usize = AQ_L * 256; // 1536
 const SH_L: usize = MOE / R; // 160
 const ATT_QPARTS: u32 = 3; // decode_q4tp4's Q27_QPARTS: sub-groups a slice (2 query heads each)
-const NEX: usize = 2 * NLY + 8; // exchange rounds a forward
+const NEX: usize = 4 * NLY + 16; // exchange rounds a forward (a prompt chunk's reduce-scatter + all-gather takes 2)
 
 const TLayer = struct {
     dA: dv.HcW,
@@ -90,6 +90,10 @@ pub const Card = struct {
     kpush: ze.H,
     kfence: ze.H,
     kpushf: ze.H, // ar_push3f: the push with its read-back fence
+    krs: ze.H, // ar_rs_push3 / ar_sum4q / ar_ag_push3 / ar_fence_q: a prompt chunk's reduce-scatter + all-gather
+    ksumq: ze.H,
+    kag: ze.H,
+    kfenceq: ze.H,
     ksum: ze.H,
     ksumr: ze.H,
     kfold: ze.H,
@@ -277,6 +281,7 @@ pub const Gen4 = struct {
             for (0..2) |b| try dr.g.makeResident(g.cd[q].slot[b][r], TMAX * D * 4);
             try dr.g.makeResident(g.vs.emb[q], VOCAB_PER * D * 2);
             if (r == 0) try dr.g.makeResident(g.cd[q].a.h, TMAX * WIDE * 2);
+            try dr.g.makeResident(g.cd[q].a.branch, TMAX * D * 4); // the all-gather's destination
             if (q == 0) try dr.g.makeResident(g.cd[0].a.h, TMAX * WIDE * 2);
         };
         var gs: [R]ze.Gpu = undefined;
@@ -652,6 +657,10 @@ fn initCard(g: *Gen4, r: usize) !void {
         .kpush = try d.kernel(mh, "ar_push3", 256),
         .kfence = try d.kernel(mh, "ar_fence3", 16),
         .kpushf = try d.kernel(mh, "ar_push3f", 256),
+        .krs = try d.kernel(mh, "ar_rs_push3", 256),
+        .ksumq = try d.kernel(mh, "ar_sum4q", 256),
+        .kag = try d.kernel(mh, "ar_ag_push3", 256),
+        .kfenceq = try d.kernel(mh, "ar_fence_q", 16),
         .ksum = try d.kernel(mh, "ar_sum4", 256),
         .ksumr = try d.kernel(mh, "ar_sum4r", 256),
         .kfold = try d.kernel(mh, "moe_fold", 256),
@@ -816,7 +825,66 @@ fn lastSlots(g: *Gen4, r: usize) [4]*anyopaque {
     return g.cd[r].slot[(g.xr - 1) & 1];
 }
 
+/// A prompt chunk's exchange as reduce-scatter + all-gather into out (each card's): card q sums quarter q of the four
+/// partials in rank order (rounded once to bf16) and hands it to the other three. Half the bytes of the 3-way push,
+/// the same values.
+fn exchangeRsAg(g: *Gen4, rows: usize, out: [R]*anyopaque) !void {
+    const i = g.xr;
+    if (i + 2 > NEX) return error.TooManyExchanges;
+    g.xr += 2;
+    const b = i & 1;
+    const nq = rows * D / 4;
+    const nqi: i32 = @intCast(nq);
+    for (0..R) |r| {
+        const d = g.dev(r);
+        var dst: [3]*anyopaque = undefined;
+        var qs: [3]i32 = undefined;
+        var k: usize = 0;
+        for (0..R) |q| if (q != r) {
+            dst[k] = g.cd[q].slot[b][r];
+            qs[k] = @intCast(q);
+            k += 1;
+        };
+        try d.launch(g.cd[r].krs, .{ .x = @intCast((3 * nq + 255) / 256) }, .{ g.cd[r].slot[b][r], dst[0], dst[1], dst[2], qs[0], qs[1], qs[2], nqi });
+        try d.launch(g.cd[r].kfenceq, .{ .x = 1 }, .{ dst[0], dst[1], dst[2], qs[0] * nqi + nqi - 1, qs[1] * nqi + nqi - 1, qs[2] * nqi + nqi - 1, g.cd[r].sink });
+        try ze.check(d.g.api.zeCommandListAppendSignalEvent(d.list, g.evs[i * R + r]));
+    }
+    for (0..R) |r| {
+        const d = g.dev(r);
+        var w: [3]ze.H = undefined;
+        var k: usize = 0;
+        for (0..R) |q| if (q != r) {
+            w[k] = g.evs[i * R + q];
+            k += 1;
+        };
+        try ze.check(d.g.api.zeCommandListAppendWaitOnEvents(d.list, 3, &w));
+        const s = g.cd[r].slot[b];
+        try d.launch(g.cd[r].ksumq, .{ .x = @intCast((nq + 255) / 256) }, .{ s[0], s[1], s[2], s[3], out[r], @as(i32, @intCast(r)), nqi });
+        var dst: [3]*anyopaque = undefined;
+        k = 0;
+        for (0..R) |q| if (q != r) {
+            dst[k] = out[q];
+            k += 1;
+        };
+        try d.launch(g.cd[r].kag, .{ .x = @intCast((nq + 255) / 256) }, .{ out[r], dst[0], dst[1], dst[2], @as(i32, @intCast(r)), nqi });
+        const last: i32 = @as(i32, @intCast(r)) * nqi + nqi - 1;
+        try d.launch(g.cd[r].kfenceq, .{ .x = 1 }, .{ dst[0], dst[1], dst[2], last, last, last, g.cd[r].sink });
+        try ze.check(d.g.api.zeCommandListAppendSignalEvent(d.list, g.evs[(i + 1) * R + r]));
+    }
+    for (0..R) |r| {
+        const d = g.dev(r);
+        var w: [3]ze.H = undefined;
+        var k: usize = 0;
+        for (0..R) |q| if (q != r) {
+            w[k] = g.evs[(i + 1) * R + q];
+            k += 1;
+        };
+        try ze.check(d.g.api.zeCommandListAppendWaitOnEvents(d.list, 3, &w));
+    }
+}
+
 fn exchange(g: *Gen4, rows: usize, round_bf: bool, out_: ?[R]*anyopaque) !void {
+    if (rows > 32 and round_bf and !g.nofence and out_ != null and std.c.getenv("Q4_EX_PUSH") == null) return exchangeRsAg(g, rows, out_.?);
     const i = g.xr;
     if (i >= NEX) return error.TooManyExchanges;
     g.xr += 1;

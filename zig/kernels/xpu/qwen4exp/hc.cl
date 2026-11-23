@@ -1853,3 +1853,38 @@ Q4_GEMM_W16_TILE(f16, intel_sub_group_f16_f16_matrix_mad_k16)
   }
 Q4_GEMM_MX_TILE(bf16, XH_BF)
 Q4_GEMM_MX_TILE(f16, XH_F16)
+
+// ---- the prompt-chunk exchange as reduce-scatter + all-gather (half the bytes of the 3-way push, the same sums):
+// ar_rs_push3: quarter Q[t] of this rank's partial into its slot on peer t (each peer sums its own quarter);
+// ar_sum4q: this rank's quarter, ((p0 + p1) + p2) + p3 in rank order, rounded once to bf16 (ar_sum4r's sum);
+// ar_ag_push3: that quarter into the same place of the three peers' outputs. Each push ends with a read-back of the
+// last element it wrote to each peer (ar_fence3's ordering).
+KERNEL(256) void ar_rs_push3(global const float *SRC, global float *D0, global float *D1, global float *D2,
+                             int q0, int q1, int q2, int nq) {
+  const int i = get_global_id(0);
+  if (i >= 3 * nq) return;
+  const int t = i / nq, j = i % nq;
+  const int q = t == 0 ? q0 : (t == 1 ? q1 : q2);
+  global float *D = t == 0 ? D0 : (t == 1 ? D1 : D2);
+  D[(long)q * nq + j] = SRC[(long)q * nq + j];
+}
+KERNEL(256) void ar_sum4q(global const float *P0, global const float *P1, global const float *P2, global const float *P3,
+                          global float *OUT, int q, int nq) {
+  const int i = get_global_id(0);
+  if (i >= nq) return;
+  const long at = (long)q * nq + i;
+  OUT[at] = rbf(((P0[at] + P1[at]) + P2[at]) + P3[at]);
+}
+KERNEL(256) void ar_ag_push3(global const float *OUT, global float *D0, global float *D1, global float *D2, int q, int nq) {
+  const int i = get_global_id(0);
+  if (i >= nq) return;
+  const long at = (long)q * nq + i;
+  const float v = OUT[at];
+  D0[at] = v;
+  D1[at] = v;
+  D2[at] = v;
+}
+KERNEL(16) void ar_fence_q(global const volatile float *D0, global const volatile float *D1, global const volatile float *D2,
+                           int a0, int a1, int a2, global float *SINK) {
+  if (get_global_id(0) == 0) SINK[0] = D0[a0] + D1[a1] + D2[a2];
+}
