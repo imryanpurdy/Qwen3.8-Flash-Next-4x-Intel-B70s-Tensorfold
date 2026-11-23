@@ -1,0 +1,15 @@
+Qwen3.8-Flash-Next on 4x Intel Arc Pro B70 (TensorFold)
+
+This recipe's scripts and documents are licensed under the Apache License, Version 2.0 (LICENSE).
+
+The engine (the `engine` branch, submodule engine/) is TensorFold, github.com/ashhart/TensorFold, Copyright 2026
+TensorFold contributors, licensed under the Apache License, Version 2.0, imported at upstream commit
+6bc82acac41737e7159f2b597b562d12bf437291 together with seven XPU commits from github.com/SergiioB/TensorFold
+(Level Zero P2P collectives and Qwen3.8-27B tensor-parallel serving by Byron Miller; prompt-cache snapshots by
+SergiioB). Its own LICENSE, LICENSES/, NOTICE and THIRD_PARTY_NOTICES.md are kept as upstream ships them; the engine's
+NOTICE adds a note on what this port changes. The port's changes are licensed under the Apache License, Version 2.0.
+
+The checkpoint, nvidia/Qwen3.8-Flash-Next-FP4-Local, is downloaded from Hugging Face by start.sh and is not part of
+this repository; it is licensed by its publisher under the terms on its model card.
+
+Toolchain fetched by start.sh, not redistributed here: Zig 0.17.0 (MIT), oneDNN's nGEN headers (Apache-2.0).

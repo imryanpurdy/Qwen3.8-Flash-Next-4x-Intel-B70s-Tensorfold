@@ -1,1 +1,76 @@
-# Qwen3.8-Flash-Next-4x-Intel-B70s-Tensorfold
+# Qwen3.8-Flash-Next on 4x Intel Arc Pro B70 (TensorFold)
+
+Serves **Qwen3.8-Flash-Next** (`nvidia/Qwen3.8-Flash-Next-FP4-Local` at `b9ce18a`) from four Intel Arc Pro B70 cards
+through an OpenAI-compatible API, on a port of [TensorFold](https://github.com/ashhart/TensorFold)'s native engine to
+Level Zero: no PyTorch, OpenCL C kernels built with `ocloc`, the four cards split tensor-parallel (attention and GDN by
+head, 128 of the 512 experts a card), MTP drafting, and one KV pool shared by all streams.
+
+- 16 concurrent streams, each up to **262,144 tokens**, sharing a ~388K-token KV pool in VRAM; a stream's pages are
+  mapped as it grows, and under pressure the coldest stream moves to pinned host memory and comes back
+  byte-identical.
+- Long prompts fill in steps between decode rounds, so other streams keep generating.
+- Prompt cache (2 GiB VRAM + 32 GiB host), tool calling, structured outputs.
+- The engine is the `engine` branch of this repository (submodule `engine/`, pinned).
+
+## Hardware it was measured on
+
+4x Intel Arc Pro B70 (32 GB each, PCIe 4.0 x16), 32-core Threadripper, 128 GB RAM, the checkpoint on NVMe.
+Ubuntu 24.04.5, kernel 6.17.0-1010-intel, Intel compute runtime 26.31.39395.13, Level Zero loader 1.32.0.
+
+## Start and stop
+
+```
+git clone --recursive <this repository> && cd <it>
+./start.sh      # checks the host, builds the engine, fetches the checkpoint (~96 GB) to NVMe, serves on 127.0.0.1:8000
+./stop.sh       # drains and stops; never force-kills
+```
+
+`./start.sh --help` lists the optional flags (`--port`, `--host`, `--models DIR`, `--name`, `--parallel`,
+`--context`, `--host-cache-gib`, and `--prepare`: build and download only, no GPU use). Needs: `git`, `curl`, `python3`, `ocloc`, the `xe` driver, the Level Zero runtime,
+membership of the `render` group. The first start builds the engine (Zig 0.17.0 and oneDNN's nGEN headers are fetched
+at pinned versions) and downloads the checkpoint; later starts take 1-3 minutes.
+
+## Results
+
+Measured through the API on the hardware above with the default flags, on engine commit `056f997ed` (the tables)
+and on the pinned commit (single stream: 123.9 tok/s, the same 12 replies token for token); the pinned commit changes
+only comments, NOTICE, a test-harness guard and an opt-in timer on top of it. Greedy chats, thinking off, 256 tokens a
+reply.
+
+| Concurrent streams | Aggregate | Per stream | Each reply identical to the same request alone |
+| ---: | ---: | ---: | ---: |
+| 1 | 131.2 tok/s | 136.6 tok/s | 1/1 |
+| 4 | 167.7 tok/s | 44.2 tok/s | 4/4 |
+| 8 | 223.0 tok/s | 29.3 tok/s | 8/8 |
+| 16 | 322.2 tok/s | 21.5 tok/s | 16/16 |
+
+Single stream, 12 different chats one after another: 123.3 tok/s mean (104.0-148.9). MTP drafting runs up to 3 tokens
+ahead for one or two streams (acceptance by depth 80% / 73% / 78%); from 3 streams it decodes plain.
+
+| Prompt | Time to first token | Prefill | Same prompt again (prompt cache) |
+| ---: | ---: | ---: | ---: |
+| 30,815 tokens | 30.5 s | 1,010 tok/s | 0.17 s |
+| 126,386 tokens | 161.7 s | 782 tok/s | 0.37 s |
+
+Long context: two 199,661-token prompts with a needle each, beside 14 short chats: both needles found and every short
+reply identical to its solo run; the short streams kept decoding at ~11 tok/s each while the long prompts filled.
+With the KV pool capped to force spills (1-2 GiB a card), spilled and resumed streams (8 short ones; three 30K ones,
+325 pages a card each, 0.5-0.7 s a move) all gave the same text as alone.
+
+**Fidelity.** Every build is gated against an independent fp32 CPU reference of the model: the device is run along
+the reference's own greedy path and scored on top-1 agreement (gaps under 0.1 logit count as ties), logit cosine and
+top-5 overlap, each against a single-card control run of the same engine. The served configuration passes at 4K
+(1,024 steps) and 64K (256 steps); the logits of the pinned build at 4K are bit-identical to the gated run.
+[results/gate-4k-1024-steps.txt](results/gate-4k-1024-steps.txt) (the shipped configuration is the `puretile0` row;
+the other rows are rejected alternatives), [results/gate-64k-256-steps.txt](results/gate-64k-256-steps.txt) (the
+shipped configuration is `g64_tp4`).
+
+| Gate | Control: disagreements / cos mean / cos p01 / top-5 | Served: disagreements / cos mean / cos p01 / top-5 |
+| --- | --- | --- |
+| 4K, 1,024 steps | 5 / 0.99813 / 0.97598 / 4.788 | 5 / 0.99818 / 0.98153 / 4.805 |
+| 64K, 256 steps | 6 / 0.99466 / 0.95388 / 4.637 | 5 / 0.99468 / 0.95833 / 4.637 |
+
+## Credits
+
+TensorFold by its contributors (Apache-2.0), with XPU work from the SergiioB/TensorFold fork; see NOTICE.
+The checkpoint is NVIDIA's, under its own license.

@@ -1,0 +1,4 @@
+[submodule "engine"]
+	path = engine
+	url = ../Qwen3.8-Flash-Next-4x-Intel-B70s-Tensorfold.git
+	branch = engine
