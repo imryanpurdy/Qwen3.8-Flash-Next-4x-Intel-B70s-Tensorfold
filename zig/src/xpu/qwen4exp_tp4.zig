@@ -374,6 +374,7 @@ pub const Gen4 = struct {
         }
         try g.select(0);
         for (0..R) |r| std.debug.print("tp4: card {d} allocated {d:.2} GiB (context {d})\n", .{ r, @as(f64, @floatFromInt(g.dev(r).g.deviceBytes())) / (1 << 30), l1.ctx_len });
+        try l1.vramGuard(&g.tp.devs);
         std.debug.print("tp4: model resident, {d:.1} s\n", .{@as(f64, @floatFromInt(l1.nowNs() - t0)) / 1e9});
         return g;
     }

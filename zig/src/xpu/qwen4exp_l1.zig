@@ -3685,6 +3685,7 @@ pub const Gen = struct {
             .gemm = try d.kernel(try d.module(img2.route[0..]), "fn_bf16_gemm", 128),
             .swi = try d.kernel(try d.module(img2.route[0..]), "fn_swiglu", 128),
         };
+        try vramGuard(&g.tp.devs);
         for (0..4) |r| {
             // diagnostic only: Sysman (zesInit) is not in every loader the engine runs under
             const m = g.tp.devs[r].g.memory() catch break;
@@ -3926,6 +3927,20 @@ var prof_hc: i64 = 0;
 /// The server's prompt chunking (qwen4exp_runner.prompt): up to TMAX rows from `at`, cut so that only a
 /// remainder under T rows runs on its own (the GDN chunk kernels take multiples of 64; shorter rows take
 /// the step kernels). The harness modes use it unless Q4_CHUNK asks for fixed chunks.
+/// Every card keeps 1.5 GiB of VRAM free after the engine's allocations, or the run stops here: past the card's
+/// memory the driver evicts to system RAM (2026-11-22 02:44Z) instead of failing. Fails closed: an unreadable total
+/// is an error too.
+pub fn vramGuard(devs: []dv.Dev) !void {
+    for (devs, 0..) |*d, r| {
+        const total = try d.g.coreMemory();
+        const used = d.g.deviceBytes();
+        if (total < (16 << 30) or used + (3 << 29) > total) {
+            std.debug.print("VRAM GUARD: card {d} has {d:.2} GiB allocated of {d:.2} GiB: less than 1.5 GiB left, refusing to run\n", .{ r, @as(f64, @floatFromInt(used)) / (1 << 30), @as(f64, @floatFromInt(total)) / (1 << 30) });
+            return error.VramTight;
+        }
+    }
+}
+
 pub fn chunkEnd(at: usize, len: usize) usize {
     const left = len - at;
     if (left <= T) return len;
