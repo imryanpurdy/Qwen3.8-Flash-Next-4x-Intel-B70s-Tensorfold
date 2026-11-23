@@ -102,6 +102,7 @@ pub const Card = struct {
     kplan1: ze.H, // fn_route_plan1
     kgu: ze.H, // fn_expert_gemv1_gu: a decode row's gate and up in one launch
     kks: ze.H, // fn_expert_ks: K split over 4 sub-groups (Q4_EXP_KS; reorders the K sum)
+    kx1: ze.H, // fn_expert_kx1: XMX decode experts without the K split (the plain-expert setup)
     a: dv.HcA,
     ga: dv.GdnA,
     aa: dv.AttnA,
@@ -655,6 +656,7 @@ fn initCard(g: *Gen4, r: usize) !void {
         .kplan1 = try d.kernel(mr, "fn_route_plan1", 128),
         .kgu = try d.kernel(try d.module(kb.expert8[0..]), "fn_expert_gemv1_gu", 128),
         .kks = try d.kernel(try d.module(kb.expert8[0..]), if (dv.xmx_on) "fn_expert_kx" else "fn_expert_ks", 128),
+        .kx1 = try d.kernel(try d.module(kb.expert8[0..]), "fn_expert_kx1", 128),
         .a = try dv.hcAlloc(d, TMAX),
         .ga = try dv.gdnAlloc(d, TMAX),
         .aa = undefined,
@@ -976,10 +978,12 @@ fn moeCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
     // decode rows (one alone, or a batch of streams' one-row windows) take the K split: fn_expert_ks keeps
     // each (item, row) sum the same at any row count, so a stream's bits don't depend on its batch
     const ks = g.exp_ks and (rows == 1 or g.batched);
-    if (ks) {
+    // the plain-expert setup on the XMX: no K split, 8 row blocks a work-group (fn_expert_gemv1's sums)
+    const kx1 = !g.exp_ks and dv.xmx_on and rows > 1 and g.batched;
+    if (ks or kx1) {
         // K split: gate and up in one launch, then down; 2 row blocks x 4 K slices a work-group
-        const wgs_gu: u32 = @intCast((gm.n / 16 + 1) / 2);
-        try d.launch(cd.kks, .{ .x = maxitems * 2 * wgs_gu }, .{
+        const wgs_gu: u32 = @intCast(if (kx1) (gm.n / 16 + 7) / 8 else (gm.n / 16 + 1) / 2);
+        try d.launch(if (kx1) cd.kx1 else cd.kks, .{ .x = maxitems * 2 * wgs_gu }, .{
             tp.x16[r], @as(u32, @intCast(HID)), tp.members[r], tp.items[r], tp.obd[r],
             gm.w, gm.bases, gm.abs_rows, gm.abs_bytes, gm.gsc, tp.gbuf[r],
             um.w, um.bases, um.abs_rows, um.abs_bytes, um.gsc, tp.ubuf[r],
@@ -1000,9 +1004,9 @@ fn moeCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
     }
     const na: u32 = @intCast(plane * MOE);
     try d.launch(dr.swi16[r], .{ .x = (na + 127) / 128 }, .{ tp.gbuf[r], tp.ubuf[r], tp.actd[r], na });
-    if (ks) {
-        const wgs_d: u32 = @intCast((dm_.n / 16 + 1) / 2);
-        try d.launch(cd.kks, .{ .x = maxitems * wgs_d }, .{
+    if (ks or kx1) {
+        const wgs_d: u32 = @intCast(if (kx1) (dm_.n / 16 + 7) / 8 else (dm_.n / 16 + 1) / 2);
+        try d.launch(if (kx1) cd.kx1 else cd.kks, .{ .x = maxitems * wgs_d }, .{
             tp.actd[r], @as(u32, @intCast(MOE)), tp.slotd[r], tp.items[r], tp.obd[r],
             dm_.w, dm_.bases, dm_.abs_rows, dm_.abs_bytes, dm_.gsc, tp.ey[r],
             dm_.w, dm_.bases, dm_.abs_rows, dm_.abs_bytes, dm_.gsc, tp.ey[r],
