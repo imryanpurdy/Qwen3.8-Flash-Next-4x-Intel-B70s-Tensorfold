@@ -128,6 +128,7 @@ pub const Runner = struct {
     vwins: [16]struct { slot: u32, first: u32, width: u32 } = undefined, // the last verify's windows
     nvwins: usize = 0,
     vwide: bool = false, // the last verify had a window wider than one row: keepPaths moves the positions
+    want_logits: bool = true, // the next verify's rows' logits to the host (a sampled or structured stream wants them)
     // TF_FLASH_TIMING (diagnostic): one-row forwards' time inside the engine, logged every 256
     t_ns: i64 = 0,
     t_n: u64 = 0,
@@ -349,10 +350,12 @@ pub const Runner = struct {
             t += w.ids.len;
         }
         r.nvwins = wins.len;
+        g4.full_logits = r.want_logits;
+        defer g4.full_logits = true;
         try tp4.forwardMulti(g4, rows[0..total], r.logit_rows[0 .. total * VOCAB]);
         try tp4.keepVerifyStreams(g4, total);
-        r.nlog = total;
-        for (0..total) |i| r.block[i] = l1.argmaxRow(r.logit_rows, i, VOCAB);
+        r.nlog = if (r.want_logits) total else 0;
+        for (0..total) |i| r.block[i] = g4.best_rows[i];
         if (wide) {
             r.vwide = true;
             return;

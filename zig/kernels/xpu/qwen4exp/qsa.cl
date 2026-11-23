@@ -196,8 +196,8 @@ KERNEL(128) void qsa_pool(global const ushort *IKC, global const float *GK, glob
   local float xs[QSA_DI];
   local float total_l;
   int b = get_group_id(0);
-  if (POS) {
-    const int end = POS[0] + 1;
+  if (POS) { // a window's rows (one work-group each): row g's block, if it completes one
+    const int end = POS[get_group_id(0)] + 1;
     if (end % QSA_RATIO) return;
     b = end / QSA_RATIO - 1;
     pos0 = 0;

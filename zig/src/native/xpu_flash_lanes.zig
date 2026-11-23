@@ -513,6 +513,10 @@ pub const Lanes = struct {
         defer r.taps_on = false;
         b.tapped = 0;
         b.tail = null;
+        // greedy streams take the device's picks; only a sampled or structured one brings the logits up
+        r.want_logits = false;
+        for (windows) |w| r.want_logits = r.want_logits or w.stream.sampling != null or w.masks.len > 0;
+        defer r.want_logits = true;
         try r.verifyMulti(wins[0..windows.len]);
         b.tapped = windows.len;
         // structured greedy rows: their tokens among their grammars' on the device, all in one pass

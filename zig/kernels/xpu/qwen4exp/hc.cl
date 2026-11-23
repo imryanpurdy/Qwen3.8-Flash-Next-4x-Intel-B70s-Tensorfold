@@ -1708,3 +1708,30 @@ KERNEL(256) void gdn_keep_conv(global const ulong *TAB, int ld, int n) {
   if (i >= n) return;
   for (int r = 0; r < 3; r++) CIN[(long)r * n + i] = (j + r < 3) ? CIN[(long)(j + r) * n + i] : P[(long)(j + r - 3) * ld + i];
 }
+
+// row_argmax: each row's first maximum over its N logits (lowest column on ties), as (value, column) pairs:
+// a decode step's greedy pick on the card without the logits leaving it. Grid (rows).
+KERNEL(256) void row_argmax(global const float *L, global float2 *OUT, int N, int ld) {
+  local float bv[256];
+  local int bi[256];
+  const int r = get_group_id(0), t = get_local_id(0);
+  global const float *row = L + (long)r * ld;
+  float v = -INFINITY;
+  int idx = 0x7fffffff;
+  for (int i = t; i < N; i += 256) {
+    const float x = row[i];
+    if (x > v) { v = x; idx = i; }
+  }
+  bv[t] = v;
+  bi[t] = idx;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (int s = 128; s > 0; s >>= 1) {
+    if (t < s) {
+      const float ov = bv[t + s];
+      const int oi = bi[t + s];
+      if (ov > bv[t] || (ov == bv[t] && oi < bi[t])) { bv[t] = ov; bi[t] = oi; }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+  if (t == 0) OUT[r] = (float2)(bv[0], as_float(bi[0]));
+}

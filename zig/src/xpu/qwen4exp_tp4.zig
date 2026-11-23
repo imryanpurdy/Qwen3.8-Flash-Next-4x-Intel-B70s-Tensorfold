@@ -204,6 +204,10 @@ pub const Gen4 = struct {
     mtp: bool = false, // Q4_MTP / the server's drafter: the MTP head loaded (layer HL) with its per-slot caches
     head: ?*Head = null,
     hgraphs: [NBG]?GraphH = @splat(null), // the head's recorded passes, keyed by their rows' slots in order
+    full_logits: bool = true, // false: a replayed batched step leaves the logits on the cards (best_rows only)
+    best_rows: [MAXS]u32 = undefined, // a replayed batched step's greedy pick a row (row_argmax, cards combined)
+    kargmax: [R]ze.H = @splat(null),
+    best_dev: [R]?*anyopaque = @splat(null),
     hclock: u64 = 0,
 
     pub fn dev(g: *Gen4, r: usize) *dv.Dev {
@@ -304,6 +308,8 @@ pub const Gen4 = struct {
             g.convscr[r] = try d.alloc(MAXS * 3 * NCONV_L * 2);
             g.kcommit[r] = try d.kernel(try d.module(img.hc[0..]), "gdn_conv_commit", 256);
             g.kconvkeep[r] = try d.kernel(try d.module(img.hc[0..]), "gdn_conv_keep", 256);
+            g.kargmax[r] = try d.kernel(try d.module(img.hc[0..]), "row_argmax", 256);
+            g.best_dev[r] = try d.alloc(MAXS * 8);
             g.kkeepstep[r] = try d.kernel(try d.module(img.hc[0..]), "gdn_keep_step", 16);
             g.kkeepconv[r] = try d.kernel(try d.module(img.hc[0..]), "gdn_keep_conv", 256);
             g.keep_host[r] = try d.g.hostAlloc(MAXS * NLY * 10 * 8);
@@ -1407,6 +1413,7 @@ pub fn forwardMulti(g: *Gen4, rows: []const Row, out: []f32) !void {
         try g.dev(r).read(g.cd[r].logq, std.mem.sliceAsBytes(q));
         for (0..B) |w| @memcpy(out[w * VOCAB + r * VOCAB_PER ..][0..VOCAB_PER], q[w * VOCAB_PER ..][0..VOCAB_PER]);
     }
+    for (0..B) |w| g.best_rows[w] = l1.argmaxRow(out, w, VOCAB);
 }
 
 /// After a forwardMulti with verify windows: window i keeps its first keep[i] rows (1..width). Each GDN layer
@@ -1498,10 +1505,22 @@ fn replayB(g: *Gen4, rows: []const Row, ids: []const i32, pos: []const i32, out:
     }
     for (0..R) |r| try ze.check(g.dev(r).g.api.zeCommandQueueSynchronize(g.queues[r], std.math.maxInt(u64)));
     if (g.ple != null) try ze.check(g.dev(0).g.api.zeEventHostReset(g.ple_ev));
+    // each row's greedy pick: the cards' quarters' maxima, the first card's on a tie (the lowest column)
+    var bv: [MAXS]f32 = @splat(-std.math.inf(f32));
     for (0..R) |r| {
+        const bb: [*]const [2]u32 = @ptrCast(@alignCast(G.hbest[r]));
+        for (0..B) |w| {
+            const v: f32 = @bitCast(bb[w][0]);
+            if (r == 0 or v > bv[w]) {
+                bv[w] = v;
+                g.best_rows[w] = if (bb[w][1] < VOCAB_PER) @intCast(r * VOCAB_PER + bb[w][1]) else 0; // a non-finite row
+            }
+        }
+    }
+    if (g.full_logits) for (0..R) |r| {
         const q: [*]const f32 = @ptrCast(@alignCast(G.hout[r]));
         for (0..B) |w| @memcpy(out[w * VOCAB + r * VOCAB_PER ..][0..VOCAB_PER], q[w * VOCAB_PER ..][0..VOCAB_PER]);
-    }
+    };
     for (g.evs[0 .. G.used * R]) |e| try ze.check(g.dev(0).g.api.zeEventHostReset(e));
 }
 
@@ -1521,6 +1540,7 @@ const GraphB = struct {
     mtab: [R]*anyopaque,
     hin: [R]*anyopaque, // pinned: B ids then B positions (i32)
     hout: [R]*anyopaque, // pinned: f32 [B][VOCAB_PER]
+    hbest: [R]*anyopaque, // pinned: each row's (max, column) over the card's quarter
     used: usize,
     last: u64,
 };
@@ -1608,6 +1628,7 @@ fn recordB(g: *Gen4, rows: []const Row, key: [MAXS]u8) !*GraphB {
             gr.mtab[r] = try d.alloc(NLH * MAXS * 8 * 8);
             gr.hin[r] = try d.g.hostAlloc(MAXS * 8);
             gr.hout[r] = try d.g.hostAlloc(MAXS * VOCAB_PER * 4);
+            gr.hbest[r] = try d.g.hostAlloc(MAXS * 8);
         } else try ze.check(d.g.api.zeCommandListReset(gr.regs[r]));
         try fillTables(g, r, rows, tab);
         try d.copyIn(gr.mtab[r], std.mem.sliceAsBytes(tab));
@@ -1634,6 +1655,8 @@ fn recordB(g: *Gen4, rows: []const Row, key: [MAXS]u8) !*GraphB {
     try bodyB(g, ids[0..B], B, 0, B, rows);
     for (0..R) |r| {
         const d = g.dev(r);
+        try d.launch(g.kargmax[r], .{ .x = @intCast(B) }, .{ g.cd[r].logq, g.best_dev[r].?, @as(i32, VOCAB_PER), @as(i32, VOCAB_PER) });
+        try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, gr.hbest[r], g.best_dev[r].?, B * 8, null, 0, null));
         try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, gr.hout[r], g.cd[r].logq, B * VOCAB_PER * 4, null, 0, null));
         try ze.check(d.g.api.zeCommandListClose(gr.regs[r]));
     }
@@ -1692,18 +1715,26 @@ fn attnMulti(g: *Gen4, r: usize, li: usize, bt: []const Row) !void {
     const gq = L.gq orelse return error.NotLoaded;
     const gk = L.gk orelse return error.NotLoaded;
     const ys: usize = @min(256, (q.maxblocks + 7) / 8);
+    // the indexer a window at a time (a stream's rows share its caches): every row's key, the blocks they complete,
+    // then each row's scores over the blocks complete at its own position (earlier rows' included) and its pick
+    var wf: [MAXS]usize = undefined;
+    var ww: [MAXS]usize = undefined;
+    winShape(bt, &wf, &ww);
     if (q.on) for (bt, 0..) |row, b| {
+        if (wf[b] != b) continue;
+        const w: usize = ww[b];
         const st = &g.st[r][row.slot];
         const ikc = st.ikc[li] orelse return error.NotLoaded;
         const pooled = st.pooled[li] orelse return error.NotLoaded;
         const po = dv.off(cd.aa.pos, b * 4);
         const ip = dv.off(q.ip, b * 640 * 2);
         const iq = dv.off(q.iq, b * 4 * 128 * 2);
-        try d.launch(q.k_iq, .{ .x = 4 }, .{ ip, gq, cd.aa.invf, iq, @as(i32, 0), po });
-        try d.launch(q.k_ikc, .{ .x = 1 }, .{ ip, ikc, @as(i32, 1), po });
-        try d.launch(q.k_pool, .{ .x = 1 }, .{ ikc, gk, cd.aa.invf, pooled, @as(i32, 0), po });
-        try d.launch(q.k_scores, .{ .x = 1, .y = @intCast(ys) }, .{ iq, pooled, q.sc, @as(i32, @intCast(q.maxblocks)), @as(i32, 0), po });
-        try d.launch(q.k_select, .{ .x = 1 }, .{
+        const wn: i32 = @intCast(w);
+        try d.launch(q.k_iq, .{ .x = @intCast(4 * w) }, .{ ip, gq, cd.aa.invf, iq, @as(i32, 0), po });
+        try d.launch(q.k_ikc, .{ .x = @intCast((w * 128 + 255) / 256) }, .{ ip, ikc, wn, po });
+        try d.launch(q.k_pool, .{ .x = @intCast(w) }, .{ ikc, gk, cd.aa.invf, pooled, @as(i32, 0), po });
+        try d.launch(q.k_scores, .{ .x = @intCast(w), .y = @intCast(ys) }, .{ iq, pooled, q.sc, @as(i32, @intCast(q.maxblocks)), @as(i32, 0), po });
+        try d.launch(q.k_select, .{ .x = @intCast(w) }, .{
             q.sc, dv.off(q.ids, b * l1.QSA_IDW * 4), dv.off(q.nkr, b * 4), dv.off(q.spr, b * 4), @as(i32, @intCast(q.maxblocks)), @as(i32, 0), po,
         });
     };
@@ -2277,6 +2308,8 @@ fn runMtp(g: *Gen4, tok: anytype, base: []const u8, k: usize, steps: usize) !voi
                 nr += k + 1;
             }
             const t0 = l1.nowNs();
+            g.full_logits = false;
+            defer g.full_logits = true;
             try forwardMulti(g, rows[0..nr], pl[0 .. nr * VOCAB]);
             ns_fwd += l1.nowNs() - t0;
             var keep: [MAXS]usize = undefined;
@@ -2287,7 +2320,7 @@ fn runMtp(g: *Gen4, tok: anytype, base: []const u8, k: usize, steps: usize) !voi
                 var j: usize = 0;
                 // row i's target; it is kept, and the next row is checked while the draft matched it
                 while (j <= k) {
-                    const y = l1.argmaxRow(pl[(wl[wi] + j) * VOCAB ..][0..VOCAB], 0, VOCAB);
+                    const y = g.best_rows[wl[wi] + j];
                     got[sl * (steps + k + 1) + c[sl] + j] = y;
                     j += 1;
                     if (j > k or @as(i32, @intCast(y)) != rows[wl[wi] + j].id) break;
