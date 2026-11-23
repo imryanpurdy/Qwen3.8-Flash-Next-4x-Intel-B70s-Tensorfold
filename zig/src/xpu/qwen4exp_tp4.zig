@@ -22,6 +22,7 @@ const img2 = @import("fn_route_kernels");
 const kb = @import("fn_moe_kernels");
 const core = @import("core");
 const tile = @import("nvfp4_tile");
+const kvp = @import("qwen4exp_pool.zig");
 
 const gpa = std.heap.page_allocator;
 pub const R: usize = 4;
@@ -144,6 +145,10 @@ pub const MAXS: usize = 16;
 /// Load the MTP head (the server's drafter switch; Q4_MTP=1 does the same for the harness), set before init.
 pub var mtp_on = false;
 
+/// The server's pool: slots hold no pages until a stream starts (Gen4.poolEnsure), and the pool's capacity is set
+/// once everything else is allocated (poolCapacity). false (the harness): every slot mapped at the full context.
+pub var pool_lazy = false;
+
 /// One stream's state on one card; Card's s0..mt and qsa.ikc/pooled are views of the selected slot's.
 /// One stream's rows of a batched forward: `width` consecutive rows from batch row `first` (width > 1: a verify
 /// window, its stream's GDN state, conv and PLE windows untouched until keepWindows), the PLE history before them.
@@ -219,6 +224,8 @@ pub const Gen4 = struct {
     kargmax: [R]ze.H = @splat(null),
     best_dev: [R]?*anyopaque = @splat(null),
     hclock: u64 = 0,
+    pool: kvp.Pool = undefined, // every slot's paged caches (K, V, indexer keys), a range of address space each
+    paged: [NLH]usize = @splat(0), // a paged layer's index in the pool (attention layers, then the head)
 
     pub fn dev(g: *Gen4, r: usize) *dv.Dev {
         return &g.tp.devs[r];
@@ -282,6 +289,27 @@ pub const Gen4 = struct {
             freeHc(&mh);
         }
         g.vs = try l1.uploadVocabShards(c, &g.tp.devs);
+        {
+            var np: usize = 0;
+            for (0..NLY) |li| if (l1.isAttnLayer(li)) {
+                g.paged[li] = np;
+                np += 1;
+            };
+            if (g.mtp) {
+                g.paged[HL] = np;
+                np += 1;
+            }
+            var devs: [R]*dv.Dev = undefined;
+            for (0..R) |r| devs[r] = g.dev(r);
+            g.pool = try kvp.Pool.init(gpa, devs, l1.ctx_len, nslots, np);
+            if (!pool_lazy) {
+                g.pool.capacity = nslots * kvp.streamPages(np, l1.ctx_len);
+                const tm = l1.nowNs();
+                for (0..nslots) |sl| try g.pool.ensure(sl, l1.ctx_len);
+                std.debug.print("tp4: KV pool: {d} slots x {d} tokens mapped, {d} pages a card, {d:.2} s\n", .{ nslots, l1.ctx_len, g.pool.mappedPages(), @as(f64, @floatFromInt(l1.nowNs() - tm)) / 1e9 });
+            }
+        }
+        l1.qsa_caches = false; // the indexer's key caches are the pool's
         for (0..R) |r| try initCard(g, r);
         // every peer-visible plane resident on every card that touches it: the push slots, the vocab
         // shards embed_gather4 reads, the h planes card 0 writes after PLE
@@ -350,6 +378,25 @@ pub const Gen4 = struct {
         return g;
     }
 
+    /// Slot `sl` may hold a stream of `tokens` tokens: the pages it lacks mapped (kvp.Pool.ensure).
+    pub fn poolEnsure(g: *Gen4, sl: usize, tokens: usize) !void {
+        if (sl >= g.nslots) return error.BadSlot;
+        try g.pool.ensure(sl, tokens);
+    }
+
+    /// Slot `sl`'s stream ended: its pages stay mapped, surplus to the next stream that needs pages.
+    pub fn poolRelease(g: *Gen4, sl: usize) void {
+        g.pool.release(sl);
+    }
+
+    /// Pages a card the pool may hold, and pages a stream of `tokens` tokens maps.
+    pub fn poolCapacity(g: *Gen4, pages: usize) void {
+        g.pool.capacity = pages;
+    }
+    pub fn poolStreamPages(g: *const Gen4, tokens: usize) usize {
+        return kvp.streamPages(g.pool.nlayers, tokens);
+    }
+
     /// Slot `sl`'s state behind the single-stream paths (prompt, step, snapshots, its recorded step).
     pub fn select(g: *Gen4, sl: usize) !void {
         if (sl >= g.nslots) return error.BadSlot;
@@ -391,11 +438,13 @@ pub const Gen4 = struct {
         if (g.head) |h| for (0..R) |r| {
             const d = g.dev(r);
             const cd = &g.cd[r];
+            // only the slot's reserved pages: the rest of its ranges may be unmapped
             const bufs = [_]struct { p: ?*anyopaque, n: usize }{
-                .{ .p = cd.kc[HL], .n = l1.ctx_len * 256 * 2 },          .{ .p = cd.vc[HL], .n = l1.ctx_len * 256 * 2 },
-                .{ .p = cd.qsa.ikc[HL], .n = l1.ctx_len * 128 * 2 },     .{ .p = cd.qsa.pooled[HL], .n = (l1.ctx_len / 4) * 128 * 2 },
+                .{ .p = cd.kc[HL], .n = g.pool.reservedBytes(g.active, 0) },     .{ .p = cd.vc[HL], .n = g.pool.reservedBytes(g.active, 1) },
+                .{ .p = cd.qsa.ikc[HL], .n = g.pool.reservedBytes(g.active, 2) }, .{ .p = cd.qsa.pooled[HL], .n = g.pool.reservedBytes(g.active, 3) },
             };
             for (bufs) |b| {
+                if (b.n == 0) continue;
                 const words: i32 = @intCast(b.n / 4);
                 try d.launch(h.kzero[r], .{ .x = @intCast((b.n / 4 + 255) / 256) }, .{ b.p orelse return error.NotLoaded, words });
             }
@@ -748,8 +797,10 @@ fn initCard(g: *Gen4, r: usize) !void {
     }
     for (0..NLY) |li| {
         if (l1.isAttnLayer(li)) {
-            cd.kc[li] = try d.alloc(l1.ctx_len * 256 * 2);
-            cd.vc[li] = try d.alloc(l1.ctx_len * 256 * 2);
+            cd.kc[li] = g.pool.buf(r, 0, g.paged[li], 0);
+            cd.vc[li] = g.pool.buf(r, 0, g.paged[li], 1);
+            cd.qsa.ikc[li] = g.pool.buf(r, 0, g.paged[li], 2);
+            cd.qsa.pooled[li] = g.pool.buf(r, 0, g.paged[li], 3);
             const mt = try gpa.alloc(u64, TMAX * 8);
             defer gpa.free(mt);
             @memset(mt, 0);
@@ -764,7 +815,7 @@ fn initCard(g: *Gen4, r: usize) !void {
         }
     }
     if (g.mtp) {
-        const hc = try headCaches(d);
+        const hc = try headCaches(g, r, 0);
         cd.kc[HL] = hc.kc;
         cd.vc[HL] = hc.vc;
         cd.mt[HL] = hc.mt;
@@ -793,8 +844,8 @@ fn allocSlot(g: *Gen4, r: usize, sl: usize) !void {
     var st: SlotSt = .{};
     for (0..NLY) |li| {
         if (l1.isAttnLayer(li)) {
-            st.kc[li] = try d.alloc(l1.ctx_len * 256 * 2);
-            st.vc[li] = try d.alloc(l1.ctx_len * 256 * 2);
+            st.kc[li] = g.pool.buf(r, sl, g.paged[li], 0);
+            st.vc[li] = g.pool.buf(r, sl, g.paged[li], 1);
             const mt = try gpa.alloc(u64, TMAX * 8);
             defer gpa.free(mt);
             @memset(mt, 0);
@@ -803,15 +854,15 @@ fn allocSlot(g: *Gen4, r: usize, sl: usize) !void {
                 mt[t * 8 + 1] = @intFromPtr(st.vc[li].?);
             }
             st.mt[li] = try d.upload(std.mem.sliceAsBytes(mt));
-            st.ikc[li] = try d.alloc(l1.ctx_len * 128 * 2);
-            st.pooled[li] = try d.alloc((l1.ctx_len / 4) * 128 * 2);
+            st.ikc[li] = g.pool.buf(r, sl, g.paged[li], 2);
+            st.pooled[li] = g.pool.buf(r, sl, g.paged[li], 3);
         } else {
             st.s0[li] = try d.alloc(GV_L * 128 * 128 * 4);
             st.cin[li] = try d.alloc(3 * NCONV_L * 2);
         }
     }
     if (g.mtp) {
-        const hc = try headCaches(d);
+        const hc = try headCaches(g, r, sl);
         st.kc[HL] = hc.kc;
         st.vc[HL] = hc.vc;
         st.mt[HL] = hc.mt;
@@ -1188,7 +1239,8 @@ pub fn forwardRows(g: *Gen4, ids: []const i32, rows: usize, pos0: usize, want: u
 /// the host while this chunk runs on the cards, into the other pinned plane.
 pub fn forwardRowsNext(g: *Gen4, ids: []const i32, rows: usize, pos0: usize, want: usize, out: []f32, next: ?[]const i32) !void {
     if (rows > TMAX or want > T or want > rows) return error.TooManyRows;
-    if (pos0 + rows > l1.ctx_len) return error.ContextFull;
+    // the slot's reservation, not the context: pages above it may be unmapped, and a fault would reset the card
+    if (pos0 + rows > g.pool.reserved[g.active]) return error.ContextFull;
     if (rows == 1 and want == 1 and g.want_graph) {
         if (g.graphs[g.active] == null) try record(g);
         try pleIds(g, ids, 1);
@@ -1469,7 +1521,7 @@ pub fn forwardMulti(g: *Gen4, rows: []const Row, out: []f32) !void {
     if (g.nwins != 0) return error.WindowsNotKept;
     g.nwins = 0;
     for (rows, 0..) |row, i| {
-        if (row.slot >= g.nslots or row.pos + 1 > l1.ctx_len) return error.ContextFull;
+        if (row.slot >= g.nslots or row.pos + 1 > g.pool.reserved[row.slot]) return error.ContextFull;
         // a slot's rows are one window: consecutive rows at consecutive positions
         const cont = i > 0 and rows[i - 1].slot == row.slot;
         if (cont and row.pos != rows[i - 1].pos + 1) return error.BadWindow;
@@ -1993,9 +2045,10 @@ const HIN_TAB: usize = 2 * MAXS * 4; // hin_host: ids, positions, then the HL ta
 const HeadCaches = struct { kc: *anyopaque, vc: *anyopaque, mt: *anyopaque, ikc: *anyopaque, pooled: *anyopaque };
 
 /// A slot's head cache on one card: like a trunk attention layer's (K/V of the card's head, the indexer's keys).
-fn headCaches(d: *dv.Dev) !HeadCaches {
-    const kc = try d.alloc(l1.ctx_len * 256 * 2);
-    const vc = try d.alloc(l1.ctx_len * 256 * 2);
+fn headCaches(g: *Gen4, r: usize, sl: usize) !HeadCaches {
+    const d = g.dev(r);
+    const kc = g.pool.buf(r, sl, g.paged[HL], 0);
+    const vc = g.pool.buf(r, sl, g.paged[HL], 1);
     const mt = try gpa.alloc(u64, TMAX * 8);
     defer gpa.free(mt);
     @memset(mt, 0);
@@ -2003,7 +2056,7 @@ fn headCaches(d: *dv.Dev) !HeadCaches {
         mt[t * 8] = @intFromPtr(kc);
         mt[t * 8 + 1] = @intFromPtr(vc);
     }
-    return .{ .kc = kc, .vc = vc, .mt = try d.upload(std.mem.sliceAsBytes(mt)), .ikc = try d.alloc(l1.ctx_len * 128 * 2), .pooled = try d.alloc((l1.ctx_len / 4) * 128 * 2) };
+    return .{ .kc = kc, .vc = vc, .mt = try d.upload(std.mem.sliceAsBytes(mt)), .ikc = g.pool.buf(r, sl, g.paged[HL], 2), .pooled = g.pool.buf(r, sl, g.paged[HL], 3) };
 }
 
 fn expView(g: *Gen4, r: usize, li: usize, m: usize) l1.ExpMat {

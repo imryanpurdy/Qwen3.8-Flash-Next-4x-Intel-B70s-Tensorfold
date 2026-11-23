@@ -55,6 +55,21 @@ pub const Api = struct {
 pub const MemApi = struct {
     zeDeviceGetMemoryProperties: *const fn (H, *u32, ?[*]DeviceMemoryProperties) callconv(.c) u32,
 };
+/// Virtual memory (the Flash-Next KV pool): reserved ranges, physical pages, maps; resolved only by its users.
+pub const VmApi = struct {
+    zeVirtualMemReserve: *const fn (H, ?*const anyopaque, usize, *?*anyopaque) callconv(.c) u32,
+    zeVirtualMemMap: *const fn (H, ?*const anyopaque, usize, H, usize, u32) callconv(.c) u32,
+    zeVirtualMemUnmap: *const fn (H, ?*const anyopaque, usize) callconv(.c) u32,
+    zePhysicalMemCreate: *const fn (H, H, *const PhysicalMemDesc, *H) callconv(.c) u32,
+    zeCommandListAppendMemoryFill: *const fn (H, ?*anyopaque, *const anyopaque, usize, usize, H, u32, ?[*]H) callconv(.c) u32,
+};
+/// ze_physical_mem_desc_t: device memory (flags 1) of `size` bytes, page aligned.
+pub const PhysicalMemDesc = extern struct {
+    stype: u32 = 0x20, // ZE_STRUCTURE_TYPE_PHYSICAL_MEM_DESC
+    pNext: ?*const anyopaque = null,
+    flags: u32 = 1, // ZE_PHYSICAL_MEM_FLAG_ALLOCATE_ON_DEVICE
+    size: usize = 0,
+};
 /// ze_device_memory_properties_t.
 pub const DeviceMemoryProperties = extern struct {
     stype: u32 = 0x5, // ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES
@@ -423,6 +438,18 @@ pub const Gpu = struct {
             }
         }
         return error.NoDevice;
+    }
+
+    pub fn vm(g: *Gpu) Error!VmApi {
+        return resolve(VmApi, &g.lib);
+    }
+
+    /// A physical device page of `size` bytes (the KV pool's unit), counted in deviceBytes like an allocation.
+    pub fn physicalPage(g: *Gpu, v: *const VmApi, size: usize) Error!H {
+        var h: H = null;
+        try check(v.zePhysicalMemCreate(g.context, g.device, &.{ .size = size }, &h));
+        countDeviceBytes(g.device, size);
+        return h;
     }
 
     /// The memory modules' total by the core API, asked with room for 8 (NEO answers a count query with 0).

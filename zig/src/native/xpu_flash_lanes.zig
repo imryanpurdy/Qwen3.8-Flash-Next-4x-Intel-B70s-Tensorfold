@@ -99,6 +99,8 @@ pub const Lanes = struct {
     pub fn measure(b: *Lanes) !void {
         const r = b.runner;
         const slot = b.slots - 1;
+        try r.poolEnsure(slot, 1024); // 128 prompt rows and windows of up to 16: well inside
+        defer r.poolRelease(slot);
         try r.select(slot);
         try r.reset();
         var ids: [128]u32 = undefined;
@@ -226,6 +228,8 @@ pub const Lanes = struct {
         const ids = s.prompt();
         if (ids.len == 0 or ids.len + s.max_new + 17 > b.runner.context) return error.PromptTooLong;
         const r = b.runner;
+        // the pages the ledger promised this request (the same reserveTokens), mapped before any restore or pass
+        try r.poolEnsure(slot, xq.pool.reserveTokens(ids.len, s.max_new, b.runner.context));
         try r.select(slot);
         try r.reset();
         b.tapped = 0;
@@ -417,7 +421,10 @@ pub const Lanes = struct {
         try b.settle();
         const slot = b.slotOf(s) orelse (b.freeSlot() orelse return error.NoFreeSlot);
         b.owners[slot] = s;
-        errdefer b.owners[slot] = null;
+        errdefer {
+            b.owners[slot] = null;
+            b.runner.poolRelease(slot);
+        }
         try b.prefillSlot(s, slot);
     }
 
@@ -626,12 +633,16 @@ pub const Lanes = struct {
         b.settle() catch {};
         const slot = b.slotOf(s) orelse return;
         b.owners[slot] = null;
+        b.runner.poolRelease(slot);
     }
 
     /// A stream the lone driver ended: out of its slot, and out of Drafted's streams if it came from the lanes.
     fn forget(b: *Lanes, s: *lanes.Stream) void {
         if (b.wrap) |w| return w.backend().release(s); // its release reaches releaseFn
-        if (b.slotOf(s)) |slot| b.owners[slot] = null;
+        if (b.slotOf(s)) |slot| {
+            b.owners[slot] = null;
+            b.runner.poolRelease(slot);
+        }
     }
 
     /// A lone drafted stream in slot 0 on DFlash2 trees until it ends (false) or another stream arrives (true).

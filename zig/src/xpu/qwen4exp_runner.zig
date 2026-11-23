@@ -10,6 +10,7 @@ const ck = @import("qwen4exp_ck.zig");
 const plem = @import("qwen4exp_ple_dev.zig");
 const pleref = @import("qwen4exp_ple_ref.zig");
 const tp4 = @import("qwen4exp_tp4.zig");
+pub const pool = @import("qwen4exp_pool.zig");
 
 /// The serving engine: TP4 (qwen4exp_tp4: dense layers and attention split across the cards, the decode
 /// step replayed from a recorded list) unless a caller sets this before init (the single-card-dense path).
@@ -179,6 +180,7 @@ pub const Runner = struct {
         c.* = try ck.Ck.open(std.heap.page_allocator, dir); // the engine frees the reader's buffers with page_allocator
         if (engine_tp4) {
             tp4.mtp_on = mtp;
+            tp4.pool_lazy = true; // streams map their pages as they start (poolEnsure); the host sets the capacity
             const g4 = try tp4.Gen4.initOpts(c, true, slots);
             const r = try gpa.create(Runner);
             r.* = .{
@@ -210,6 +212,21 @@ pub const Runner = struct {
         try l1.resetStates(g);
         for (0..4) |k| std.debug.print("flash: card {d} allocated {d:.2} GiB after load (context {d})\n", .{ k, @as(f64, @floatFromInt(g.tp.devs[k].g.deviceBytes())) / (1 << 30), context });
         return r;
+    }
+
+    /// Slot `slot` may hold a stream of `tokens` tokens (its pages mapped); release: the stream ended.
+    pub fn poolEnsure(r: *Runner, slot: u32, tokens: usize) !void {
+        if (r.gen4) |g4| try g4.poolEnsure(slot, tokens);
+    }
+    pub fn poolRelease(r: *Runner, slot: u32) void {
+        if (r.gen4) |g4| g4.poolRelease(slot);
+    }
+    /// Pages a card the KV pool may hold; pages a stream of `tokens` tokens maps.
+    pub fn poolCapacity(r: *Runner, pages: usize) void {
+        if (r.gen4) |g4| g4.poolCapacity(pages);
+    }
+    pub fn poolStreamPages(r: *const Runner, tokens: usize) usize {
+        return if (r.gen4) |g4| g4.poolStreamPages(tokens) else 0;
     }
 
     /// The least VRAM any card has left after load (its core total less what the engine allocated).

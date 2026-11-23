@@ -57,6 +57,8 @@ const NG: usize = 2 * NLY + 1; // chain groups: attn-HC and mlp-HC per layer, th
 /// (NS_ATTN used to be 2 with 32-key slices: every row read at most its first 64 keys.)
 pub const SPLIT_ATTN: usize = 256;
 pub var ctx_len: usize = 4096;
+/// Qsa.init allocates the indexer's key caches (false: the TP4 engine's pool holds them).
+pub var qsa_caches = true;
 pub var ns_attn: usize = 4096 / SPLIT_ATTN;
 pub fn setContext(n: usize) void {
     ctx_len = std.mem.alignForward(usize, @max(n, SPLIT_ATTN), SPLIT_ATTN);
@@ -3458,7 +3460,7 @@ pub const Qsa = struct {
         if (std.c.getenv("TF_QSA")) |v| q.on = !std.mem.eql(u8, std.mem.span(v), "0");
         q.maxblocks = ctx_len / 4;
         for (0..NLY) |li| {
-            if (!isAttnLayer(li)) continue;
+            if (!isAttnLayer(li) or !qsa_caches) continue;
             q.ikc[li] = try d.alloc(ctx_len * 128 * 2);
             q.pooled[li] = try d.alloc(q.maxblocks * 128 * 2);
         }
