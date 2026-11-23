@@ -108,6 +108,7 @@ pub const Card = struct {
     kks: ze.H, // fn_expert_ks: K split over 4 sub-groups (Q4_EXP_KS; reorders the K sum)
     kx1: ze.H, // fn_expert_kx1: XMX decode experts without the K split (the plain-expert setup)
     kxp: ze.H, // fn_expert_kxp: prompt-chunk experts, each tile decoded once for up to 32 rows
+    kgemm32: ze.H, // fn_expert_gemm at 32-row passes (fn_expert32): prompt-chunk experts (Q4_EXP_P8=1: 8-row passes)
     a: dv.HcA,
     ga: dv.GdnA,
     aa: dv.AttnA,
@@ -676,6 +677,7 @@ fn initCard(g: *Gen4, r: usize) !void {
         .kks = try d.kernel(try d.module(kb.expert8[0..]), if (dv.xmx_on) "fn_expert_kx" else "fn_expert_ks", 128),
         .kx1 = try d.kernel(try d.module(kb.expert8[0..]), "fn_expert_kx1", 128),
         .kxp = try d.kernel(try d.module(kb.expert8[0..]), "fn_expert_kxp", 128),
+        .kgemm32 = try d.kernel(try d.module(kb.expert32[0..]), "fn_expert_gemm", 128),
         .a = try dv.hcAlloc(d, TMAX),
         .ga = try dv.gdnAlloc(d, TMAX),
         .aa = undefined,
@@ -1054,7 +1056,7 @@ fn moeCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
     const dm_ = expView(g, r, li, 2);
     // (fn_expert_kxp for prompt chunks measured 2.4x slower than fn_expert_gemm: activations loaded a row and a k at
     // a time, no SLM staging; kept unused)
-    const ek = if (rows == 1) tp.kern1[r] else tp.kern[r];
+    const ek = if (rows == 1) tp.kern1[r] else if (rows > 16 and !g.batched and std.c.getenv("Q4_EXP_P8") == null) cd.kgemm32 else tp.kern[r];
     // decode rows (one alone, or a batch of streams' one-row windows) take the K split: fn_expert_ks keeps
     // each (item, row) sum the same at any row count, so a stream's bits don't depend on its batch
     const ks = g.exp_ks and (rows == 1 or g.batched);

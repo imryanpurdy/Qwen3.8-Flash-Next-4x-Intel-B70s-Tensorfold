@@ -587,7 +587,15 @@ fn q4Imports(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     c3.setCwd(b.path("."));
     const dir3 = c3.addOutputDirectoryArg(b.fmt("ocloc-fn_expert8-{s}", .{tag}));
     _ = files_x.addCopyFile(dir3.path(b, "fn_expert8.bin"), "fn_expert8.bin");
+    // prompt chunks: 32-row passes (an expert with ~20 rows of a 1,024-row chunk read and decoded once, not 3 times)
+    const c3p = b.addSystemCommand(&.{ ocloc, "compile", "-file" });
+    c3p.addFileArg(b.path("zig/kernels/xpu/fn_expert.cl"));
+    c3p.addArgs(&.{ "-device", device, "-options", "-cl-std=CL3.0 -cl-intel-256-GRF-per-thread -DPASSROWS=32", "-output_no_suffix", "-output", "fn_expert32", "-out_dir" });
+    c3p.setCwd(b.path("."));
+    const dir3p = c3p.addOutputDirectoryArg(b.fmt("ocloc-fn_expert32-{s}", .{tag}));
+    _ = files_x.addCopyFile(dir3p.path(b, "fn_expert32.bin"), "fn_expert32.bin");
     m.addImport("fn_moe_kernels", b.createModule(.{ .root_source_file = files_x.add("xpu_fn_moe_kernels.zig",
         \\pub const expert8 align(8) = @embedFile("fn_expert8.bin").*;
+        \\pub const expert32 align(8) = @embedFile("fn_expert32.bin").*;
     ), .target = target }));
 }
