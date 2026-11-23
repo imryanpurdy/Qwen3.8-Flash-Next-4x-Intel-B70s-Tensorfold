@@ -2188,7 +2188,9 @@ fn headBody(g: *Gen4, rows: []const Row, lasts: []const usize) !void {
         try dv.hcReadout(d, cd.a, h.mix[r], B, false);
         for (lasts, 0..) |b, w| try devCopy(d, dv.off(h.lmx[r], w * D * 2), dv.off(cd.a.mixed, b * D * 2), D * 2);
         try dv.gemmBf16(d, h.lmx[r], g.vs.lm[r], h.lo[r], nw, VOCAB_PER, D, 0, VOCAB_PER);
-        try devCopy(d, h.lo_host[r], h.lo[r], nw * VOCAB_PER * 4);
+        // each draft row's (max, column) over the card's quarter, down to pinned memory (not the logits)
+        try d.launch(g.kargmax[r], .{ .x = @intCast(nw) }, .{ h.lo[r], g.best_dev[r].?, @as(i32, VOCAB_PER), @as(i32, VOCAB_PER) });
+        try devCopy(d, h.lo_host[r], g.best_dev[r].?, nw * 8);
     }
 }
 
@@ -2288,11 +2290,14 @@ pub fn headDecode(g: *Gen4, rows: []const Row, drafts: []u32) !void {
     var best: [MAXS]f32 = @splat(-std.math.inf(f32));
     for (drafts[0..nw]) |*x| x.* = 0; // a non-finite row (never a valid draft) drafts token 0: in range, the trunk rejects it
     for (0..R) |r| {
-        const q: [*]const f32 = @ptrCast(@alignCast(h.lo_host[r]));
-        for (0..nw) |w| for (q[w * VOCAB_PER ..][0..VOCAB_PER], 0..) |v, i| if (v > best[w]) {
-            best[w] = v;
-            drafts[w] = @intCast(r * VOCAB_PER + i);
-        };
+        const bb: [*]const [2]u32 = @ptrCast(@alignCast(h.lo_host[r]));
+        for (0..nw) |w| {
+            const v: f32 = @bitCast(bb[w][0]);
+            if (bb[w][1] < VOCAB_PER and v > best[w]) {
+                best[w] = v;
+                drafts[w] = @intCast(r * VOCAB_PER + bb[w][1]);
+            }
+        }
     }
 }
 
