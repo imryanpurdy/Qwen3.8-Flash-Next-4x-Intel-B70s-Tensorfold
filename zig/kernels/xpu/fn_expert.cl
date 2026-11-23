@@ -9,7 +9,9 @@
 // Arithmetic order per output row: k ascending; per k16 a DPAS partial from zero, then
 // acc = fma(part, scale, acc) in fp32; the matrix's weight_scale_2 multiplies once at the end.
 // The same order is used for every row count and for the PASSROWS=16 prompt tile, so the bits of
-// a row do not depend on the number of rows or on the tiling.
+// a row do not depend on the number of rows or on the tiling. Measured 2026-11-23 on the 1,024-step gate: true for
+// PASSROWS 24/32 at KS 128 and for KS 640; NOT true for KS 320 (different logits), so a new KS or schedule is
+// checked byte for byte against the served kernel before it is used.
 //
 // v1 knobs (all default to the v0 behaviour):
 //   gscales != 0: per-N16-block weight_scale_2, gscales[e * nblk + cb]. Fused gate|up packs the
