@@ -633,8 +633,18 @@ pub const Lanes = struct {
             b.tn[k] += 1;
             b.tlast = t1;
             b.trounds += 1;
-            if (b.trounds % 512 == 0) for (1..17) |n| if (b.tn[n] > 0)
+            // every 256 rounds, then the counters start over: each print covers only its own rounds
+            if (b.trounds % 256 == 0) for (1..17) |n| if (b.tn[n] > 0)
                 std.log.info("flash: rounds of {d} rows: {d}, verify {d:.2} ms (PLE gather {d:.2} ms, largest {d:.2}), between {d:.2} ms", .{ n, b.tn[n], b.tv[n] * 1e3 / @as(f64, @floatFromInt(b.tn[n])), b.tple[n] / @as(f64, @floatFromInt(b.tn[n])), b.tple_max[n], b.tg[n] * 1e3 / @as(f64, @floatFromInt(b.tn[n])) });
+            if (b.trounds % 256 == 0) if (r.pleProbe()) |pp| std.log.info("flash: PLE rows {d}, {d:.1}% fully in the page cache ({d} pages read from disk); gather calls <0.1/<0.5/<1/<2/<5/>=5 ms: {d}/{d}/{d}/{d}/{d}/{d}", .{ pp.rows, 100.0 * @as(f64, @floatFromInt(pp.hit)) / @as(f64, @floatFromInt(@max(pp.rows, 1))), pp.missed, pp.hist[0], pp.hist[1], pp.hist[2], pp.hist[3], pp.hist[4], pp.hist[5] });
+            if (b.trounds % 256 == 0) {
+                b.tv = @splat(0);
+                b.tg = @splat(0);
+                b.tn = @splat(0);
+                b.tple = @splat(0);
+                b.tple_max = @splat(0);
+                r.pleProbeReset();
+            }
         }
         b.tapped = windows.len;
         // structured greedy rows: their tokens among their grammars' on the device, all in one pass

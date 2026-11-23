@@ -105,6 +105,15 @@ pub const Ple = struct {
     gathers1: u64 = 0,
     ring: ?std.os.linux.IoUring = null,
     no_ring: bool = false,
+    // TF_FLASH_PLE_PROBE=1: before each read, whether its pages are in the page cache (mincore on a read-only map of
+    // the checkpoint file), and how long each gather call takes
+    probe: bool = false,
+    pmaps: [16]struct { fd: std.posix.fd_t, base: [*]u8, len: usize } = undefined,
+    npmaps: usize = 0,
+    probe_rows: u64 = 0, // rows looked up
+    probe_hit: u64 = 0, // both of a row's reads (codes, scales) served from the page cache
+    probe_pages_missed: u64 = 0, // pages a lookup found not resident
+    gather_hist: [6]u64 = @splat(0), // a gather call: < 0.1, < 0.5, < 1, < 2, < 5, >= 5 ms
 
     /// `want` is honoured unless the resident alloc fails, in which case the table is streamed and
     /// `mode` says so.
@@ -117,6 +126,7 @@ pub const Ple = struct {
             if (w.len != @as(u64, ref.shard_rows) * 80 or s.len != @as(u64, ref.shard_rows) * 10) return error.BadShard;
             p.shards[i] = .{ .fd = w.fd, .woff = w.off, .soff = s.off };
         }
+        if (std.c.getenv("TF_FLASH_PLE_PROBE") != null) p.initProbe();
 
         {
             // NVFP4 rows carry e2m1 codes and e4m3 group scales; the table's global scale multiplies every row.
@@ -271,10 +281,56 @@ pub const Ple = struct {
         p.last_h = h;
     }
 
+    fn initProbe(p: *Ple) void {
+        for (p.shards) |sh| {
+            var known = false;
+            for (p.pmaps[0..p.npmaps]) |m| known = known or m.fd == sh.fd;
+            if (known or p.npmaps == p.pmaps.len) continue;
+            const end = std.c.lseek(sh.fd, 0, std.c.SEEK.END);
+            if (end <= 0) continue;
+            const len: usize = @intCast(end);
+            const m = std.c.mmap(null, len, .{ .READ = true }, .{ .TYPE = .SHARED }, sh.fd, 0);
+            if (@intFromPtr(m) == std.math.maxInt(usize)) continue;
+            p.pmaps[p.npmaps] = .{ .fd = sh.fd, .base = @ptrCast(m), .len = len };
+            p.npmaps += 1;
+        }
+        p.probe = p.npmaps > 0;
+        std.log.info("PLE probe: {d} checkpoint files mapped for page-cache residency", .{p.npmaps});
+    }
+
+    /// Pages of [off, off + len) of `fd` not in the page cache now (mincore; 0 if the file is not mapped).
+    fn missing(p: *const Ple, fd: std.posix.fd_t, off: u64, len: usize) u64 {
+        for (p.pmaps[0..p.npmaps]) |m| {
+            if (m.fd != fd) continue;
+            const a = off & ~@as(u64, 4095);
+            const n: usize = @intCast((off + len - 1) / 4096 - a / 4096 + 1);
+            var vec: [4]u8 = @splat(0);
+            if (std.c.mincore(@ptrCast(@alignCast(m.base + a)), n * 4096, &vec) != 0) return 0;
+            var miss: u64 = 0;
+            for (vec[0..n]) |v| miss += @intFromBool(v & 1 == 0);
+            return miss;
+        }
+        return 0;
+    }
+
+    /// The probe's counts so far (rows, rows fully cached, pages missed, gather-call histogram).
+    pub fn probeStats(p: *const Ple) struct { rows: u64, hit: u64, missed: u64, hist: [6]u64 } {
+        return .{ .rows = p.probe_rows, .hit = p.probe_hit, .missed = p.probe_pages_missed, .hist = p.gather_hist };
+    }
+
     /// The host half of a streamed block (TP4, and its recorded decode step): the rows' 16 table rows a
     /// row pread into the pinned plane. No device work; appendBlock copies the plane up.
     pub fn gatherHost(p: *Ple, ids: []const [HEADS]usize, rows: usize) !void {
         if (p.mode != .stream) return error.PleNotStreamed;
+        if (p.probe) for (0..rows) |r| for (0..HEADS) |h| {
+            const row = ids[r][h];
+            const sh = p.shards[row / ref.shard_rows];
+            const lr = row % ref.shard_rows;
+            const m = p.missing(sh.fd, sh.woff + lr * 80, 80) + p.missing(sh.fd, sh.soff + lr * 10, 10);
+            p.probe_rows += 1;
+            p.probe_hit += @intFromBool(m == 0);
+            p.probe_pages_missed += m;
+        };
         const t0 = nowNs();
         const n = rows * HEADS;
         p.lookups += n;
@@ -337,6 +393,10 @@ pub const Ple = struct {
         const dt = nowNs() - t0;
         p.gather_ns += dt;
         p.gathers += 1;
+        if (p.probe) {
+            const ms = @as(f64, @floatFromInt(dt)) / 1e6;
+            p.gather_hist[if (ms < 0.1) 0 else if (ms < 0.5) 1 else if (ms < 1) 2 else if (ms < 2) 3 else if (ms < 5) 4 else 5] += 1;
+        }
         if (rows == 1) {
             p.gather1_ns += dt;
             p.gathers1 += 1;

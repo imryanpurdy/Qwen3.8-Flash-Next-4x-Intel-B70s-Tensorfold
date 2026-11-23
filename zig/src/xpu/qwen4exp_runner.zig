@@ -243,6 +243,24 @@ pub const Runner = struct {
         return p.gather_ns;
     }
 
+    /// TF_FLASH_PLE_PROBE's counts (null: no probe).
+    pub fn pleProbe(r: *const Runner) ?struct { rows: u64, hit: u64, missed: u64, hist: [6]u64 } {
+        const g4 = r.gen4 orelse return null;
+        const p = g4.ple orelse return null;
+        if (!p.probe) return null;
+        const s = p.probeStats();
+        return .{ .rows = s.rows, .hit = s.hit, .missed = s.missed, .hist = s.hist };
+    }
+
+    pub fn pleProbeReset(r: *Runner) void {
+        const g4 = r.gen4 orelse return;
+        const p = g4.ple orelse return;
+        p.probe_rows = 0;
+        p.probe_hit = 0;
+        p.probe_pages_missed = 0;
+        p.gather_hist = @splat(0);
+    }
+
     /// Every card drained (a spill's hand-off: the victim's last kernels are done).
     pub fn syncAll(r: *Runner) !void {
         if (r.gen4) |g4| for (0..4) |k| try g4.dev(k).sync();
