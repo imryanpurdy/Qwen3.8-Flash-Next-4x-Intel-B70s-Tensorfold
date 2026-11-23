@@ -177,6 +177,7 @@ pub const Gen4 = struct {
     split_gu: bool = false, // Q4_EXP_SPLIT: gate and up as two launches (the A/B for fn_expert_gemv1_gu)
     unfused_moe: bool = false, // Q4_MOE_UNFUSED: partial and fold as two kernels (the A/B)
     exp_ks: bool = true, // decode experts with K split (fn_expert_ks), the default since the CPU-reference gate
+    batched: bool = false, // bodyB is running a forwardMulti batch (one-row windows: decode rows)
 
     pub fn dev(g: *Gen4, r: usize) *dv.Dev {
         return &g.tp.devs[r];
@@ -830,7 +831,10 @@ fn moeCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
     const um = l1.viewOf(&tp.stores[r], li, 1);
     const dm_ = l1.viewOf(&tp.stores[r], li, 2);
     const ek = if (rows == 1) tp.kern1[r] else tp.kern[r];
-    if (rows == 1 and g.exp_ks) {
+    // decode rows (one alone, or a batch of streams' one-row windows) take the K split: fn_expert_ks keeps
+    // each (item, row) sum the same at any row count, so a stream's bits don't depend on its batch
+    const ks = g.exp_ks and (rows == 1 or g.batched);
+    if (ks) {
         // K split: gate and up in one launch, then down; 2 row blocks x 4 K slices a work-group
         const wgs_gu: u32 = @intCast((gm.n / 16 + 1) / 2);
         try d.launch(cd.kks, .{ .x = maxitems * 2 * wgs_gu }, .{
@@ -854,7 +858,7 @@ fn moeCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
     }
     const na: u32 = @intCast(plane * MOE);
     try d.launch(dr.swi16[r], .{ .x = (na + 127) / 128 }, .{ tp.gbuf[r], tp.ubuf[r], tp.actd[r], na });
-    if (rows == 1 and g.exp_ks) {
+    if (ks) {
         const wgs_d: u32 = @intCast((dm_.n / 16 + 1) / 2);
         try d.launch(cd.kks, .{ .x = maxitems * wgs_d }, .{
             tp.actd[r], @as(u32, @intCast(MOE)), tp.slotd[r], tp.items[r], tp.obd[r],
@@ -1068,6 +1072,8 @@ fn body(g: *Gen4, ids: []const i32, rows: usize, pos0: usize, want: usize) !void
 /// selected slot's stream from pos0.
 fn bodyB(g: *Gen4, ids: []const i32, rows: usize, pos0: usize, want: usize, batch: ?[]const Row) !void {
     _ = ids;
+    g.batched = batch != null;
+    defer g.batched = false;
     // embed: each card gathers the rows from the vocab quarter that holds them
     for (0..R) |r| {
         const d = g.dev(r);
