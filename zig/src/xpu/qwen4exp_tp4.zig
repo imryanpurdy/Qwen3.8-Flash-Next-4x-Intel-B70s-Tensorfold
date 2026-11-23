@@ -130,7 +130,7 @@ pub const Card = struct {
 
 /// Streams the engine holds at once (B rows of a batched decode step: the one-row kernel family keeps every
 /// row's sums at B <= 8, so a stream's output does not depend on how many share the step).
-pub const MAXS: usize = 8;
+pub const MAXS: usize = 16;
 
 /// Load the MTP head (the server's drafter switch; Q4_MTP=1 does the same for the harness), set before init.
 pub var mtp_on = false;
@@ -1529,7 +1529,7 @@ fn mtOf(g: *Gen4, r: usize, li: usize) *anyopaque {
     return dv.off(base, li * MAXS * 8 * 8);
 }
 
-const NBG: usize = 16;
+const NBG: usize = 32;
 
 /// A batched decode step recorded for one ordered set of slots: its own stream tables (they depend only on
 /// the slots), the ids and positions up from pinned words at the head, each card's logits rows down.
