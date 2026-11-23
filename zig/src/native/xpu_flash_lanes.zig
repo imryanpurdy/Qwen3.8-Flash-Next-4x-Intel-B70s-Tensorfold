@@ -77,8 +77,9 @@ pub const Lanes = struct {
     pub fn facts(b: *const Lanes) lanes.Model {
         const head = b.drafter != null;
         // the MTP head: verify windows of up to MTP_DRAFTS + 1 rows, each row's bits a one-row step's (gate A,
-        // Q4_WIN_GATE), a shared forward of at most 8 rows; without it one row a stream a round, no copy drafts
-        if (b.runner.hasHead()) return .{ .exact_width = xq.MTP_DRAFTS + 1, .copy_drafts = false, .plain_share = true, .mtp = true, .speculate = true, .speculate_early = false, .drafts = xq.MTP_DRAFTS, .mtp_step_ms = b.head_ms, .draft_streams = true, .window_costs = b.costs[0..b.timed], .hidden_rows = true, .streams_exact = true, .batch_rows = xq.MAX_SLOTS, .max_streams = b.slots, .lone_copies = false };
+        // Q4_WIN_GATE), a shared forward of at most 8 rows; drafts stop at 3 streams (2026-11-23, 4 x 64K: 104.8
+        // tok/s drafted vs 121.4 plain, rows cost near-linearly); without it one row a stream a round, no copy drafts
+        if (b.runner.hasHead()) return .{ .exact_width = xq.MTP_DRAFTS + 1, .copy_drafts = false, .plain_share = true, .mtp = true, .speculate = true, .speculate_early = false, .drafts = xq.MTP_DRAFTS, .mtp_step_ms = b.head_ms, .draft_streams = true, .plain_streams = 3, .window_costs = b.costs[0..b.timed], .hidden_rows = true, .streams_exact = true, .batch_rows = xq.MAX_SLOTS, .max_streams = b.slots, .lone_copies = false };
         return .{ .exact_width = 1, .copy_drafts = false, .plain_share = true, .mtp = head, .speculate = head, .speculate_early = false, .drafts = if (head) b.block - 1 else 0, .mtp_step_ms = if (head) draft_step_ms else 0, .draft_streams = head, .window_costs = b.costs[0..b.timed], .hidden_rows = true, .streams_exact = true, .batch_rows = 16, .max_streams = b.slots, .lone_copies = false };
     }
 

@@ -400,6 +400,17 @@ pub const Runner = struct {
         const h = g4.head orelse return error.NoHead;
         if (reqs.len == 0) return;
         if (reqs.len > MAX_SLOTS) return error.TooManyStreams;
+        // absorb-only rounds (a shared round past plain_streams) skip the head: its cache keeps a gap there, which
+        // only costs acceptance later (the trunk verifies every draft)
+        var wanted = false;
+        for (reqs) |q| wanted = wanted or q.depth > 0;
+        if (!wanted) {
+            for (reqs) |q| {
+                r.nheld[q.slot] = 0;
+                r.hpend[q.slot] = false;
+            }
+            return;
+        }
         r.store();
         var hr: [MAX_SLOTS]tp4.Row = undefined;
         var slots: [MAX_SLOTS]usize = undefined;
