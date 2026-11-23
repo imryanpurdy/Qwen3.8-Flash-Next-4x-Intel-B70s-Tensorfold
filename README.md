@@ -14,7 +14,10 @@ head, 128 of the 512 experts a card), MTP drafting, and one KV pool shared by al
 
 ## Hardware it was measured on
 
-4x Intel Arc Pro B70 (32 GB each, PCIe 4.0 x16), 32-core Threadripper, 128 GB RAM, the checkpoint on NVMe.
+4x Intel Arc Pro B70 (32 GB each, PCIe 4.0 x16), 32-core Threadripper, 128 GB RAM, the checkpoint on NVMe. The RAM
+matters: the engine keeps the model's 26.8 GiB per-layer embedding (PLE) table in pinned host memory (every token
+looks up 16 of its rows; read through the page cache instead, a single stream ran 99 tok/s, not 110-124), beside a
+32 GiB host prompt-cache tier and up to 40 GiB for spilled streams.
 Ubuntu 24.04.5, kernel 6.17.0-1010-intel, Intel compute runtime 26.31.39395.13, Level Zero loader 1.32.0.
 
 ## Start and stop
@@ -29,7 +32,7 @@ git clone --recursive <this repository> && cd <it>
 `--context`, `--host-cache-gib`, and `--prepare`: build and download only, no GPU use). Needs: `git`, `curl`, `python3`, `ocloc`, the `xe` driver, the Level Zero runtime,
 membership of the `render` group, `python3-venv`. From a fresh clone on this box: the engine build took ~4 minutes
 (Zig 0.17.0 and oneDNN's nGEN headers are fetched at pinned versions), the checkpoint download ~25 minutes at
-~65 MB/s (unauthenticated; set `HF_TOKEN` for Hugging Face's higher limits), then serving 62 s after `./start.sh`.
+~65 MB/s (unauthenticated; set `HF_TOKEN` for Hugging Face's higher limits), then serving ~90 s after `./start.sh` (about 30 s of it copying the PLE table into RAM).
 `--prepare` does the build and download while another engine still holds the cards. `start.sh` refuses to start
 while anything else has the cards open.
 
@@ -40,12 +43,13 @@ on the server. Greedy chats, thinking off, 256 tokens a reply.
 
 | Concurrent streams | Aggregate | Per stream | Each reply identical to the same request alone |
 | ---: | ---: | ---: | ---: |
-| 1 | 131.3 tok/s | 136.6 tok/s | 1/1 |
-| 4 | 168.2 tok/s | 44.4 tok/s | 4/4 |
-| 8 | 223.3 tok/s | 29.3 tok/s | 8/8 |
-| 16 | 321.8 tok/s | 21.5 tok/s | 16/16 |
+| 1 | 131.5 tok/s | 136.8 tok/s | 1/1 |
+| 4 | 168.1 tok/s | 44.4 tok/s | 4/4 |
+| 8 | 223.4 tok/s | 29.3 tok/s | 8/8 |
+| 16 | 322.3 tok/s | 21.5 tok/s | 16/16 |
 
-Single stream, 12 different chats one after another: 123.9 tok/s mean. MTP drafting runs up to 3 tokens
+Single stream, 12 different chats one after another: 123.9 tok/s mean greedy; 109.6 tok/s sampled at temperature 1.0
+(the server's default sampling), where fewer drafts are accepted. MTP drafting runs up to 3 tokens
 ahead for one or two streams (acceptance by depth 80% / 73% / 78%, measured on the same math one build earlier); from 3
 streams it decodes plain.
 

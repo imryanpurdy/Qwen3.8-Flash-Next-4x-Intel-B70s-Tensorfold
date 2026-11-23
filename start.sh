@@ -90,9 +90,9 @@ echo "  locked-memory limit: $ml"
 # measured with 16,473,800 KiB (Level Zero pins the host tiers itself); below that is untested
 [ "$ml" = unlimited ] || [ "$ml" -ge 16473800 ] || warn "ulimit -l is $ml KiB, below the 16,473,800 KiB the results were measured with"
 avail=$(awk '/^MemAvailable:/ { print $2 * 1024 }' /proc/meminfo)
-need=$(((HOST_CACHE + 20 + 5) * 1073741824))
+need=$(((27 + HOST_CACHE + 20 + 5) * 1073741824)) # the PLE table pinned (26.8 GiB), the host prompt-cache tier, a floor, one spill
 echo "  RAM available: $(gib "$avail") GiB"
-[ "$avail" -ge "$need" ] || die "$(gib "$avail") GiB of RAM available; --host-cache-gib $HOST_CACHE needs $(gib "$need") (cache + 20 GiB floor + one spilled stream); lower --host-cache-gib"
+[ "$avail" -ge "$need" ] || die "$(gib "$avail") GiB of RAM available; it needs $(gib "$need") (the 26.8 GiB PLE table pinned, --host-cache-gib $HOST_CACHE, a 20 GiB floor, one spilled stream); lower --host-cache-gib"
 
 # ---------------------------------------------------------------- 2. the engine
 echo "== engine"
