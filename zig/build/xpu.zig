@@ -594,8 +594,27 @@ fn q4Imports(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     c3p.setCwd(b.path("."));
     const dir3p = c3p.addOutputDirectoryArg(b.fmt("ocloc-fn_expert32-{s}", .{tag}));
     _ = files_x.addCopyFile(dir3p.path(b, "fn_expert32.bin"), "fn_expert32.bin");
+    // prompt-chunk variants (Q4_EXP_PV): rows a pass x activations staged a slice; KS divides 640 and 2560
+    const pvs = [_]struct { name: []const u8, defs: []const u8 }{
+        .{ .name = "fn_expert_p32k320", .defs = " -DPASSROWS=32 -DKS=320" },
+        .{ .name = "fn_expert_p32k640", .defs = " -DPASSROWS=32 -DKS=640" },
+        .{ .name = "fn_expert_p24k128", .defs = " -DPASSROWS=24" },
+        .{ .name = "fn_expert_p24k320", .defs = " -DPASSROWS=24 -DKS=320" },
+    };
+    for (pvs) |pv| {
+        const c = b.addSystemCommand(&.{ ocloc, "compile", "-file" });
+        c.addFileArg(b.path("zig/kernels/xpu/fn_expert.cl"));
+        c.addArgs(&.{ "-device", device, "-options", b.fmt("-cl-std=CL3.0 -cl-intel-256-GRF-per-thread{s}", .{pv.defs}), "-output_no_suffix", "-output", pv.name, "-out_dir" });
+        c.setCwd(b.path("."));
+        const dir = c.addOutputDirectoryArg(b.fmt("ocloc-{s}-{s}", .{ pv.name, tag }));
+        _ = files_x.addCopyFile(dir.path(b, b.fmt("{s}.bin", .{pv.name})), b.fmt("{s}.bin", .{pv.name}));
+    }
     m.addImport("fn_moe_kernels", b.createModule(.{ .root_source_file = files_x.add("xpu_fn_moe_kernels.zig",
         \\pub const expert8 align(8) = @embedFile("fn_expert8.bin").*;
         \\pub const expert32 align(8) = @embedFile("fn_expert32.bin").*;
+        \\pub const expert_p32k320 align(8) = @embedFile("fn_expert_p32k320.bin").*;
+        \\pub const expert_p32k640 align(8) = @embedFile("fn_expert_p32k640.bin").*;
+        \\pub const expert_p24k128 align(8) = @embedFile("fn_expert_p24k128.bin").*;
+        \\pub const expert_p24k320 align(8) = @embedFile("fn_expert_p24k320.bin").*;
     ), .target = target }));
 }

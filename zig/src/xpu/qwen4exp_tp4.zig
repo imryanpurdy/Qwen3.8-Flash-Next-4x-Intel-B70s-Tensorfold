@@ -764,7 +764,13 @@ fn initCard(g: *Gen4, r: usize) !void {
         .kxp = try d.kernel(try d.module(kb.expert8[0..]), "fn_expert_kxp", 128),
         .kswigu = try d.kernel(mh, "swiglu_gu", 256),
         .shgu_buf = try d.alloc(TMAX * 2 * SH_L * 4),
-        .kgemm32 = try d.kernel(try d.module(kb.expert32[0..]), "fn_expert_gemm", 128),
+        // Q4_EXP_PV=p32k320 / p32k640 / p24k128 / p24k320: a prompt-chunk variant (rows a pass, activations staged a
+        // slice); the arithmetic order of a row is the same in every one (fn_expert.cl's header)
+        .kgemm32 = blk: {
+            const pv: []const u8 = if (std.c.getenv("Q4_EXP_PV")) |v| std.mem.span(v) else "";
+            const img_pv: []const u8 = if (std.mem.eql(u8, pv, "p32k320")) kb.expert_p32k320[0..] else if (std.mem.eql(u8, pv, "p32k640")) kb.expert_p32k640[0..] else if (std.mem.eql(u8, pv, "p24k128")) kb.expert_p24k128[0..] else if (std.mem.eql(u8, pv, "p24k320")) kb.expert_p24k320[0..] else kb.expert32[0..];
+            break :blk try d.kernel(try d.module(img_pv), "fn_expert_gemm", 128);
+        },
         .a = try dv.hcAlloc(d, TMAX),
         .ga = try dv.gdnAlloc(d, TMAX),
         .aa = undefined,
