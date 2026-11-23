@@ -1535,6 +1535,10 @@ Q4_MXX_ALL(1, 16)
 Q4_MXX_ALL(2, 8)
 Q4_MXX_ALL(4, 8)
 Q4_MXX_ALL(8, 8)
+Q4_MXX_ALL(1, 32)
+Q4_MXX_ALL(2, 4)
+Q4_MXX_ALL(2, 16)
+Q4_MXX_ALL(2, 32)
 
 // gemm_w16_x{MT}k{KS}_{bf16,f16} = X[M][K] . W[N][K]^T with 16-bit weights (bf16 x bf16 or fp16 x fp16, the weights
 // as stored: HC, router, lm_head, PLE): gemm_mx_x's shape (a lane a column, KS sub-groups over K, SLM sum), the B
@@ -1586,6 +1590,10 @@ Q4_W16X_ALL(1, 4)
 Q4_W16X_ALL(1, 16)
 Q4_W16X_ALL(2, 8)
 Q4_W16X_ALL(4, 8)
+Q4_W16X_ALL(1, 32)
+Q4_W16X_ALL(2, 4)
+Q4_W16X_ALL(2, 16)
+Q4_W16X_ALL(2, 32)
 
 // ---- v3 HC decode readout (rows <= 8): down and inject in one XMX GEMM (gemm_w16_x over the stacked 324-row plane),
 // hc_act324 for the activation and gates, then hc_upmix_x: the up projection on the XMX with the gate and the
@@ -1612,37 +1620,52 @@ KERNEL(256) void hc_act324(global const float *Y, global ushort *ACT, global flo
 }
 
 #define KSU 2
+// rows <= 16: two A tiles of 8 over the same four B tiles
 __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(16 * KSU, 1, 1)))
 kernel void hc_upmix_x(global const ushort *ACT, global const ushort *W, global const ushort *NORMED, global ushort *MIXED,
                        global half *X16, int M) {
-  local float part[KSU][Q4_HC_S][8][16];
+  local float part[KSU][Q4_HC_S][16][16];
   const int lane = get_sub_group_local_id(), sg = get_sub_group_id();
   const int d = get_group_id(0) * 16 + lane;
   const int nb = Q4_HC_LOW / 32, per = (nb + KSU - 1) / KSU, b0 = sg * per, b1 = min(nb, b0 + per);
-  float8 acc[Q4_HC_S];
+  const int MT = M > 8 ? 2 : 1;
+  float8 acc[2][Q4_HC_S];
 #pragma unroll
-  for (int s = 0; s < Q4_HC_S; ++s) acc[s] = (float8)(0.0f);
+  for (int t = 0; t < 2; ++t)
+#pragma unroll
+    for (int s = 0; s < Q4_HC_S; ++s) acc[t][s] = (float8)(0.0f);
   for (int b = b0; b < b1; b++) {
     const int k0 = b * 32;
-    short8 a0, a1;
-#pragma unroll
-    for (int r = 0; r < 8; ++r) {
-      const bool live = r < M;
-      const long xo = (long)(live ? r : 0) * Q4_HC_LOW + k0 + lane;
-      a0[r] = live ? as_short(ACT[xo]) : (short)0;
-      a1[r] = live ? as_short(ACT[xo + 16]) : (short)0;
-    }
+    int8 wl[Q4_HC_S], wh[Q4_HC_S];
 #pragma unroll
     for (int s = 0; s < Q4_HC_S; ++s) {
       const uint16 w = vload16(0, (global const uint *)(W + (long)(s * Q4_HC_D + d) * Q4_HC_LOW + k0));
-      acc[s] = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, as_int8(w.lo), acc[s]);
-      acc[s] = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, as_int8(w.hi), acc[s]);
+      wl[s] = as_int8(w.lo);
+      wh[s] = as_int8(w.hi);
+    }
+    for (int t = 0; t < MT; ++t) {
+      short8 a0, a1;
+#pragma unroll
+      for (int r = 0; r < 8; ++r) {
+        const int m = t * 8 + r;
+        const bool live = m < M;
+        const long xo = (long)(live ? m : 0) * Q4_HC_LOW + k0 + lane;
+        a0[r] = live ? as_short(ACT[xo]) : (short)0;
+        a1[r] = live ? as_short(ACT[xo + 16]) : (short)0;
+      }
+#pragma unroll
+      for (int s = 0; s < Q4_HC_S; ++s) {
+        acc[t][s] = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, wl[s], acc[t][s]);
+        acc[t][s] = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, wh[s], acc[t][s]);
+      }
     }
   }
 #pragma unroll
-  for (int s = 0; s < Q4_HC_S; ++s)
+  for (int t = 0; t < 2; ++t)
 #pragma unroll
-    for (int r = 0; r < 8; ++r) part[sg][s][r][lane] = acc[s][r];
+    for (int s = 0; s < Q4_HC_S; ++s)
+#pragma unroll
+      for (int r = 0; r < 8; ++r) part[sg][s][t * 8 + r][lane] = acc[t][s][r];
   barrier(CLK_LOCAL_MEM_FENCE);
   if (sg != 0) return;
   for (int r = 0; r < M; ++r) {

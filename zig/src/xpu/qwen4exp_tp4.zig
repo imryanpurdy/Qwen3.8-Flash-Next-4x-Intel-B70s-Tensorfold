@@ -805,7 +805,7 @@ fn sendBuf(g: *Gen4, r: usize) *anyopaque {
 /// out[r] = the four slots in rank order (rounded once to bf16 when `round_bf`).
 /// Whether the writeback after an exchange sums the slots itself (hc_wb_pss4), so the exchange stops at the waits.
 fn sumInWriteback(g: *Gen4, rows: usize) bool {
-    return rows <= 8 and g.hdump == null and !g.xcheck and std.c.getenv("Q4_TP_SUMK") == null and std.c.getenv("Q4_WB_OLD") == null;
+    return rows <= 16 and g.hdump == null and !g.xcheck and std.c.getenv("Q4_TP_SUMK") == null and std.c.getenv("Q4_WB_OLD") == null;
 }
 
 /// The slots of the exchange round just run (exchange with out = null), for hcWritebackSum.

@@ -461,7 +461,7 @@ pub fn hcAlloc(d: *Dev, rows: usize) !HcA {
 
 /// The four streams as they stand: their rms partials and the normed rows (no injection).
 pub fn hcInit(d: *Dev, a: HcA, w: HcW, rows: usize) !void {
-    if (rows <= 8 and std.c.getenv("Q4_WB_OLD") == null) return wbSplit(d, a, w.norm, rows, 0);
+    if (rows <= 16 and std.c.getenv("Q4_WB_OLD") == null) return wbSplit(d, a, w.norm, rows, 0);
     try d.launch(d.k.hc_writeback_norm, .{ .x = @intCast(rows) }, .{
         a.h, a.h, a.pss, a.branch, a.inj, w.norm, a.normed, a.rinv, EPS, @as(i32, 0),
     });
@@ -477,14 +477,14 @@ pub fn hcReadout(d: *Dev, a: HcA, w: HcW, rows: usize, has_inj: bool) !void {
 
 /// Whether hcReadoutX writes the fp16 copy of mixed itself at this row count (the fused decode readout).
 pub fn hcWritesX16(rows: usize) bool {
-    return hc_fuse and rows <= 8 and std.c.getenv("Q4_HC_OLD") == null;
+    return hc_fuse and rows <= (if (xmx_on) @as(usize, 16) else 8) and std.c.getenv("Q4_HC_OLD") == null;
 }
 
 /// `x16` (nullable): with the fused decode readout (hcWritesX16), mixed's fp16 copy is written there too.
 pub fn hcReadoutX(d: *Dev, a: HcA, w: HcW, rows: usize, has_inj: bool, x16: ?*anyopaque) !void {
     // XMX on, decode rows: down + inject in one XMX GEMM over the stacked plane, the activation, then up and mix on
     // the XMX in one kernel (with mixed's fp16 copy when the fused readout owes it)
-    if (xmx_on and rows <= 8 and w.injp != null) {
+    if (xmx_on and rows <= 16 and w.injp != null) {
         try gemmBf16(d, a.normed, w.down, a.yd, rows, NDN, WIDE, 0, NDN);
         try d.launch(d.k.hc_act324, .{ .x = @intCast(rows) }, .{ a.yd, a.act, a.xs, a.inj, @as(i32, @intFromBool(has_inj)) });
         try d.launch(d.k.hc_upmix_x, .{ .x = @intCast(D / 16) }, .{ a.act, w.up, a.normed, a.mixed, if (hcWritesX16(rows)) x16 else null, @as(i32, @intCast(rows)) });
@@ -532,7 +532,7 @@ fn hcReadoutDense(d: *Dev, a: HcA, w: HcW, rows: usize, has_inj: bool) !void {
 
 /// The block's branch injected into the four streams, and the next group's normed rows.
 pub fn hcWriteback(d: *Dev, a: HcA, next: HcW, rows: usize) !void {
-    if (rows <= 8 and std.c.getenv("Q4_WB_OLD") == null) return wbSplit(d, a, next.norm, rows, 1);
+    if (rows <= 16 and std.c.getenv("Q4_WB_OLD") == null) return wbSplit(d, a, next.norm, rows, 1);
     try d.launch(d.k.hc_writeback_norm, .{ .x = @intCast(rows) }, .{
         a.h, a.h, a.pss, a.branch, a.inj, next.norm, a.normed, a.rinv, EPS, @as(i32, 1),
     });
@@ -667,14 +667,15 @@ const R16_COLS = [3]usize{ 8, 4, 2 };
 const R16F_COLS = [3]usize{ 2, 2, 1 };
 /// The XMX decode family (Q4_XMX=0: off): x1k4 for short K, x1k16 for 1-8 rows, x2k8 for 9-16, x4k8 for 17-32
 /// (xmxprobe 2026-11-23: faster than every GEMV at every row count up to 32 on the per-card shapes, card 0).
-const MXX_NAMES = [_][]const u8{ "x1k4", "x1k16", "x2k8", "x4k8" };
-const MXX_KS = [_]u32{ 4, 16, 8, 8 };
+const MXX_NAMES = [_][]const u8{ "x1k4", "x1k16", "x2k8", "x4k8", "x1k32", "x2k4", "x2k16", "x2k32" };
+const MXX_KS = [_]u32{ 4, 16, 8, 8, 32, 4, 16, 32 };
 pub var xmx_on = false; // the TP4 engine turns it on (initOpts); the single-card control keeps the GEMVs
 
 fn xmxPick(rows: usize, k: usize) ?usize {
     if (!xmx_on or k % 32 != 0) return null;
-    if (rows <= 8) return if (k < 1024) 0 else 1;
-    if (rows <= 16) return 2;
+    // K split by depth: 4 ways under 1,024, 16 to 8,191, 32 past (the HC readout's 10,240)
+    if (rows <= 8) return if (k < 1024) 0 else if (k < 8192) 1 else 4;
+    if (rows <= 16) return if (k < 1024) 5 else if (k < 8192) 6 else 7;
     if (rows <= 32) return 3;
     return null;
 }
