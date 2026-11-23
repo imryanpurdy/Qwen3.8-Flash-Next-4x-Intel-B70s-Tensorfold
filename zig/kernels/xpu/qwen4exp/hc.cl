@@ -1920,3 +1920,13 @@ KERNEL(16) void pair_combine(global const float2 *PB, int nw, global int *IDS, i
   }
   IDS[w] = id;
 }
+
+// swiglu_gu: the shared expert's gate|up stacked GEMM output (GU f32 [rows][2N]: gate N, then up N) to its bf16
+// activation [rows][N], fn_swiglu's expression.
+KERNEL(256) void swiglu_gu(global const float *GU, global ushort *ACT, int N, int total) {
+  const int i = get_global_id(0);
+  if (i >= total) return;
+  const int r = i / N, c = i % N;
+  const float gv = GU[(long)r * 2 * N + c], uv = GU[(long)r * 2 * N + N + c];
+  ACT[i] = f2bf((gv / (1.0f + exp(-gv))) * uv);
+}

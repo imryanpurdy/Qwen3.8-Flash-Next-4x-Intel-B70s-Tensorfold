@@ -84,6 +84,7 @@ const TLayer = struct {
     shg: dv.MxW,
     shu: dv.MxW,
     shd: dv.MxW,
+    shgu: ?dv.MxW = null, // shg and shu stacked: one GEMM a layer
 };
 
 pub const Card = struct {
@@ -108,6 +109,8 @@ pub const Card = struct {
     kks: ze.H, // fn_expert_ks: K split over 4 sub-groups (Q4_EXP_KS; reorders the K sum)
     kx1: ze.H, // fn_expert_kx1: XMX decode experts without the K split (the plain-expert setup)
     kxp: ze.H, // fn_expert_kxp: prompt-chunk experts, each tile decoded once for up to 32 rows
+    kswigu: ze.H, // swiglu_gu over the stacked shared gate|up output
+    shgu_buf: *anyopaque,
     kgemm32: ze.H, // fn_expert_gemm at 32-row passes (fn_expert32): prompt-chunk experts (Q4_EXP_P8=1: 8-row passes)
     a: dv.HcA,
     ga: dv.GdnA,
@@ -552,6 +555,7 @@ fn loadLayer(g: *Gen4, li: usize) !void {
             .gate = try d.upload(std.mem.sliceAsBytes(gate16)),
             .shg = try upRows(d, &.{.{ .m = &shg, .r0 = r * SH_L, .nr = SH_L }}),
             .shu = try upRows(d, &.{.{ .m = &shu, .r0 = r * SH_L, .nr = SH_L }}),
+            .shgu = try upRows(d, &.{ .{ .m = &shg, .r0 = r * SH_L, .nr = SH_L }, .{ .m = &shu, .r0 = r * SH_L, .nr = SH_L } }),
             .shd = try upCols(d, &shd, r * SH_L, SH_L),
         };
     }
@@ -677,6 +681,8 @@ fn initCard(g: *Gen4, r: usize) !void {
         .kks = try d.kernel(try d.module(kb.expert8[0..]), if (dv.xmx_on) "fn_expert_kx" else "fn_expert_ks", 128),
         .kx1 = try d.kernel(try d.module(kb.expert8[0..]), "fn_expert_kx1", 128),
         .kxp = try d.kernel(try d.module(kb.expert8[0..]), "fn_expert_kxp", 128),
+        .kswigu = try d.kernel(mh, "swiglu_gu", 256),
+        .shgu_buf = try d.alloc(TMAX * 2 * SH_L * 4),
         .kgemm32 = try d.kernel(try d.module(kb.expert32[0..]), "fn_expert_gemm", 128),
         .a = try dv.hcAlloc(d, TMAX),
         .ga = try dv.gdnAlloc(d, TMAX),
@@ -1097,10 +1103,16 @@ fn moeCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
     } else try l1.launchExpert(d, ek, &dm_, tp.actd[r], @intCast(MOE), tp.slotd[r], tp.items[r], tp.obd[r], tp.ey[r], tp.dlut[r], maxitems);
     const part = sendBuf(g, r);
     // the shared expert's slice: 160 gate/up rows, the matching 160 columns of down
-    try dv.gemmMx(d, cd.a.mixed, L.shg, cd.shg, rows, SH_L, HID, 0, SH_L, false);
-    try dv.gemmMx(d, cd.a.mixed, L.shu, cd.shu, rows, SH_L, HID, 0, SH_L, false);
     const ns: u32 = @intCast(rows * SH_L);
-    try d.launch(cd.kswi, .{ .x = (ns + 127) / 128 }, .{ cd.shg, cd.shu, cd.shact, ns });
+    if (L.shgu != null and std.c.getenv("Q4_SH_SPLIT") == null) {
+        // gate and up as one stacked GEMM (each column's sum as alone), the activation from the two halves
+        try dv.gemmMx(d, cd.a.mixed, L.shgu.?, cd.shgu_buf, rows, 2 * SH_L, HID, 0, 2 * SH_L, false);
+        try d.launch(cd.kswigu, .{ .x = (ns + 255) / 256 }, .{ cd.shgu_buf, cd.shact, @as(i32, SH_L), @as(i32, @intCast(ns)) });
+    } else {
+        try dv.gemmMx(d, cd.a.mixed, L.shg, cd.shg, rows, SH_L, HID, 0, SH_L, false);
+        try dv.gemmMx(d, cd.a.mixed, L.shu, cd.shu, rows, SH_L, HID, 0, SH_L, false);
+        try d.launch(cd.kswi, .{ .x = (ns + 127) / 128 }, .{ cd.shg, cd.shu, cd.shact, ns });
+    }
     try dv.gemmMx(d, cd.shact, L.shd, cd.shp, rows, HID, SH_L, 0, HID, false);
     // the experts' weighted sum with the gated shared slice folded in (fn_moe_partial_w then moe_fold, one pass)
     if (g.unfused_moe) {
