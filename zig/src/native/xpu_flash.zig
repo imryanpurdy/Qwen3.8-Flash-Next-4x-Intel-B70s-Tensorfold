@@ -117,6 +117,8 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     }
     const resident = if (std.c.getenv("TF_FLASH_PLE")) |v| std.mem.eql(u8, std.mem.span(v), "resident") else false;
     const slots: u32 = @intCast(@min(@max(o.lanes, 1), fq.MAX_SLOTS));
+    // the MTP head drafts unless --no-drafts (or TF_FLASH_MTP=0); its drafts never change a token (the trunk verifies)
+    fq.mtp = o.drafts and if (std.c.getenv("TF_FLASH_MTP")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
     const runner = fq.Runner.initFlashSlots(o.dir, context, 4, !resident, slots) catch |err| {
         problem.* = try std.fmt.allocPrint(a, "the XPU engine could not load {s}: {s}", .{ o.dir, @errorName(err) });
         return null;
@@ -143,12 +145,16 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     h.cache = null;
     h.back = .{ .gpa = gpa, .runner = runner, .drafter = null, .pick = pickCtx, .pick_ctx = gpa_box, .slots = slots };
     h.back.ledger = @import("xpu_qwen27").snap_host.Ledger.init(host_budget);
+    if (runner.hasHead()) {
+        try h.back.measure(); // the depth rule prices drafts against the windows' and the head's measured ms
+        std.log.info("flash-next-xpu: MTP head, a pass {d:.2} ms; windows 1-{d} rows {d:.1}-{d:.1} ms", .{ h.back.head_ms, h.back.timed, h.back.costs[0].ms, h.back.costs[h.back.timed - 1].ms });
+    }
     h.cfg = try lanes.Config.init(gpa, h.back.facts(), 16, 15);
     errdefer h.cfg.deinit(gpa);
     h.wall = .{ .io = io };
     h.core = lanes.Engine.init(gpa, &h.cfg, h.back.backend(), h.wall.clock());
     errdefer h.core.deinit();
-    h.host = api.LaneHost.init(gpa, io, &h.core, .{ .name = "flash-next-xpu", .draft_sources = .{ .drafter = null }, .lanes = slots, .context_window = context, .prefill_step = 0, .structures = true });
+    h.host = api.LaneHost.init(gpa, io, &h.core, .{ .name = "flash-next-xpu", .draft_sources = .{ .drafter = null, .mtp = runner.hasHead() }, .lanes = slots, .context_window = context, .prefill_step = 0, .structures = true });
     if (budget > 0) {
         h.cache = api.prompt_cache.Store.init(gpa, .{ .ptr = h, .vtable = &.{ .bytes = Snaps.bytes, .save = Snaps.save, .restore = Snaps.restore, .drop = Snaps.drop } }, .{ .planned = true, .grid = 64 }, budget);
         h.host.cache = &h.cache.?;

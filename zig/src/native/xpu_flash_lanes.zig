@@ -1,4 +1,5 @@
-//! Qwen3.8-Flash-Next on the lane host: native/xpu_lanes.zig over the Flash runner (xpu_flash), one slot, no drafter.
+//! Qwen3.8-Flash-Next on the lane host: native/xpu_lanes.zig over the Flash runner (xpu_flash), its MTP head drafting
+//! into verify windows when loaded (notes/flash-mtp-design.md).
 const std = @import("std");
 const api = @import("engine_api");
 const lanes = @import("lanes");
@@ -51,6 +52,7 @@ pub const Lanes = struct {
     next_kept: u32 = 0,
     closing: bool = false, // the lane host is closing: offer() frees instead of demoting
     timed: usize = 0,
+    head_ms: f64 = 1.5, // one chained MTP head pass (timed by measure())
 
     pub const max_slots = xq.MAX_SLOTS;
     pub const tap_row = TAP_ROW;
@@ -74,7 +76,9 @@ pub const Lanes = struct {
     /// What the round loop reads: chains of up to 16 rows, all streams' windows in one shared forward, DFlash2 drafts
     pub fn facts(b: *const Lanes) lanes.Model {
         const head = b.drafter != null;
-        // one row a stream a round until the engine verifies wider windows (MTP): no copy drafts, width 1
+        // the MTP head: verify windows of up to MTP_DRAFTS + 1 rows, each row's bits a one-row step's (gate A,
+        // Q4_WIN_GATE), a shared forward of at most 8 rows; without it one row a stream a round, no copy drafts
+        if (b.runner.hasHead()) return .{ .exact_width = xq.MTP_DRAFTS + 1, .copy_drafts = false, .plain_share = true, .mtp = true, .speculate = true, .speculate_early = false, .drafts = xq.MTP_DRAFTS, .mtp_step_ms = b.head_ms, .draft_streams = true, .window_costs = b.costs[0..b.timed], .hidden_rows = true, .streams_exact = true, .batch_rows = xq.MAX_SLOTS, .max_streams = b.slots, .lone_copies = false };
         return .{ .exact_width = 1, .copy_drafts = false, .plain_share = true, .mtp = head, .speculate = head, .speculate_early = false, .drafts = if (head) b.block - 1 else 0, .mtp_step_ms = if (head) draft_step_ms else 0, .draft_streams = head, .window_costs = b.costs[0..b.timed], .hidden_rows = true, .streams_exact = true, .batch_rows = 16, .max_streams = b.slots, .lone_copies = false };
     }
 
@@ -97,13 +101,24 @@ pub const Lanes = struct {
                 return xq.now() - t0;
             }
         }.f;
-        for (0..3) |_| _ = try time(r, slot, ids[0..16], &one); // the widest first, while the clocks ramp up
-        for (&b.costs, 1..) |*c, w| {
+        const widest: usize = if (r.hasHead()) xq.MAX_SLOTS else b.costs.len;
+        for (0..3) |_| _ = try time(r, slot, ids[0..widest], &one); // the widest first, while the clocks ramp up
+        for (b.costs[0..widest], 1..) |*c, w| {
             var best: f64 = 1e9;
             for (0..3) |_| best = @min(best, try time(r, slot, ids[0..w], &one));
             c.* = .{ .width = @intCast(w), .ms = best * 1e3 };
         }
-        b.timed = b.costs.len;
+        b.timed = widest;
+        if (r.hasHead()) {
+            // a chained head pass: the prompt's last row drafted one deep, its best of three
+            var best: f64 = 1e9;
+            for (0..3) |_| {
+                const t0 = xq.now();
+                try r.drafts(&.{.{ .slot = slot, .kept = null, .follow = &.{}, .first = 0, .start = 0, .depth = 1 }});
+                best = @min(best, xq.now() - t0);
+            }
+            b.head_ms = best * 1e3;
+        }
         b.tapped = 0;
         b.tail = null;
         try r.reset();
@@ -477,13 +492,16 @@ pub const Lanes = struct {
         var wins: [16]xq.Runner.Win = undefined;
         var total: usize = 0;
         for (windows, 0..) |w, i| {
-            if (w.held > 0) return error.HeldDrafts;
             const rows = w.rows();
             if (total + rows > 16) return error.WindowTooWide;
+            const slot = b.slotOf(w.stream) orelse return error.UnknownStream;
             const ids = b.ids[total..][0..rows];
             ids[0] = w.pending;
-            @memcpy(ids[1..], w.tokens);
-            wins[i] = .{ .slot = b.slotOf(w.stream) orelse return error.UnknownStream, .ids = ids, .parents = w.parents };
+            // the head's held drafts first (drafts()), then any the host knows
+            if (w.held > b.runner.nheld[slot]) return error.HeldDrafts;
+            @memcpy(ids[1..][0..w.held], b.runner.held[slot][0..w.held]);
+            @memcpy(ids[1 + w.held ..], w.tokens);
+            wins[i] = .{ .slot = slot, .ids = ids, .parents = w.parents };
             b.wslots[i] = wins[i].slot;
             b.wfirst[i] = @intCast(total);
             b.widths[i] = @intCast(rows);
@@ -534,7 +552,8 @@ pub const Lanes = struct {
                 o.sampled[j] = if (w.stream.sampling) |sp| try b.pick(b.pick_ctx, logits.?, w.positions[j], sp) else r.block[row];
                 row += 1;
             }
-            @memcpy(o.drafts, w.tokens);
+            const n = b.widths[i] - 1; // the drafts the forward verified: held, then host tokens
+            @memcpy(o.drafts[0..n], b.ids[b.wfirst[i] + 1 ..][0..n]);
         }
         b.count = windows.len;
     }
@@ -548,9 +567,29 @@ pub const Lanes = struct {
         try b.keepRows(paths);
     }
 
-    /// No drafts of its own: an attached drafter drafts through lanes.drafted.Drafted in front of this backend.
-    fn draftFn(_: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
-        for (requests) |q| if (q.depth > 0) return error.DraftNotAttached;
+    /// The MTP head: every request's kept rows (or its prompt's last row) absorbed in one pass, then each holds its
+    /// drafts for the next round. Without the head: an attached drafter drafts through lanes.drafted.Drafted.
+    fn draftFn(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
+        const b = self(ptr);
+        if (!b.runner.hasHead()) {
+            for (requests) |q| if (q.depth > 0) return error.DraftNotAttached;
+            return;
+        }
+        try b.settle();
+        var reqs: [xq.MAX_SLOTS]xq.Runner.DraftReq = undefined;
+        if (requests.len > reqs.len) return error.TooManyStreams;
+        for (requests, 0..) |q, i| {
+            if (q.lanes != null) return error.TreesNotBuilt;
+            const slot = b.slotOf(q.stream) orelse return error.UnknownStream;
+            var kept: ?u32 = null;
+            var first: u32 = 0;
+            if (q.rows) |rows| {
+                for (rows, 0..) |row, j| if (row != j) return error.TreesNotBuilt;
+                kept = @intCast(rows.len);
+            } else first = try b.value(q.first orelse return error.NoFirstToken);
+            reqs[i] = .{ .slot = slot, .kept = kept, .follow = q.follow, .first = first, .start = q.start, .depth = q.depth };
+        }
+        try b.runner.drafts(reqs[0..requests.len]);
     }
 
     fn releaseFn(ptr: *anyopaque, s: *lanes.Stream) void {

@@ -131,6 +131,9 @@ pub const Card = struct {
 /// row's sums at B <= 8, so a stream's output does not depend on how many share the step).
 pub const MAXS: usize = 8;
 
+/// Load the MTP head (the server's drafter switch; Q4_MTP=1 does the same for the harness), set before init.
+pub var mtp_on = false;
+
 /// One stream's state on one card; Card's s0..mt and qsa.ikc/pooled are views of the selected slot's.
 /// One stream's rows of a batched forward: `width` consecutive rows from batch row `first` (width > 1: a verify
 /// window, its stream's GDN state, conv and PLE windows untouched until keepWindows), the PLE history before them.
@@ -240,7 +243,7 @@ pub const Gen4 = struct {
             try loadLayer(g, li);
             if ((li + 1) % 8 == 0) std.debug.print("  {d} layers, {d:.1} s\n", .{ li + 1, @as(f64, @floatFromInt(l1.nowNs() - t0)) / 1e9 });
         }
-        g.mtp = g.mtp or std.c.getenv("Q4_MTP") != null;
+        g.mtp = mtp_on or std.c.getenv("Q4_MTP") != null;
         if (g.mtp) {
             try loadHead(g);
             std.debug.print("tp4: MTP head resident, {d:.1} s\n", .{@as(f64, @floatFromInt(l1.nowNs() - t0)) / 1e9});
@@ -1779,6 +1782,7 @@ const Head = struct {
     lmx: [R]*anyopaque = undefined, // [MAXS][D] bf16: the scored rows' mixed
     lo: [R]*anyopaque = undefined, // [MAXS][VOCAB_PER] f32
     hlast: [MAXS][R]*anyopaque = undefined, // a slot's last prompt row's trunk streams
+    vh: [R]*anyopaque = undefined, // [MAXS][WIDE] bf16: the last verify's rows' trunk streams (the kept rows' absorb)
 };
 
 const HeadCaches = struct { kc: *anyopaque, vc: *anyopaque, mt: *anyopaque, ikc: *anyopaque, pooled: *anyopaque };
@@ -1891,6 +1895,7 @@ fn loadHead(g: *Gen4) !void {
         h.hout[r] = try d.alloc(MAXS * WIDE * 2);
         h.lmx[r] = try d.alloc(MAXS * D * 2);
         h.lo[r] = try d.alloc(MAXS * VOCAB_PER * 4);
+        h.vh[r] = try d.alloc(MAXS * WIDE * 2);
         for (0..MAXS) |sl| h.hlast[sl][r] = try d.alloc(WIDE * 2);
         h.exp[r][0] = try packHeadMat(d, c, "gate_proj", MOE, HID, r);
         h.exp[r][1] = try packHeadMat(d, c, "up_proj", MOE, HID, r);
@@ -1924,6 +1929,30 @@ fn headEntry(g: *Gen4, r: usize, n: usize) !void {
     try dv.gemmMx(d, h.xh[r], h.fc_h[r], h.ph[r], 4 * n, D, D, 1, D, false);
     try d.launch(h.kadd[r], .{ .x = @intCast((n * WIDE + 255) / 256) }, .{ h.be[r], h.ph[r], cd.a.h, @as(i32, @intCast(n * WIDE)) });
     try dv.hcInit(d, cd.a, g.layers[HL][r].dA, n);
+}
+
+/// After a prompt chunk of the selected slot `sl` (its trunk rows' streams in a.h): the head's rows for it, the
+/// slot's pending row first when `pend` (the previous chunk's last row, waiting for this chunk's first token),
+/// then every chunk row but the last, which becomes the pending row (hlast) for the next chunk or the first draw.
+pub fn headPromptChunk(g: *Gen4, sl: usize, ids: []const i32, p0: usize, pend: bool) !void {
+    const h = g.head orelse return;
+    const n = ids.len;
+    if (n == 0) return;
+    const o: usize = @intFromBool(pend);
+    for (0..R) |r| {
+        const d = g.dev(r);
+        if (pend) try devCopy(d, h.hin[r], h.hlast[sl][r], WIDE * 2);
+        if (n > 1) try devCopy(d, dv.off(h.hin[r], o * WIDE * 2), g.cd[r].a.h, (n - 1) * WIDE * 2);
+        try devCopy(d, h.hlast[sl][r], dv.off(g.cd[r].a.h, (n - 1) * WIDE * 2), WIDE * 2);
+    }
+    const toks = ids[1 - o ..];
+    if (toks.len > 0) try headPrefill(g, toks, p0 - o) else for (0..R) |r| try g.dev(r).sync();
+}
+
+/// The last verify's rows' trunk streams kept for the head (`rows` rows of a.h), before anything overwrites a.h.
+pub fn keepVerifyStreams(g: *Gen4, rows: usize) !void {
+    const h = g.head orelse return;
+    for (0..R) |r| try devCopy(g.dev(r), h.vh[r], g.cd[r].a.h, rows * WIDE * 2);
 }
 
 /// A prompt chunk's head rows for the selected slot: rows [pos0, pos0 + toks.len), each row's streams already in hin
@@ -2183,7 +2212,7 @@ fn chain(g: *Gen4, hr: []const Row, k: usize, drafts: *[MAXS][8]u32) !void {
 }
 
 /// The head over `hr` (each slot's absorbed rows, a window a slot in `slots` order), then the chain to k drafts.
-fn chainFrom(g: *Gen4, hr: []const Row, k: usize, drafts: *[MAXS][8]u32, slots: []const usize) !void {
+pub fn chainFrom(g: *Gen4, hr: []const Row, k: usize, drafts: *[MAXS][8]u32, slots: []const usize) !void {
     const h = g.head.?;
     var d1: [MAXS]u32 = undefined;
     try headDecode(g, hr, &d1);

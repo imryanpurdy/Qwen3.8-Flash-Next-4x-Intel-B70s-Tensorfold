@@ -14,6 +14,10 @@ const tp4 = @import("qwen4exp_tp4.zig");
 /// The serving engine: TP4 (qwen4exp_tp4: dense layers and attention split across the cards, the decode
 /// step replayed from a recorded list) unless a caller sets this before init (the single-card-dense path).
 pub var engine_tp4 = true;
+/// The MTP head (TP4): loaded at init when set (the server's drafter; --no-drafts or TF_FLASH_MTP=0 leave it out).
+pub var mtp = false;
+/// The head's drafts a round at most (verify windows of up to MTP_DRAFTS + 1 rows).
+pub const MTP_DRAFTS: u32 = 3;
 
 
 pub const MAX_SLOTS = tp4.MAXS; // streams held at once (TP4; --parallel picks up to this many)
@@ -117,6 +121,13 @@ pub const Runner = struct {
     logit_rows: []f32, // [16][VOCAB]: the last forward's wanted rows
     nlog: usize = 0,
     ids32: [l1.TMAX]i32 = @splat(0),
+    // MTP: each slot's held drafts, and whether its last trunk row waits (the head's hlast) for its next token
+    held: [MAX_SLOTS][8]u32 = undefined,
+    nheld: [MAX_SLOTS]u32 = @splat(0),
+    hpend: [MAX_SLOTS]bool = @splat(false),
+    vwins: [16]struct { slot: u32, first: u32, width: u32 } = undefined, // the last verify's windows
+    nvwins: usize = 0,
+    vwide: bool = false, // the last verify had a window wider than one row: keepPaths moves the positions
     // TF_FLASH_TIMING (diagnostic): one-row forwards' time inside the engine, logged every 256
     t_ns: i64 = 0,
     t_n: u64 = 0,
@@ -165,6 +176,7 @@ pub const Runner = struct {
         errdefer gpa.destroy(c);
         c.* = try ck.Ck.open(std.heap.page_allocator, dir); // the engine frees the reader's buffers with page_allocator
         if (engine_tp4) {
+            tp4.mtp_on = mtp;
             const g4 = try tp4.Gen4.initOpts(c, true, slots);
             const r = try gpa.create(Runner);
             r.* = .{
@@ -242,13 +254,15 @@ pub const Runner = struct {
 
     pub fn reset(r: *Runner) !void {
         try r.resetEngine();
+        r.hpend[r.slot] = false;
+        r.nheld[r.slot] = 0;
         r.pos = 0;
         r.last = 0;
         r.nlog = 0;
         r.store();
     }
 
-    fn run(r: *Runner, ids: []const u32, want: usize) !void {
+    fn run(r: *Runner, ids: []const u32, want: usize, chunk: bool) !void {
         if (r.pos + ids.len > r.context) return error.ContextFull;
         const t0 = l1.nowNs();
         defer if (r.timing and ids.len == 1) {
@@ -259,6 +273,11 @@ pub const Runner = struct {
         for (ids, 0..) |t, i| r.ids32[i] = @intCast(t);
         if (r.gen4) |g4| {
             try tp4.forwardRows(g4, r.ids32[0..ids.len], ids.len, r.pos, want, r.logit_rows);
+            if (g4.head != null and chunk) {
+                // a prompt chunk: the head's rows for it (one-row steps are the lane rounds', absorbed by drafts())
+                try tp4.headPromptChunk(g4, r.slot, r.ids32[0..ids.len], r.pos, r.hpend[r.slot]);
+                r.hpend[r.slot] = true;
+            }
         } else try l1.forwardRows(r.gen orelse return error.NotLoaded, r.ids32[0..ids.len], ids.len, r.pos, want, r.logit_rows);
         r.nlog = want;
         r.pos += @intCast(ids.len);
@@ -270,7 +289,7 @@ pub const Runner = struct {
         while (at < ids.len) {
             const end = chunkEnd(at, ids.len);
             const want: usize = if (last and end == ids.len) 1 else 0;
-            try r.run(ids[at..end], want);
+            try r.run(ids[at..end], want, true);
             if (want == 1) r.last = l1.argmaxRow(r.logit_rows, 0, VOCAB);
             at = end;
         }
@@ -279,47 +298,148 @@ pub const Runner = struct {
 
     /// One decode row: `token` at the slot's position.
     pub fn step(r: *Runner, token: u32) !void {
-        try r.run(&.{token}, 1);
+        try r.run(&.{token}, 1, false);
         r.last = l1.argmaxRow(r.logit_rows, 0, VOCAB);
         r.store();
     }
 
-    /// The lane round's windows: one slot, one row (no drafts), so the row is kept as it runs.
-    /// The lane round's windows: one row a stream. One stream: its recorded step. Several: one batched
-    /// forward (tp4.forwardMulti), row i's logits at row i.
+    pub fn hasHead(r: *const Runner) bool {
+        const g4 = r.gen4 orelse return false;
+        return g4.head != null;
+    }
+
+    fn posOf(r: *const Runner, slot: u32) u32 {
+        return if (slot == r.slot) r.pos else r.seqs[slot].pos;
+    }
+
+    /// The lane round's windows: each a slot's pending token, then its drafts. One stream of one row: its recorded
+    /// step. Otherwise one batched forward (tp4.forwardMulti, a slot's rows a verify window), row i's logits at row
+    /// i. One-row windows are kept as they run; with a wider window the positions move in keepPaths.
     pub fn verifyMulti(r: *Runner, wins: []const Win) !void {
-        for (wins) |w| if (w.ids.len != 1) return error.FlashOneRowWindows;
-        if (wins.len == 1) {
+        var total: usize = 0;
+        var wide = false;
+        for (wins) |w| {
+            if (w.parents) |pa| for (pa, 0..) |x, j| if (x != @as(i32, @intCast(j)) - 1) return error.TreesNotBuilt;
+            total += w.ids.len;
+            wide = wide or w.ids.len > 1;
+        }
+        if (wins.len == 0 or wins.len > MAX_SLOTS or total > MAX_SLOTS) return error.WindowTooWide;
+        r.nvwins = 0;
+        r.vwide = false;
+        if (!wide and wins.len == 1) {
             try r.select(wins[0].slot);
             try r.step(wins[0].ids[0]);
             r.block[0] = r.last;
+            r.vwins[0] = .{ .slot = wins[0].slot, .first = 0, .width = 1 };
+            r.nvwins = 1;
+            if (r.gen4) |g4| try tp4.keepVerifyStreams(g4, 1);
             return;
         }
         const g4 = r.gen4 orelse return error.FlashOneRowWindows;
         r.store();
         var rows: [MAX_SLOTS]tp4.Row = undefined;
-        if (wins.len > MAX_SLOTS) return error.FlashOneRowWindows;
+        var t: usize = 0;
         for (wins, 0..) |w, i| {
             if (w.slot >= r.nslots) return error.BadSlot;
             const p = r.seqs[w.slot].pos;
-            if (p + 1 > r.context) return error.ContextFull;
-            rows[i] = .{ .slot = w.slot, .id = @intCast(w.ids[0]), .pos = p };
+            if (p + w.ids.len > r.context) return error.ContextFull;
+            for (w.ids, 0..) |id, j| rows[t + j] = .{ .slot = w.slot, .id = @intCast(id), .pos = p + j };
+            r.vwins[i] = .{ .slot = w.slot, .first = @intCast(t), .width = @intCast(w.ids.len) };
+            t += w.ids.len;
         }
-        try tp4.forwardMulti(g4, rows[0..wins.len], r.logit_rows[0 .. wins.len * VOCAB]);
-        r.nlog = wins.len;
+        r.nvwins = wins.len;
+        try tp4.forwardMulti(g4, rows[0..total], r.logit_rows[0 .. total * VOCAB]);
+        try tp4.keepVerifyStreams(g4, total);
+        r.nlog = total;
+        for (0..total) |i| r.block[i] = l1.argmaxRow(r.logit_rows, i, VOCAB);
+        if (wide) {
+            r.vwide = true;
+            return;
+        }
         for (wins, 0..) |w, i| {
             r.seqs[w.slot].pos += 1;
-            r.seqs[w.slot].last = l1.argmaxRow(r.logit_rows, i, VOCAB);
-            r.block[i] = r.seqs[w.slot].last;
+            r.seqs[w.slot].last = r.block[i];
         }
         r.pos = r.seqs[r.slot].pos;
         r.last = r.seqs[r.slot].last;
     }
 
-    /// A 1-row window keeps its row (verify already advanced the slot).
+    /// Window i keeps its first paths[i].len rows (a prefix: chains, no trees). One-row windows were kept as they ran.
     pub fn keepPaths(r: *Runner, paths: []const []const u32) !void {
-        for (paths) |p| if (p.len != 1) return error.FlashOneRowWindows;
-        _ = r;
+        if (!r.vwide) {
+            for (paths) |p| if (p.len != 1) return error.FlashOneRowWindows;
+            return;
+        }
+        if (paths.len != r.nvwins) return error.BadKeep;
+        const g4 = r.gen4 orelse return error.BadKeep;
+        var keep: [16]usize = undefined;
+        for (paths, 0..) |p, i| {
+            if (p.len == 0 or p.len > r.vwins[i].width) return error.BadKeep;
+            for (p, 0..) |row, j| if (row != j) return error.TreesNotBuilt;
+            keep[i] = p.len;
+        }
+        try tp4.keepWindows(g4, keep[0..paths.len]);
+        for (paths, 0..) |p, i| {
+            const w = r.vwins[i];
+            r.seqs[w.slot].pos += @intCast(p.len);
+            r.seqs[w.slot].last = r.block[w.first + p.len - 1];
+        }
+        r.vwide = false;
+        r.pos = r.seqs[r.slot].pos;
+        r.last = r.seqs[r.slot].last;
+    }
+
+    /// One stream's draft request: its kept rows of the last verify (`kept`, their next tokens in `follow`) or, with
+    /// kept null, its prompt's last row with the first drawn token `first`; then `depth` drafts held for it.
+    pub const DraftReq = struct { slot: u32, kept: ?u32, follow: []const u32, first: u32 = 0, start: u64, depth: u32 };
+
+    /// The head absorbs every request's rows in one pass and chains to the deepest request's depth; each slot holds
+    /// its first `depth` drafts (held[slot]) for its next verify window.
+    pub fn drafts(r: *Runner, reqs: []const DraftReq) !void {
+        const g4 = r.gen4 orelse return error.NoHead;
+        const h = g4.head orelse return error.NoHead;
+        if (reqs.len == 0) return;
+        if (reqs.len > MAX_SLOTS) return error.TooManyStreams;
+        r.store();
+        var hr: [MAX_SLOTS]tp4.Row = undefined;
+        var slots: [MAX_SLOTS]usize = undefined;
+        var n: usize = 0;
+        var depth: u32 = 1;
+        for (reqs, 0..) |q, qi| {
+            if (q.slot >= r.nslots) return error.BadSlot;
+            slots[qi] = q.slot;
+            depth = @max(depth, @min(q.depth, MTP_DRAFTS));
+            if (q.kept) |j| {
+                var vw: ?usize = null;
+                for (r.vwins[0..r.nvwins], 0..) |w, i| if (w.slot == q.slot) {
+                    vw = i;
+                };
+                const w = r.vwins[vw orelse return error.NoVerifyRows];
+                if (j == 0 or j > w.width or q.follow.len < j or n + j > MAX_SLOTS) return error.BadDraft;
+                var src: [4]*anyopaque = undefined;
+                for (0..4) |k| src[k] = dv.off(h.vh[k], @as(usize, w.first) * l1.WIDE * 2);
+                try tp4.headIn(g4, n, src, j);
+                for (0..j) |i| hr[n + i] = .{ .slot = q.slot, .id = @intCast(q.follow[i]), .pos = @intCast(q.start + i) };
+                n += j;
+            } else {
+                if (n + 1 > MAX_SLOTS) return error.BadDraft;
+                const at = r.posOf(q.slot);
+                if (at == 0) return error.NoPrompt;
+                var src: [4]*anyopaque = undefined;
+                for (0..4) |k| src[k] = h.hlast[q.slot][k];
+                try tp4.headIn(g4, n, src, 1);
+                hr[n] = .{ .slot = q.slot, .id = @intCast(q.first), .pos = at - 1 };
+                n += 1;
+            }
+            r.hpend[q.slot] = false;
+        }
+        var out: [MAX_SLOTS][8]u32 = undefined;
+        try tp4.chainFrom(g4, hr[0..n], depth, &out, slots[0..reqs.len]);
+        for (reqs) |q| {
+            const k = @min(q.depth, MTP_DRAFTS);
+            @memcpy(r.held[q.slot][0..k], out[q.slot][0..k]);
+            r.nheld[q.slot] = k;
+        }
     }
 
     pub fn logits(r: *Runner) ![]f32 {
