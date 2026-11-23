@@ -98,6 +98,7 @@ pub const Pool = struct {
     thread: ?std.Thread = null,
     maps: u64 = 0,
     map_ns: u64 = 0,
+    delay_ns: u64 = 0, // TF_FLASH_SPILL_DELAY_MS (tests only): a held working state, so cancels land inside it
     gpa: std.mem.Allocator,
 
     pub fn init(gpa: std.mem.Allocator, devs: [R]*dv.Dev, ctx: usize, nslots: usize, nlayers: usize) !Pool {
@@ -213,6 +214,10 @@ pub const Pool = struct {
     // ------------------------------------------------------------------ the mapper thread
 
     pub fn startMapper(p: *Pool) !void {
+        if (std.c.getenv("TF_FLASH_SPILL_DELAY_MS")) |v| {
+            p.delay_ns = (std.fmt.parseInt(u64, std.mem.span(v), 10) catch 0) * std.time.ns_per_ms;
+            std.log.warn("kv pool: TF_FLASH_SPILL_DELAY_MS: every spill and resume holds its working state {d} ms (tests only)", .{p.delay_ns / std.time.ns_per_ms});
+        }
         for (0..R) |r| p.lists[r] = try p.devs[r].g.immediate(1, 0); // the copy engine: fills beside the rounds
         p.thread = try std.Thread.spawn(.{}, run, .{p});
     }
@@ -447,6 +452,10 @@ pub const Pool = struct {
             };
         };
         for (0..R) |r| try ze.check(p.devs[r].g.api.zeCommandListHostSynchronize(p.lists[r], std.math.maxInt(u64)));
+        if (p.delay_ns > 0) {
+            std.log.info("kv pool: slot {d} spilling (held {d} ms)", .{ sl, p.delay_ns / std.time.ns_per_ms });
+            sleepNs(p.delay_ns);
+        }
         unmapping.* = true; // from here a failure has lost pages
         @atomicStore(usize, &p.extent[sl], 0, .seq_cst);
         for (0..p.nlayers) |pl| for (0..KINDS) |k| {
@@ -485,6 +494,10 @@ pub const Pool = struct {
             if (have < n) return false;
         }
         const t0 = nowNs();
+        if (p.delay_ns > 0) {
+            std.log.info("kv pool: slot {d} resuming (held {d} ms)", .{ sl, p.delay_ns / std.time.ns_per_ms });
+            sleepNs(p.delay_ns);
+        }
         for (0..p.nlayers) |pl| for (0..KINDS) |k| {
             for (0..p.held[sl][pl][k]) |i| {
                 var hs: [R]ze.H = undefined;

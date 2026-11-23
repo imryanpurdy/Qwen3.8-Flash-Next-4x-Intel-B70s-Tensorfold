@@ -807,7 +807,7 @@ pub const Lanes = struct {
                 b.runner.syncAll() catch |e| std.log.err("flash: spill sync: {s}", .{@errorName(e)});
                 p.spillRequest(v);
             } else b.spill_mark[v] = true;
-            std.log.info("flash: the KV pool is short: slot {d} ({d} tokens) goes to the host tier", .{ v, b.runner.posOf(@intCast(v)) });
+            std.log.info("flash: the KV pool is short: slot {d} ({d} tokens, a {d}-token prompt) goes to the host tier", .{ v, b.runner.posOf(@intCast(v)), s.prompt().len });
         }
     }
 
@@ -883,6 +883,7 @@ pub const Lanes = struct {
     fn unspill(b: *Lanes, slot: u32) bool {
         if (!b.spilled[slot]) return true;
         const p = b.runner.kvPool() orelse return true;
+        std.log.info("flash: slot {d}'s stream ended while spilled ({s}{s})", .{ slot, @tagName(p.state(slot)), if (b.spill_mark[slot]) ", marked" else "" });
         b.spill_mark[slot] = false; // never handed over: its pages are still mapped, the slot's as before
         var waited: usize = 0;
         while (true) : (waited += 1) {
