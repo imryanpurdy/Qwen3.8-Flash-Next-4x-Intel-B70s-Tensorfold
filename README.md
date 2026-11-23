@@ -46,7 +46,8 @@ on the server. Greedy chats, thinking off, 256 tokens a reply.
 | 16 | 321.8 tok/s | 21.5 tok/s | 16/16 |
 
 Single stream, 12 different chats one after another: 123.9 tok/s mean. MTP drafting runs up to 3 tokens
-ahead for one or two streams (acceptance by depth 80% / 73% / 78%); from 3 streams it decodes plain.
+ahead for one or two streams (acceptance by depth 80% / 73% / 78%, measured on the same math one build earlier); from 3
+streams it decodes plain.
 
 | Prompt | Time to first token | Prefill | Same prompt again (prompt cache) |
 | ---: | ---: | ---: | ---: |
