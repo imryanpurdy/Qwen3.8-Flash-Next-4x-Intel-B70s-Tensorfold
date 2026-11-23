@@ -3118,6 +3118,131 @@ fn runWinGate(g: *Gen4, tok: anytype, base: []const u8, W: usize, steps: usize) 
 /// Q4_SYNC_PROBE=1: what a persistent per-layer kernel would trade (card 0). An empty kernel launched n times
 /// back to back in a recorded list (each 256 work-groups, a typical decode GEMV's grid), against n grid barriers
 /// in one cooperative launch at the most co-resident work-groups the driver allows.
+/// Q4_POOL_TEST=1 (Q4_SLOTS >= 4): the KV pool's spill state machine with the mapper running and each spill and
+/// resume held 300 ms, so every cancel path is hit on purpose: a resume restores a slot's pages byte for byte; a
+/// pending spill (out_req) and a pending resume (in_req) cancel; a held spill (out_working) and a held resume
+/// (in_working) cannot be cancelled and complete; no page is lost (made == free + mapped).
+fn runPoolTest(g: *Gen4) !void {
+    const p = &g.pool;
+    if (g.nslots < 4) return error.NeedsFourSlots;
+    const ctx = l1.ctx_len;
+    const Pat = struct {
+        fn bytes(sl: usize, r: usize, len: usize) ![]u8 {
+            const b = try gpa.alloc(u8, len);
+            const w: []u32 = @alignCast(std.mem.bytesAsSlice(u32, b));
+            for (w, 0..) |*x, i| x.* = @truncate((sl *% 0x9E3779B1) ^ (r *% 0x85EBCA77) ^ (i *% 0xC2B2AE3D) ^ 0x5bd1e995);
+            return b;
+        }
+    };
+    const span = struct {
+        fn len(pl_: *const kvp.Pool, k: usize) usize {
+            return kvp.pagesOf(k, pl_.ctx) * kvp.PAGE;
+        }
+    };
+    const write = struct {
+        fn f(g_: *Gen4, sl: usize) !void {
+            for (0..R) |r| for (0..g_.pool.nlayers) |pl| for (0..kvp.KINDS) |k| {
+                const n = span.len(&g_.pool, k);
+                const b = try Pat.bytes(sl * 1000 + pl * 10 + k, r, n);
+                defer gpa.free(b);
+                try g_.dev(r).copyIn(g_.pool.buf(r, sl, pl, k), b);
+            };
+        }
+    }.f;
+    const check = struct {
+        fn f(g_: *Gen4, sl: usize) !bool {
+            for (0..R) |r| for (0..g_.pool.nlayers) |pl| for (0..kvp.KINDS) |k| {
+                const n = span.len(&g_.pool, k);
+                const want = try Pat.bytes(sl * 1000 + pl * 10 + k, r, n);
+                defer gpa.free(want);
+                const got = try gpa.alloc(u8, n);
+                defer gpa.free(got);
+                try g_.dev(r).read(g_.pool.buf(r, sl, pl, k), got);
+                if (!std.mem.eql(u8, want, got)) return false;
+            };
+            return true;
+        }
+    }.f;
+    const wait = struct {
+        fn f(pl_: *kvp.Pool, sl: usize, st: kvp.Spill) !void {
+            var n: usize = 0;
+            while (pl_.state(sl) != st) : (n += 1) {
+                if (n > 30_000) {
+                    std.debug.print("pool test: slot {d} never reached {s} (at {s})\n", .{ sl, @tagName(st), @tagName(pl_.state(sl)) });
+                    return error.PoolTestTimeout;
+                }
+                var ts: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+                _ = std.c.nanosleep(&ts, null);
+            }
+        }
+    }.f;
+    const pages = struct {
+        fn ok(pl_: *const kvp.Pool) bool {
+            return pl_.created == pl_.free[0].items.len + pl_.mappedPages();
+        }
+    };
+    for (1..4) |sl| try write(g, sl);
+    try p.startMapper();
+    defer p.stopMapper();
+    p.delay_ns = 300 * std.time.ns_per_ms;
+    var pass = true;
+    // T1: spill, resume, the bytes back
+    p.spillRequest(1);
+    try wait(p, 1, .out);
+    p.resumeRequest(1);
+    try wait(p, 1, .in_done);
+    p.resumed(1);
+    const t1 = try check(g, 1);
+    std.debug.print("pool test T1 spill+resume: bytes {s}\n", .{if (t1) "IDENTICAL" else "DIFFERENT"});
+    pass = pass and t1;
+    // T2: a pending spill cancels (slot 2 holds the mapper; slot 1 waits as out_req) and its pages never left
+    p.spillRequest(2);
+    try wait(p, 2, .out_working);
+    p.spillRequest(1);
+    const c2 = p.state(1) == .out_req and p.cancel(1) and p.state(1) == .none;
+    try wait(p, 2, .out);
+    const t2 = c2 and try check(g, 1);
+    std.debug.print("pool test T2 cancel out_req: {s}\n", .{if (t2) "cancelled, bytes intact" else "FAILED"});
+    pass = pass and t2;
+    // T3: a held spill cannot be cancelled; it completes, then its host copy is dropped
+    p.spillRequest(3);
+    try wait(p, 3, .out_working);
+    const c3 = !p.cancel(3);
+    try wait(p, 3, .out);
+    p.dropSpilled(3);
+    const t3 = c3 and p.state(3) == .none and p.host[3][0] == null and p.covered(3) == 0;
+    std.debug.print("pool test T3 cancel out_working: {s}\n", .{if (t3) "refused, completed, dropped" else "FAILED"});
+    pass = pass and t3;
+    // T4: a pending resume cancels back to out (slot 2 resumes, held; slot 1 spilled and asked back meanwhile)
+    p.spillRequest(1);
+    try wait(p, 1, .out);
+    p.resumeRequest(2);
+    try wait(p, 2, .in_working);
+    p.resumeRequest(1);
+    const c4 = p.state(1) == .in_req and p.cancel(1) and p.state(1) == .out;
+    try wait(p, 2, .in_done);
+    p.resumed(2);
+    const t4 = c4 and try check(g, 2);
+    std.debug.print("pool test T4 cancel in_req: {s}; slot 2's resumed bytes {s}\n", .{ if (c4) "cancelled to out" else "FAILED", if (try check(g, 2)) "IDENTICAL" else "DIFFERENT" });
+    pass = pass and t4;
+    // T5: a held resume cannot be cancelled; it completes with the bytes back
+    p.resumeRequest(1);
+    try wait(p, 1, .in_working);
+    const c5 = !p.cancel(1);
+    try wait(p, 1, .in_done);
+    p.resumed(1);
+    const t5 = c5 and try check(g, 1);
+    std.debug.print("pool test T5 cancel in_working: {s}\n", .{if (t5) "refused, completed, bytes IDENTICAL" else "FAILED"});
+    pass = pass and t5;
+    // T6: the dropped slot (3) maps again from the free pages, zeroed; no page lost anywhere
+    try p.need(3, ctx);
+    const t6 = pages.ok(p) and p.covered(3) >= ctx;
+    std.debug.print("pool test T6 remap after drop: extent {d}, pages made {d} = free {d} + mapped {d}: {s}\n", .{ p.covered(3), p.created, p.free[0].items.len, p.mappedPages(), if (t6) "OK" else "FAILED" });
+    pass = pass and t6;
+    std.debug.print("POOL TEST {s}\n", .{if (pass) "PASS" else "FAIL"});
+    if (!pass) return error.PoolTestFailed;
+}
+
 fn runSyncProbe(g: *Gen4) !void {
     const d = g.dev(0);
     const zero64: [64]u8 = @splat(0);
@@ -3269,6 +3394,7 @@ pub fn runGen4() !void {
     // the server's chunking by default (l1.chunkEnd); Q4_CHUNK=n: fixed n-row chunks
     var chunk: usize = 0;
     if (std.c.getenv("Q4_CHUNK")) |v| chunk = @min(TMAX, std.fmt.parseInt(usize, std.mem.span(v), 10) catch TMAX);
+    if (std.c.getenv("Q4_POOL_TEST") != null) return runPoolTest(g);
     if (std.c.getenv("Q4_SYNC_PROBE") != null) return runSyncProbe(g);
     if (std.c.getenv("Q4_XMX_PROBE") != null) return runXmxProbe(g);
     if (std.c.getenv("Q4_MTP_GEN")) |v| return runMtp(g, &tok, ptxt, std.fmt.parseInt(usize, std.mem.span(v), 10) catch 1, ngen);
