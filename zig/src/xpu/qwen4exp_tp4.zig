@@ -198,7 +198,7 @@ pub const Gen4 = struct {
     plepush: bool = false, // Q4_PLE_PUSH: card 0 pushes the PLE'd h (the A/B for the pull)
     split_gu: bool = false, // Q4_EXP_SPLIT: gate and up as two launches (the A/B for fn_expert_gemv1_gu)
     unfused_moe: bool = false, // Q4_MOE_UNFUSED: partial and fold as two kernels (the A/B)
-    exp_ks: bool = true, // decode experts with K split (fn_expert_ks), the default since the CPU-reference gate
+    exp_ks: bool = false, // decode experts with the K split (fn_expert_ks/kx): off since the 1,024-step gate (Q4_EXP_KS=1)
     batched: bool = false, // bodyB is running a forwardMulti batch (decode rows and verify windows)
     gstash: [R]?*anyopaque = @splat(null), // batched steps: each GDN layer's projection and q/k/v/g/beta rows (a window's keep replays them)
     spare: [R]?*anyopaque = @splat(null), // a verify window's end GDN state: written, never read (the keep replays the kept rows)
@@ -236,7 +236,10 @@ pub const Gen4 = struct {
         dv.tp4_images = true;
         // 64-key attention slices and K-split decode experts: the default since the CPU-reference gate
         // (2026-11-22): Q4_ATTN_S256=1 / Q4_EXP_NOKS=1 for the old forms
-        dv.attn_split64 = std.c.getenv("Q4_ATTN_S256") == null;
+        // the 1,024-step CPU-reference gate (2026-11-23): 64-key slices and K-split experts fail it (cosine mean and p01
+        // under the single-card control's); XMX decode with plain experts and 256-key slices passes. Q4_ATTN_S64=1 /
+        // Q4_EXP_KS=1 bring the failed forms back for A/B work.
+        dv.attn_split64 = std.c.getenv("Q4_ATTN_S64") != null;
         const g = try gpa.create(Gen4);
         g.* = .{ .c = c, .tp = undefined, .dr = undefined, .vs = undefined, .layers = undefined, .mixW = undefined, .cd = undefined, .evs = undefined };
         g.xcheck = std.c.getenv("Q4_TP_XCHECK") != null;
@@ -247,14 +250,16 @@ pub const Gen4 = struct {
         g.nofence = std.c.getenv("Q4_TP_NOFENCE") != null;
         g.plepush = std.c.getenv("Q4_PLE_PUSH") != null;
         g.split_gu = std.c.getenv("Q4_EXP_SPLIT") != null;
-        g.exp_ks = std.c.getenv("Q4_EXP_NOKS") == null;
+        g.exp_ks = std.c.getenv("Q4_EXP_KS") != null;
         g.unfused_moe = std.c.getenv("Q4_MOE_UNFUSED") != null;
         dv.hc_up2 = std.c.getenv("Q4_HC_UP1") == null;
         dv.hc_fuse = std.c.getenv("Q4_HC_UNFUSED") == null;
         dv.mx_m4 = std.c.getenv("Q4_MX_M2") == null;
         dv.mxr_on = std.c.getenv("Q4_MXR_OFF") == null;
         dv.xmx_on = if (std.c.getenv("Q4_XMX")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
-        dv.tile_on = dv.xmx_on and if (std.c.getenv("Q4_TILE")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+        // prompt tile GEMMs: off (the 1,024-step gate: with them cosine mean 0.99782 / p01 0.97273, under the control's;
+        // without them 0.99818 / 0.98153, PASS). Q4_TILE=1 for the investigation.
+        dv.tile_on = dv.xmx_on and if (std.c.getenv("Q4_TILE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
         dv.mxr_wide = if (std.c.getenv("Q4_MXR_WIDE") != null) 1 else 0;
         dv.mx_dpas = if (std.c.getenv("Q4_MX_DPAS")) |v| std.fmt.parseInt(u8, std.mem.span(v), 10) catch 1 else 0;
         if (std.c.getenv("Q4_GEN_HDUMP")) |e| g.hdump = std.mem.span(e);
