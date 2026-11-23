@@ -648,7 +648,7 @@ pub fn loadHc(c: *ck.Ck, name: []const u8, inject: bool) !HcHost {
         .down = try c.bf16(try std.fmt.allocPrint(gpa, "{s}.input_mix_weight_down.weight", .{name})),
         .up = try c.bf16(try std.fmt.allocPrint(gpa, "{s}.input_mix_weight_up.weight", .{name})),
         .inject = try gpa.alloc(u16, S * WIDE),
-        .norm = try c.f32s(try std.fmt.allocPrint(gpa, "{s}.hc_norm.weight", .{name})),
+        .norm = try c.floats(try std.fmt.allocPrint(gpa, "{s}.hc_norm.weight", .{name})), // F32 (trunk) or BF16 (the MTP head's)
     };
     if (w.down.len != LOW * WIDE or w.up.len != WIDE * LOW or w.norm.len != WIDE) return error.BadShape;
     // The checkpoint stores the RMSNorm gamma as a DEVIATION w (mean -0.06 for the attn HC, -0.11
@@ -3438,8 +3438,8 @@ pub const QSA_TOP: usize = 512;
 pub const QSA_IDW: usize = 2052;
 pub const Qsa = struct {
     on: bool = true,
-    ikc: [NLY]?*anyopaque = @splat(null), // [ctx][128] bf16
-    pooled: [NLY]?*anyopaque = @splat(null), // [ctx/4][128] bf16
+    ikc: [NLY + 1]?*anyopaque = @splat(null), // [ctx][128] bf16 (the TP4 engine's MTP head takes index NLY)
+    pooled: [NLY + 1]?*anyopaque = @splat(null), // [ctx/4][128] bf16
     ip: *anyopaque = undefined, // [TMAX][640] bf16
     iq: *anyopaque = undefined, // [TMAX][4][128] bf16
     sc: *anyopaque = undefined, // [T][ctx/4] f32

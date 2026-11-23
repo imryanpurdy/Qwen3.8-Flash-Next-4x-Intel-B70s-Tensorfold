@@ -154,6 +154,17 @@ pub const Ck = struct {
         return out;
     }
 
+    /// An F32 or BF16 tensor widened to f32, [n] f32.
+    pub fn floats(ck: *Ck, name: []const u8) ![]f32 {
+        const t = try ck.get(name);
+        if (std.mem.eql(u8, t.dtype, "F32")) return ck.f32s(name);
+        const b = try ck.bf16(name);
+        defer ck.gpa.free(b);
+        const out = try ck.gpa.alloc(f32, b.len);
+        for (b, out) |v, *o| o.* = bf16ToF32(v);
+        return out;
+    }
+
     /// Rows [row, row+rows) of a BF16 tensor, [rows * cols] u16.
     pub fn bf16Rows(ck: *Ck, name: []const u8, row: usize, rows: usize) ![]u16 {
         const t = try ck.get(name);

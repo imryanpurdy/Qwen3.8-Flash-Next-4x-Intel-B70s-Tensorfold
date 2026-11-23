@@ -1297,3 +1297,34 @@ KERNEL(256) void gdn_conv_keep(global half *CIN, global const half *P, int ld, i
   if (i >= n) return;
   for (int r = 0; r < 3; r++) CIN[(long)r * n + i] = (j + r < 3) ? CIN[(long)(j + r) * n + i] : P[(long)(j + r - 3) * ld + i];
 }
+
+// ---- the MTP head's entry (notes/flash-mtp-design.md)
+// mtp_rms: Y[row] = bf16(rbf(X[row] * rsqrt(mean(X[row]^2) + eps)) * G), X and Y bf16 [rows][n], G f32 [n] (the
+// centred gamma, 1 + w, folded at load). Grid (rows): one work-group a row.
+KERNEL(256) void mtp_rms(global const ushort *X, global const float *G, global ushort *Y, int n, float eps) {
+  local float red[256];
+  const int row = get_group_id(0), lid = get_local_id(0);
+  global const ushort *x = X + (long)row * n;
+  float ss = 0.0f;
+  for (int i = lid; i < n; i += 256) {
+    const float v = bf2f(x[i]);
+    ss += v * v;
+  }
+  red[lid] = ss;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (int s = 128; s > 0; s >>= 1) {
+    if (lid < s) red[lid] += red[lid + s];
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+  const float rinv = rsqrt(red[0] / (float)n + eps);
+  for (int i = lid; i < n; i += 256) Y[(long)row * n + i] = f2bf(rbf(bf2f(x[i]) * rinv) * G[i]);
+}
+
+// mtp_add: H[row][s][c] = bf16(BE[row][c] + PH[row][s][c]), the embedding branch added to each of the four
+// streams (n = rows x 4 x 2560 elements).
+KERNEL(256) void mtp_add(global const ushort *BE, global const ushort *PH, global ushort *H, int n) {
+  const int i = get_global_id(0);
+  if (i >= n) return;
+  const int row = i / (4 * 2560), c = i % 2560;
+  H[i] = f2bf(bf2f(BE[(long)row * 2560 + c]) + bf2f(PH[i]));
+}
