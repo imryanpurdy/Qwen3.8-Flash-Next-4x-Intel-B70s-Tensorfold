@@ -65,6 +65,8 @@ pub const Lanes = struct {
     tn: [17]u64 = @splat(0),
     tlast: f64 = 0,
     trounds: u64 = 0,
+    tple: [17]f64 = @splat(0), // the PLE gather inside verify, ms summed, and its largest
+    tple_max: [17]f64 = @splat(0),
     // the KV pool's spills (notes/flash-pool-design.md §3): a stream paused by the pool is spilled to host and back
     spill_mark: [xq.MAX_SLOTS]bool = @splat(false), // paused this round: handed to the mapper at the next verify
     spilled: [xq.MAX_SLOTS]bool = @splat(false), // paused by the pool (marked, out, or coming back)
@@ -618,17 +620,21 @@ pub const Lanes = struct {
         for (windows) |w| r.want_logits = r.want_logits or w.stream.sampling != null or w.masks.len > 0;
         defer r.want_logits = true;
         const t0 = xq.now();
+        const ple0 = if (r.timing) r.pleGatherNs() else 0;
         try r.verifyMulti(wins[0..windows.len]);
         if (r.timing) {
             const t1 = xq.now();
             const k = @min(total, 16);
+            const pms = @as(f64, @floatFromInt(r.pleGatherNs() - ple0)) / 1e6;
+            b.tple[k] += pms;
+            b.tple_max[k] = @max(b.tple_max[k], pms);
             b.tv[k] += t1 - t0;
             if (b.tlast > 0 and t0 - b.tlast < 1.0) b.tg[k] += t0 - b.tlast;
             b.tn[k] += 1;
             b.tlast = t1;
             b.trounds += 1;
             if (b.trounds % 512 == 0) for (1..17) |n| if (b.tn[n] > 0)
-                std.log.info("flash: rounds of {d} rows: {d}, verify {d:.2} ms, between {d:.2} ms", .{ n, b.tn[n], b.tv[n] * 1e3 / @as(f64, @floatFromInt(b.tn[n])), b.tg[n] * 1e3 / @as(f64, @floatFromInt(b.tn[n])) });
+                std.log.info("flash: rounds of {d} rows: {d}, verify {d:.2} ms (PLE gather {d:.2} ms, largest {d:.2}), between {d:.2} ms", .{ n, b.tn[n], b.tv[n] * 1e3 / @as(f64, @floatFromInt(b.tn[n])), b.tple[n] / @as(f64, @floatFromInt(b.tn[n])), b.tple_max[n], b.tg[n] * 1e3 / @as(f64, @floatFromInt(b.tn[n])) });
         }
         b.tapped = windows.len;
         // structured greedy rows: their tokens among their grammars' on the device, all in one pass

@@ -236,6 +236,13 @@ pub const Runner = struct {
     pub fn kvPool(r: *Runner) ?*pool.Pool {
         return if (r.gen4) |g4| &g4.pool else null;
     }
+    /// The PLE table's host gather time so far, ns (TF_FLASH_TIMING: a round's share of it).
+    pub fn pleGatherNs(r: *const Runner) i64 {
+        const g4 = r.gen4 orelse return 0;
+        const p = g4.ple orelse return 0;
+        return p.gather_ns;
+    }
+
     /// Every card drained (a spill's hand-off: the victim's last kernels are done).
     pub fn syncAll(r: *Runner) !void {
         if (r.gen4) |g4| for (0..4) |k| try g4.dev(k).sync();
