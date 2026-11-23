@@ -1958,6 +1958,14 @@ const Head = struct {
     pairbuf: [R]*anyopaque = undefined, // [4 ranks][16] (max, column): every card's draft picks, peer-written
     kpush: [R]ze.H = undefined,
     kcomb: [R]ze.H = undefined,
+    // the draft vocabulary (draft_vocab.txt, 79,591 ids; Q4_DRAFT_VOCAB=0: the whole vocabulary): each card's quarter's
+    // draft rows of lm_head, and every quarter's ids (MAP) on every card
+    dv_on: bool = false,
+    dlm: [R]*anyopaque = undefined,
+    dnc: [R]usize = @splat(0),
+    dmoff: [R]usize = @splat(0),
+    dmap: [R]*anyopaque = undefined,
+    dmap_host: []u32 = &.{},
     lo_host: [R]*anyopaque = undefined, // pinned: its scored rows' logits, [MAXS][VOCAB_PER] f32
 };
 
@@ -2087,6 +2095,41 @@ fn loadHead(g: *Gen4) !void {
         h.exp[r][1] = try packHeadMat(d, c, "up_proj", MOE, HID, r);
         h.exp[r][2] = try packHeadMat(d, c, "down_proj", HID, MOE, r);
     }
+    if (if (std.c.getenv("Q4_DRAFT_VOCAB")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true) {
+        const txt = @embedFile("draft_vocab.txt");
+        var ids = std.ArrayList(u32).empty;
+        var it = std.mem.tokenizeAny(u8, txt, " \n");
+        while (it.next()) |tk| try ids.append(gpa, try std.fmt.parseInt(u32, tk, 10));
+        h.dmap_host = try ids.toOwnedSlice(gpa);
+        // an even share of the draft rows a card, wherever they sit in the vocabulary (every card has the mixed row)
+        const nd = h.dmap_host.len;
+        var o: usize = 0;
+        for (0..R) |r| {
+            h.dmoff[r] = o;
+            h.dnc[r] = (nd * (r + 1)) / R - o;
+            o += h.dnc[r];
+        }
+        var host: [R][]u16 = undefined;
+        for (0..R) |r| host[r] = try gpa.alloc(u16, h.dnc[r] * D);
+        defer for (0..R) |r| gpa.free(host[r]);
+        for (0..R) |qr| {
+            const quarter = try c.bf16Rows("lm_head.weight", qr * VOCAB_PER, VOCAB_PER);
+            defer c.gpa.free(quarter);
+            for (h.dmap_host, 0..) |id, j| {
+                if (id / VOCAB_PER != qr) continue;
+                var r: usize = 0;
+                while (j >= h.dmoff[r] + h.dnc[r]) r += 1;
+                @memcpy(host[r][(j - h.dmoff[r]) * D ..][0..D], quarter[(id - qr * VOCAB_PER) * D ..][0..D]);
+            }
+        }
+        for (0..R) |r| {
+            const d = g.dev(r);
+            h.dlm[r] = try d.upload(std.mem.sliceAsBytes(host[r]));
+            h.dmap[r] = try d.upload(std.mem.sliceAsBytes(h.dmap_host));
+        }
+        h.dv_on = true;
+        std.debug.print("tp4: MTP head drafts over {d} ids ({d} / {d} / {d} / {d} a card)\n", .{ h.dmap_host.len, h.dnc[0], h.dnc[1], h.dnc[2], h.dnc[3] });
+    }
     g.head = h;
     for (0..R) |r| for (0..R) |q| if (q != r) try g.dev(r).g.makeResident(h.pairbuf[q], 4 * 16 * 8);
 }
@@ -2195,7 +2238,9 @@ fn pairPick(g: *Gen4, nw: usize, pass: usize) !void {
             k += 1;
         };
         try ze.check(d.g.api.zeCommandListAppendWaitOnEvents(d.list, 3, &w));
-        try d.launch(h.kcomb[r], .{ .x = 1 }, .{ h.pairbuf[r], n, g.cd[r].ids, @as(i32, VOCAB_PER) });
+        const moff: @Vector(4, i32) = .{ @intCast(h.dmoff[0]), @intCast(h.dmoff[1]), @intCast(h.dmoff[2]), @intCast(h.dmoff[3]) };
+        const nc: @Vector(4, i32) = .{ @intCast(h.dnc[0]), @intCast(h.dnc[1]), @intCast(h.dnc[2]), @intCast(h.dnc[3]) };
+        try d.launch(h.kcomb[r], .{ .x = 1 }, .{ h.pairbuf[r], n, g.cd[r].ids, @as(i32, VOCAB_PER), if (h.dv_on) h.dmap[r] else null, moff, nc });
     }
     try devCopy(g.dev(0), dv.off(h.ids_host, pass * MAXS * 4), g.cd[0].ids, nw * 4);
 }
@@ -2357,9 +2402,10 @@ fn headCore(g: *Gen4, rows: []const Row, lasts: []const usize) !void {
         for (lasts, 0..) |b, w| try devCopy(d, dv.off(h.hout[r], w * WIDE * 2), dv.off(cd.a.h, b * WIDE * 2), WIDE * 2);
         try dv.hcReadout(d, cd.a, h.mix[r], B, false);
         for (lasts, 0..) |b, w| try devCopy(d, dv.off(h.lmx[r], w * D * 2), dv.off(cd.a.mixed, b * D * 2), D * 2);
-        try dv.gemmBf16(d, h.lmx[r], g.vs.lm[r], h.lo[r], nw, VOCAB_PER, D, 0, VOCAB_PER);
+        const nv: usize = if (h.dv_on) h.dnc[r] else VOCAB_PER;
+        try dv.gemmBf16(d, h.lmx[r], if (h.dv_on) h.dlm[r] else g.vs.lm[r], h.lo[r], nw, nv, D, 0, nv);
         // each draft row's (max, column) over the card's quarter, down to pinned memory (not the logits)
-        try d.launch(g.kargmax[r], .{ .x = @intCast(nw) }, .{ h.lo[r], g.best_dev[r].?, @as(i32, VOCAB_PER), @as(i32, VOCAB_PER) });
+        try d.launch(g.kargmax[r], .{ .x = @intCast(nw) }, .{ h.lo[r], g.best_dev[r].?, @as(i32, @intCast(nv)), @as(i32, @intCast(nv)) });
         try devCopy(d, h.lo_host[r], g.best_dev[r].?, nw * 8);
     }
 }
@@ -2463,9 +2509,10 @@ pub fn headDecode(g: *Gen4, rows: []const Row, drafts: []u32) !void {
         const bb: [*]const [2]u32 = @ptrCast(@alignCast(h.lo_host[r]));
         for (0..nw) |w| {
             const v: f32 = @bitCast(bb[w][0]);
-            if (bb[w][1] < VOCAB_PER and v > best[w]) {
+            const lim: usize = if (h.dv_on) h.dnc[r] else VOCAB_PER;
+            if (bb[w][1] < lim and v > best[w]) {
                 best[w] = v;
-                drafts[w] = @intCast(r * VOCAB_PER + bb[w][1]);
+                drafts[w] = if (h.dv_on) h.dmap_host[h.dmoff[r] + bb[w][1]] else @intCast(r * VOCAB_PER + bb[w][1]);
             }
         }
     }

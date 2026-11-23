@@ -1902,7 +1902,9 @@ KERNEL(16) void pair_push4(global const float2 *SRC, global float2 *D0, global f
   D2[rank * 16 + w] = v;
   D3[rank * 16 + w] = v;
 }
-KERNEL(16) void pair_combine(global const float2 *PB, int nw, global int *IDS, int VP) {
+// MAP (nullable): the draft vocabulary, rank q's columns at MAP[MOFF[q] ..], NC[q] of them: a column is its id there.
+KERNEL(16) void pair_combine(global const float2 *PB, int nw, global int *IDS, int VP, global const int *MAP,
+                             int4 MOFF, int4 NC) {
   const int w = get_global_id(0);
   if (w >= nw) return;
   float best = -INFINITY;
@@ -1910,9 +1912,10 @@ KERNEL(16) void pair_combine(global const float2 *PB, int nw, global int *IDS, i
   for (int q = 0; q < 4; q++) {
     const float2 p = PB[q * 16 + w];
     const int col = as_int(p.y);
-    if (col >= 0 && col < VP && p.x > best) {
+    const int lim = MAP ? NC[q] : VP;
+    if (col >= 0 && col < lim && p.x > best) {
       best = p.x;
-      id = q * VP + col;
+      id = MAP ? MAP[MOFF[q] + col] : q * VP + col;
     }
   }
   IDS[w] = id;
