@@ -43,20 +43,20 @@ on the server. Greedy chats, thinking off, 256 tokens a reply.
 
 | Concurrent streams | Aggregate | Per stream | Each reply identical to the same request alone |
 | ---: | ---: | ---: | ---: |
-| 1 | 131.5 tok/s | 136.8 tok/s | 1/1 |
-| 4 | 168.1 tok/s | 44.4 tok/s | 4/4 |
-| 8 | 223.4 tok/s | 29.3 tok/s | 8/8 |
-| 16 | 322.3 tok/s | 21.5 tok/s | 16/16 |
+| 1 | 131.1 tok/s | 136.5 tok/s | 1/1 |
+| 4 | 166.7 tok/s | 44.1 tok/s | 4/4 |
+| 8 | 222.1 tok/s | 29.2 tok/s | 8/8 |
+| 16 | 317.3 tok/s | 21.3 tok/s | 16/16 |
 
-Single stream, 12 different chats one after another: 123.9 tok/s mean greedy; 109.6 tok/s sampled at temperature 1.0
+Single stream, 12 different chats one after another: 123.8 tok/s mean greedy; 109.6 tok/s sampled at temperature 1.0
 (the server's default sampling), where fewer drafts are accepted. MTP drafting runs up to 3 tokens
 ahead for one or two streams (acceptance by depth 80% / 73% / 78%, measured on the same math one build earlier); from 3
 streams it decodes plain.
 
 | Prompt | Time to first token | Prefill | Same prompt again (prompt cache) |
 | ---: | ---: | ---: | ---: |
-| 30,815 tokens | 30.5 s | 1,010 tok/s | 0.17 s |
-| 126,386 tokens | 161.7 s | 782 tok/s | 0.37 s |
+| 30,815 tokens | 23.3 s | 1,320 tok/s | 0.16 s |
+| 126,386 tokens | 133.2 s | 949 tok/s | 0.36 s |
 
 Long context: two 199,661-token prompts with a needle each, beside 14 short chats: both needles found and every short
 reply identical to its solo run; the short streams kept decoding at ~11 tok/s each while the long prompts filled.
