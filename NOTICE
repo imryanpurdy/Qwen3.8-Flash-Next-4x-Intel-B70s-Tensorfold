@@ -6,3 +6,11 @@ TensorFold is licensed under the Apache License, Version 2.0 (LICENSE) from 0.6.
 Releases up to 0.5.0 were MIT-licensed, and code written before 0.6.0 keeps its
 MIT notice in LICENSES/MIT.txt. Third-party code and its licenses are listed in
 THIRD_PARTY_NOTICES.md.
+
+This copy is modified by the Qwen3.8-Flash-Next port to Intel Arc Pro B70 (Level Zero) in
+the repository Qwen3.8-Flash-Next-4x-Intel-B70s-Tensorfold (branch engine): it adds the files under
+zig/src/xpu/qwen4exp_*.zig, zig/kernels/xpu/qwen4exp/, zig/kernels/xpu/fn_*.cl and
+zig/src/native/xpu_flash*.zig, and changes other files of TensorFold (zig/src/xpu/ze.zig, zig/build/xpu.zig, the
+XPU kernels and native host among them); the branch history names each change. It also carries seven XPU commits
+from github.com/SergiioB/TensorFold (Level Zero P2P collectives, Qwen3.8-27B tensor-parallel serving, prompt-cache
+snapshots). The modifications are licensed under the Apache License, Version 2.0, as TensorFold is.

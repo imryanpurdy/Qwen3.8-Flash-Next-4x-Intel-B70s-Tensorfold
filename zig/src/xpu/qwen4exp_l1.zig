@@ -4236,7 +4236,7 @@ fn logitStats(tag: []const u8, log: []const f32) void {
     std.debug.print("{s}: rows {d} max {e:.4} rms {e:.4} inf/nan {d}\n", .{ tag, log.len / VOCAB, mx, @sqrt(ss / @as(f64, @floatFromInt(log.len))), bad });
 }
 
-/// The live pid in flash-prod.sh's pidfile, if any.
+/// The live pid in the serving script's pidfile (Q4_SERVER_PIDFILE), if any: the harness refuses to share the cards.
 pub fn serverPid() ?i32 {
     const fd = std.c.open(std.c.getenv("Q4_SERVER_PIDFILE") orelse return null, .{});
     if (fd < 0) return null;

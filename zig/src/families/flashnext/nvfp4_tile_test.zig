@@ -1,7 +1,8 @@
 //! Rungs 1 and 2 of the S0 ladder (§5): the CSF scale decode checked byte-for-byte
 //! against the Python reference, and the §1.2 tile packer's round-trip.
 //!
-//! The embedded fixture is written by `tools/fn-moe-s0/csf_decode.py` from the real
+//! The fixture (the file FN_TILE_FIXTURE names; it is model data, kept out of the repository) is written by
+//! `tools/fn-moe-s0/csf_decode.py` from the real
 //! checkpoint: 2 layers (0, 47) x 3 experts (0, 1, 2) x 3 matrices, with each matrix's
 //! two CSF streams, its decoded E4M3 scale plane (the reference output) and, when the
 //! full fixture is selected, its stored FP4 codes.
@@ -61,6 +62,24 @@ fn decode(rec: Record, scales: []u8) !void {
     try plane.decode(scales, 0, rec.rows, 0, rec.cols);
 }
 
+/// The 18 checkpoint matrices the rung tests compare (model data, kept out of the repository): the file named by
+/// FN_TILE_FIXTURE, or the tests skip.
+fn fixtureBytes() ![]const u8 {
+    const path = std.c.getenv("FN_TILE_FIXTURE") orelse return error.SkipZigTest;
+    const fd = std.c.open(path, .{});
+    if (fd < 0) return error.FixtureMissing;
+    defer _ = std.c.close(fd);
+    var out: std.ArrayList(u8) = .empty;
+    var buf: [1 << 16]u8 = undefined;
+    while (true) {
+        const n = std.c.read(fd, &buf, buf.len);
+        if (n < 0) return error.FixtureRead;
+        if (n == 0) break;
+        try out.appendSlice(std.heap.page_allocator, buf[0..@intCast(n)]);
+    }
+    return out.items;
+}
+
 fn differing(a: []const u8, b: []const u8) usize {
     var count: usize = 0;
     for (a, b) |x, y| if (x != y) {
@@ -70,7 +89,7 @@ fn differing(a: []const u8, b: []const u8) usize {
 }
 
 test "rung 1: CSF decode matches the Python reference on 18 checkpoint matrices" {
-    const records = try parseFixture(@embedFile("fixtures/rung12_embed.bin"));
+    const records = try parseFixture(try fixtureBytes());
     defer gpa.free(records);
 
     var compared: usize = 0;
@@ -132,7 +151,7 @@ fn syntheticCodes(codes: []u8, rec: Record) void {
 }
 
 test "rung 2: pack and unpack are bit-identical to the rung-1 scale plane" {
-    const records = try parseFixture(@embedFile("fixtures/rung12_embed.bin"));
+    const records = try parseFixture(try fixtureBytes());
     defer gpa.free(records);
 
     var matrices: usize = 0;
@@ -236,7 +255,7 @@ test "rung 2: the checkpoint's real FP4 codes survive the permutation" {
 }
 
 test "rung 2: a TP4 column slice packs to the card's per-expert bytes" {
-    const records = try parseFixture(@embedFile("fixtures/rung12_embed.bin"));
+    const records = try parseFixture(try fixtureBytes());
     defer gpa.free(records);
 
     // gate and up keep all K and take 160 of 640 rows; down keeps all K and takes 640 of 2560.
