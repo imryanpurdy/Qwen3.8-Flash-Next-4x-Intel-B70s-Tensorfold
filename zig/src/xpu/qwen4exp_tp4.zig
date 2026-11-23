@@ -351,6 +351,20 @@ pub const Gen4 = struct {
         };
         g.hist = .{ pleref.eos, pleref.eos };
         if (g.ple) |p| try p.reset();
+        // the head's caches to zero: a fresh (or restored: the head's rows are not in snapshots) sequence's head
+        // attends over prompt rows it may not have written, and zeros keep those finite
+        if (g.head) |h| for (0..R) |r| {
+            const d = g.dev(r);
+            const cd = &g.cd[r];
+            const bufs = [_]struct { p: ?*anyopaque, n: usize }{
+                .{ .p = cd.kc[HL], .n = l1.ctx_len * 256 * 2 },          .{ .p = cd.vc[HL], .n = l1.ctx_len * 256 * 2 },
+                .{ .p = cd.qsa.ikc[HL], .n = l1.ctx_len * 128 * 2 },     .{ .p = cd.qsa.pooled[HL], .n = (l1.ctx_len / 4) * 128 * 2 },
+            };
+            for (bufs) |b| {
+                const words: i32 = @intCast(b.n / 4);
+                try d.launch(h.kzero[r], .{ .x = @intCast((b.n / 4 + 255) / 256) }, .{ b.p orelse return error.NotLoaded, words });
+            }
+        };
         for (0..R) |r| try g.dev(r).sync();
     }
 };
@@ -1773,6 +1787,7 @@ const Head = struct {
     exp: [R][3]l1.ExpMat = undefined,
     krms: [R]ze.H = undefined,
     kadd: [R]ze.H = undefined,
+    kzero: [R]ze.H = undefined,
     hin: [R]*anyopaque = undefined, // [TMAX][WIDE] bf16: the rows' input streams
     xe: [R]*anyopaque = undefined, // [TMAX][D] bf16
     be: [R]*anyopaque = undefined,
@@ -1887,6 +1902,7 @@ fn loadHead(g: *Gen4) !void {
         const m = try d.module(img.hc[0..]);
         h.krms[r] = try d.kernel(m, "mtp_rms", 256);
         h.kadd[r] = try d.kernel(m, "mtp_add", 256);
+        h.kzero[r] = try d.kernel(m, "mtp_zero", 256);
         h.hin[r] = try d.alloc(TMAX * WIDE * 2);
         h.xe[r] = try d.alloc(TMAX * D * 2);
         h.be[r] = try d.alloc(TMAX * D * 2);
@@ -2034,6 +2050,7 @@ pub fn headDecode(g: *Gen4, rows: []const Row, drafts: []u32) !void {
     const q = try gpa.alloc(f32, nw * VOCAB_PER);
     defer gpa.free(q);
     var best: [MAXS]f32 = @splat(-std.math.inf(f32));
+    for (drafts[0..nw]) |*x| x.* = 0; // a non-finite row (never a valid draft) drafts token 0: in range, the trunk rejects it
     for (0..R) |r| {
         try g.dev(r).read(h.lo[r], std.mem.sliceAsBytes(q));
         for (0..nw) |w| for (q[w * VOCAB_PER ..][0..VOCAB_PER], 0..) |v, i| if (v > best[w]) {

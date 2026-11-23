@@ -1443,3 +1443,9 @@ Q4_GEMV_R(8, 2, 1, bf16, Q4V_BF)
 Q4_GEMV_R(2, 2, 4, f16, Q4V_F16)
 Q4_GEMV_R(4, 2, 4, f16, Q4V_F16)
 Q4_GEMV_R(8, 1, 4, f16, Q4V_F16)
+
+// mtp_zero: n 32-bit words to zero (a reset slot's head caches: attention over rows it never wrote reads zeros).
+KERNEL(256) void mtp_zero(global uint *P, int n) {
+  const int i = get_global_id(0);
+  if (i < n) P[i] = 0u;
+}
