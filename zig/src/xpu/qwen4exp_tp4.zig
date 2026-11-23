@@ -144,6 +144,7 @@ pub const MAXS: usize = 16;
 
 /// Load the MTP head (the server's drafter switch; Q4_MTP=1 does the same for the harness), set before init.
 pub var mtp_on = false;
+var kprof_done = false; // Q4_KPROF: the batched profile prints once
 
 /// The server's pool: slots hold no pages until a stream starts (Gen4.poolEnsure), and the pool's capacity is set
 /// once everything else is allocated (poolCapacity). false (the harness): every slot mapped at the full context.
@@ -1670,7 +1671,12 @@ fn replayB(g: *Gen4, rows: []const Row, ids: []const i32, pos: []const i32, out:
     g.bclock += 1;
     G.last = g.bclock;
     const kcard: ?usize = if (std.c.getenv("Q4_KPROF")) |v| (std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0) % R else null;
-    const prof = kcard != null and g.bclock == 12 and dv.kp.dev != null;
+    // Q4_KPROF_B=n (default 12): the first batched replay from the n-th on; Q4_KPROF_ROWS=r: only one of r rows (the
+    // server's load-time measure() replays every width first)
+    const kat: u64 = if (std.c.getenv("Q4_KPROF_B")) |v| std.fmt.parseInt(u64, std.mem.span(v), 10) catch 12 else 12;
+    const krows: ?usize = if (std.c.getenv("Q4_KPROF_ROWS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch null else null;
+    const prof = kcard != null and !kprof_done and g.bclock >= kat and dv.kp.dev != null and (krows == null or krows.? == B);
+    if (prof) kprof_done = true;
     if (prof) for (dv.kp.ev[0..dv.kp.n]) |e| try ze.check(g.dev(kcard.?).g.api.zeEventHostReset(e));
     defer if (prof) {
         std.debug.print("tp4: batched replay ({d} rows), kernel profile of card {d}:\n", .{ B, kcard.? });
