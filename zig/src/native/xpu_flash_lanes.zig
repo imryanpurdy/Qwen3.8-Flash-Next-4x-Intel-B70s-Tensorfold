@@ -614,6 +614,24 @@ pub const Lanes = struct {
 
     // ------------------------------------------------------------------ the KV pool's spills
 
+    /// Whether a prompt of `prompt` tokens can start now: its pages free beside the running streams' needs, or
+    /// freeable by spilling them within the host budget. (The lane host's admission thread asks; it reads the
+    /// pool's atomics and this engine's bookkeeping, which only move between rounds.)
+    pub fn admits(b: *const Lanes, prompt: u32) bool {
+        const p = b.runner.kvPool() orelse return true;
+        const want = b.runner.poolStreamPages(@min(prompt + xq.pool.SLACK + 256, b.runner.context));
+        if (want > p.capacity) return false;
+        const used = b.poolUsed(want);
+        if (used <= p.capacity) return true;
+        // the shortfall must come from running streams, and their pages must fit the host budget
+        const short: u64 = used - p.capacity;
+        var spillable: u64 = 0;
+        for (0..b.slots) |i| if (b.owners[i] != null and !b.spilled[i]) {
+            spillable += b.needPages(@intCast(i));
+        };
+        return short <= spillable and b.spillBytes() + short * xq.pool.PAGE * 4 <= b.spill_budget;
+    }
+
     /// Pages a card slot `slot`'s stream needs for its next 256 tokens.
     fn needPages(b: *const Lanes, slot: u32) usize {
         return b.runner.poolStreamPages(@min(b.runner.posOf(slot) + 256 + xq.pool.SLACK, b.runner.context));
@@ -622,12 +640,23 @@ pub const Lanes = struct {
     /// Pages the running streams need soon plus the pages spills in flight still hold, against the capacity.
     fn poolShort(b: *const Lanes, extra: usize) bool {
         const p = b.runner.kvPool() orelse return false;
+        return b.poolUsed(extra) > p.capacity;
+    }
+
+    fn poolUsed(b: *const Lanes, extra: usize) usize {
+        const p = b.runner.kvPool() orelse return 0;
         var used: usize = extra;
         for (0..b.slots) |i| {
             if (b.owners[i] == null) continue;
-            if (!b.spilled[i]) used += b.needPages(@intCast(i)) else if (p.state(i) == .out_req or b.spill_mark[i]) used += p.spill_pages[i] + b.needPages(@intCast(i));
+            // running: its next 256 tokens; spilling (marked or copying out) or coming back: every page it holds
+            // or is taking, plus that
+            if (!b.spilled[i]) used += b.needPages(@intCast(i)) else switch (p.state(i)) {
+                .out_req, .in_req, .in_done => used += @max(p.spill_pages[i], b.needPages(@intCast(i))),
+                .none => used += b.needPages(@intCast(i)), // marked, not handed over yet: still mapped
+                .out => {},
+            }
         }
-        return used > p.capacity;
+        return used;
     }
 
     fn spillBytes(b: *const Lanes) u64 {

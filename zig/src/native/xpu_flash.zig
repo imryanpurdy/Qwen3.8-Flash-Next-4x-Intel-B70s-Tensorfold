@@ -108,11 +108,11 @@ fn gib(v: ?f64, default: f64) u64 {
     return if (g > 0) std.math.lossyCast(u64, g * (1 << 30)) else 0;
 }
 
-/// A request is admitted when the KV pool has room for its prompt and the mapper's lead beside the running streams'
-/// needs (they grow as they decode; the pool's pages are mapped on demand).
+/// A request is admitted when its prompt's pages are free in the KV pool or can be made free by spilling running
+/// streams to the host tier within its budget (Lanes.admits).
 fn poolFits(ctx: *anyopaque, prompt: u32, _: u32) bool {
-    const runner: *fq.Runner = @ptrCast(@alignCast(ctx));
-    return runner.poolRoom() >= runner.poolStreamPages(@min(prompt + fq.pool.SLACK + fq.pool.AHEAD, runner.context));
+    const b: *FlashLanes = @ptrCast(@alignCast(ctx));
+    return b.admits(prompt);
 }
 
 /// The engine on the four cards: `context` tokens a stream, one stream at a time (the lane host queues).
@@ -151,7 +151,16 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     {
         // the KV pool: what every card has left after load, less the kept states' budget and 1.5 GiB of headroom
         const pool_bytes = free -| budget -| (3 << 29);
-        const pages = pool_bytes / fq.pool.PAGE;
+        var pages = pool_bytes / fq.pool.PAGE;
+        // TF_FLASH_POOL_GIB: a smaller pool (spill tests); never larger than what the cards have
+        if (std.c.getenv("TF_FLASH_POOL_GIB")) |v| {
+            const cap = std.fmt.parseFloat(f64, std.mem.span(v)) catch {
+                problem.* = try std.fmt.allocPrint(a, "TF_FLASH_POOL_GIB is not a number: {s}", .{std.mem.span(v)});
+                return null;
+            };
+            pages = @min(pages, std.math.lossyCast(usize, cap * (1 << 30)) / fq.pool.PAGE);
+            std.log.warn("flash-next-xpu: TF_FLASH_POOL_GIB caps the KV pool at {d} pages a card", .{pages});
+        }
         if (pages < runner.poolStreamPages(4096)) {
             problem.* = try std.fmt.allocPrint(a, "the XPU engine has {d:.1} GiB a card left for the KV pool after load and the prompt cache; a stream needs more", .{@as(f64, @floatFromInt(pool_bytes)) / (1 << 30)});
             return null;
@@ -173,6 +182,14 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     h.cache = null;
     h.back = .{ .gpa = gpa, .runner = runner, .drafter = null, .pick = pickCtx, .pick_ctx = gpa_box, .slots = slots };
     h.back.ledger = @import("xpu_qwen27").snap_host.Ledger.init(host_budget);
+    if (std.c.getenv("TF_FLASH_SPILL_GIB")) |v| {
+        const g = std.fmt.parseFloat(f64, std.mem.span(v)) catch {
+            problem.* = try std.fmt.allocPrint(a, "TF_FLASH_SPILL_GIB is not a number: {s}", .{std.mem.span(v)});
+            return null;
+        };
+        h.back.spill_budget = std.math.lossyCast(u64, g * (1 << 30));
+    }
+    std.log.info("flash-next-xpu: KV spills to pinned host up to {d:.1} GiB (four cards)", .{@as(f64, @floatFromInt(h.back.spill_budget)) / (1 << 30)});
     if (runner.hasHead()) {
         try h.back.measure(); // the depth rule prices drafts against the windows' and the head's measured ms
         std.log.info("flash-next-xpu: MTP head, a pass {d:.2} ms; windows 1-{d} rows {d:.1}-{d:.1} ms", .{ h.back.head_ms, h.back.timed, h.back.costs[0].ms, h.back.costs[h.back.timed - 1].ms });
@@ -182,7 +199,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     h.wall = .{ .io = io };
     h.core = lanes.Engine.init(gpa, &h.cfg, h.back.backend(), h.wall.clock());
     errdefer h.core.deinit();
-    h.host = api.LaneHost.init(gpa, io, &h.core, .{ .name = "flash-next-xpu", .draft_sources = .{ .drafter = null, .mtp = runner.hasHead() }, .lanes = slots, .context_window = context, .prefill_step = 0, .structures = true, .admit = .{ .ctx = runner, .fits = poolFits } });
+    h.host = api.LaneHost.init(gpa, io, &h.core, .{ .name = "flash-next-xpu", .draft_sources = .{ .drafter = null, .mtp = runner.hasHead() }, .lanes = slots, .context_window = context, .prefill_step = 0, .structures = true, .admit = .{ .ctx = &h.back, .fits = poolFits } });
     if (budget > 0) {
         h.cache = api.prompt_cache.Store.init(gpa, .{ .ptr = h, .vtable = &.{ .bytes = Snaps.bytes, .save = Snaps.save, .restore = Snaps.restore, .drop = Snaps.drop } }, .{ .planned = true, .grid = 64 }, budget);
         h.host.cache = &h.cache.?;
