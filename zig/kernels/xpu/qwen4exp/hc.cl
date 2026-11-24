@@ -2005,6 +2005,16 @@ KERNEL(256) void ar_expand_bf(global const ushort *B, global float *OUT, int q, 
   if (i >= 4 * nq || i / nq == q) return;
   OUT[i] = as_float((uint)B[i] << 16);
 }
+// ag_push3_u4: card q's quarter of a plane (nq4 16-byte units) into the same place on the other three cards.
+KERNEL(256) void ag_push3_u4(global const uint4 *SRC, global uint4 *D0, global uint4 *D1, global uint4 *D2, int q, int nq4) {
+  const int i = get_global_id(0);
+  if (i >= nq4) return;
+  const long at = (long)q * nq4 + i;
+  const uint4 v = SRC[at];
+  D0[at] = v;
+  D1[at] = v;
+  D2[at] = v;
+}
 KERNEL(16) void ar_fence_q(global const volatile float *D0, global const volatile float *D1, global const volatile float *D2,
                            int a0, int a1, int a2, global float *SINK) {
   if (get_global_id(0) == 0) SINK[0] = D0[a0] + D1[a1] + D2[a2];

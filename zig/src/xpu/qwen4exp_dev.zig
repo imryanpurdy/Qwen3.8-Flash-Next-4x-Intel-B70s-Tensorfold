@@ -550,6 +550,25 @@ pub const HcA = struct {
     g: *anyopaque, // [rows][10240] f32: and up projections
 };
 
+/// The planes of `a` from row r0 on (row-major planes; part, a decode-only plane, stays whole).
+pub fn hcRows(a: HcA, r0: usize) HcA {
+    return .{
+        .h = off(a.h, r0 * WIDE * 2),
+        .normed = off(a.normed, r0 * WIDE * 2),
+        .part = a.part,
+        .act = off(a.act, r0 * LOW * 2),
+        .xs = off(a.xs, r0 * XS * 4),
+        .inj = off(a.inj, r0 * S * 2),
+        .pss = off(a.pss, r0 * NC * S * 4),
+        .rinv = off(a.rinv, r0 * S * 4),
+        .mixed = off(a.mixed, r0 * D * 2),
+        .branch = off(a.branch, r0 * D * 4),
+        .yd = off(a.yd, r0 * NDN * 4),
+        .yi = off(a.yi, r0 * 16 * 4),
+        .g = off(a.g, r0 * WIDE * 4),
+    };
+}
+
 pub fn hcAlloc(d: *Dev, rows: usize) !HcA {
     return .{
         .h = try d.alloc(rows * WIDE * 2),

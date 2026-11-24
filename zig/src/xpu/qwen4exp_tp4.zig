@@ -96,6 +96,7 @@ pub const Card = struct {
     ksumq: ze.H,
     kag: ze.H,
     kagbf: ze.H, // ar_ag_push3_bf + ar_expand_bf: the all-gather in bf16 bits into agbf (Q4_AG_F32=1: as f32)
+    kagu4: ze.H, // ag_push3_u4: a plane's quarter to the other cards (the row-sharded prompt path)
     kexpbf: ze.H,
     agbf: *anyopaque = undefined, // [TMAX][D] bf16: the all-gather's landing plane, peer-written
     kfenceq: ze.H,
@@ -286,6 +287,7 @@ pub const Gen4 = struct {
         dv.tile_on = dv.xmx_on and (std.mem.eql(u8, tv, "1") or std.mem.eql(u8, tv, "w16"));
         dv.tile_mx = dv.xmx_on and (std.mem.eql(u8, tv, "1") or std.mem.eql(u8, tv, "mx"));
         dv.tile2 = if (std.c.getenv("Q4_TILE2")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+        seq_shard = if (std.c.getenv("Q4_SEQ_SHARD")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true; // bit-identical, 412 -> 363 ms a chunk
         dv.tile3 = if (std.c.getenv("Q4_TILE3")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false; // 432 vs 412 ms a chunk: off
         l1.qsa_x = if (std.c.getenv("Q4_QSA_X")) |v| (std.fmt.parseInt(u8, std.mem.span(v), 10) catch 0) else 0;
         dv.mxr_wide = if (std.c.getenv("Q4_MXR_WIDE") != null) 1 else 0;
@@ -342,6 +344,8 @@ pub const Gen4 = struct {
             if (r == 0) try dr.g.makeResident(g.cd[q].a.h, TMAX * WIDE * 2);
             try dr.g.makeResident(g.cd[q].a.branch, TMAX * D * 4); // the all-gather's destination
             try dr.g.makeResident(g.cd[q].agbf, TMAX * D * 2); // and its bf16 landing plane
+            try dr.g.makeResident(g.cd[q].a.mixed, TMAX * D * 2); // the row-sharded path's all-gathers
+            if (r != 0 and q != 0) try dr.g.makeResident(g.cd[q].a.h, TMAX * WIDE * 2);
             if (q == 0) try dr.g.makeResident(g.cd[0].a.h, TMAX * WIDE * 2);
         };
         var gs: [R]ze.Gpu = undefined;
@@ -760,6 +764,7 @@ fn initCard(g: *Gen4, r: usize) !void {
         .ksumq = try d.kernel(mh, "ar_sum4q", 256),
         .kag = try d.kernel(mh, "ar_ag_push3", 256),
         .kagbf = try d.kernel(mh, "ar_ag_push3_bf", 256),
+        .kagu4 = try d.kernel(mh, "ag_push3_u4", 256),
         .kexpbf = try d.kernel(mh, "ar_expand_bf", 256),
         .kfenceq = try d.kernel(mh, "ar_fence_q", 16),
         .ksum = try d.kernel(mh, "ar_sum4", 256),
@@ -1020,6 +1025,95 @@ fn exchangeRsAg(g: *Gen4, rows: usize, out: [R]*anyopaque) !void {
         if (ag_bf) try d.launch(g.cd[r].kexpbf, .{ .x = @intCast((4 * nq + 255) / 256) }, .{ g.cd[r].agbf, out[r], @as(i32, @intCast(r)), nqi });
     }
 }
+
+/// The row-sharded prompt path's half exchange: the reduce-scatter only, card q summing quarter q of the partials (in
+/// rank order, rounded once to bf16) into out[q]: the rows it carries on alone until the next all-gather.
+fn exchangeRs(g: *Gen4, rows: usize, out: [R]*anyopaque) !void {
+    const i = g.xr;
+    if (i + 1 > NEX) return error.TooManyExchanges;
+    g.xr += 1;
+    const b = i & 1;
+    const nq = rows * D / 4;
+    const nqi: i32 = @intCast(nq);
+    for (0..R) |r| {
+        const d = g.dev(r);
+        var dst: [3]*anyopaque = undefined;
+        var qs: [3]i32 = undefined;
+        var k: usize = 0;
+        for (0..R) |q| if (q != r) {
+            dst[k] = g.cd[q].slot[b][r];
+            qs[k] = @intCast(q);
+            k += 1;
+        };
+        try d.launch(g.cd[r].krs, .{ .x = @intCast((3 * nq + 255) / 256) }, .{ g.cd[r].slot[b][r], dst[0], dst[1], dst[2], qs[0], qs[1], qs[2], nqi });
+        try d.launch(g.cd[r].kfenceq, .{ .x = 1 }, .{ dst[0], dst[1], dst[2], qs[0] * nqi + nqi - 1, qs[1] * nqi + nqi - 1, qs[2] * nqi + nqi - 1, g.cd[r].sink });
+        try ze.check(d.g.api.zeCommandListAppendSignalEvent(d.list, g.evs[i * R + r]));
+    }
+    for (0..R) |r| {
+        const d = g.dev(r);
+        var w: [3]ze.H = undefined;
+        var k: usize = 0;
+        for (0..R) |q| if (q != r) {
+            w[k] = g.evs[i * R + q];
+            k += 1;
+        };
+        try ze.check(d.g.api.zeCommandListAppendWaitOnEvents(d.list, 3, &w));
+        const s = g.cd[r].slot[b];
+        try d.launch(g.cd[r].ksumq, .{ .x = @intCast((nq + 255) / 256) }, .{ s[0], s[1], s[2], s[3], out[r], @as(i32, @intCast(r)), nqi });
+    }
+}
+
+/// Each card's quarter of the rows of `planes` (rowbytes a row) to the other cards: every card whole again.
+fn agRows(g: *Gen4, rows: usize, planes: [R]*anyopaque, rowbytes: usize) !void {
+    const i = g.xr;
+    if (i + 1 > NEX) return error.TooManyExchanges;
+    g.xr += 1;
+    const nq4: usize = rows / 4 * rowbytes / 16;
+    const n: i32 = @intCast(nq4);
+    for (0..R) |r| {
+        const d = g.dev(r);
+        var dst: [3]*anyopaque = undefined;
+        var k: usize = 0;
+        for (0..R) |q| if (q != r) {
+            dst[k] = planes[q];
+            k += 1;
+        };
+        try d.launch(g.cd[r].kagu4, .{ .x = @intCast((nq4 + 255) / 256) }, .{ planes[r], dst[0], dst[1], dst[2], @as(i32, @intCast(r)), n });
+        const last: i32 = (@as(i32, @intCast(r)) * n + n - 1) * 4 + 3; // the last float written
+        try d.launch(g.cd[r].kfenceq, .{ .x = 1 }, .{ dst[0], dst[1], dst[2], last, last, last, g.cd[r].sink });
+        try ze.check(d.g.api.zeCommandListAppendSignalEvent(d.list, g.evs[i * R + r]));
+    }
+    for (0..R) |r| {
+        const d = g.dev(r);
+        var w: [3]ze.H = undefined;
+        var k: usize = 0;
+        for (0..R) |q| if (q != r) {
+            w[k] = g.evs[i * R + q];
+            k += 1;
+        };
+        try ze.check(d.g.api.zeCommandListAppendWaitOnEvents(d.list, 3, &w));
+    }
+}
+
+fn mixedPlanes(g: *Gen4) [R]*anyopaque {
+    var o: [R]*anyopaque = undefined;
+    for (0..R) |r| o[r] = g.cd[r].a.mixed;
+    return o;
+}
+
+fn hPlanes(g: *Gen4) [R]*anyopaque {
+    var o: [R]*anyopaque = undefined;
+    for (0..R) |r| o[r] = g.cd[r].a.h;
+    return o;
+}
+
+/// Whether a forward runs the row-sharded prompt path (seqShard): a prompt chunk of a multiple of 4 rows whose
+/// quarter still takes the prompt kernels (more than 32 rows: the tile GEMMs, the dense readout, the row writeback),
+/// so every row's bits are bodyB's; no checks or dumps (they read whole planes).
+fn shardOk(g: *Gen4, rows: usize, batch: ?[]const Row) bool {
+    return seq_shard and batch == null and rows >= 132 and rows % 4 == 0 and !g.xcheck and g.hdump == null and !g.nofence;
+}
+pub var seq_shard = false;
 
 fn exchange(g: *Gen4, rows: usize, round_bf: bool, out_: ?[R]*anyopaque) !void {
     if (rows > 32 and round_bf and !g.nofence and out_ != null and std.c.getenv("Q4_EX_PUSH") == null) return exchangeRsAg(g, rows, out_.?);
@@ -1501,6 +1595,7 @@ fn bodyB(g: *Gen4, ids: []const i32, rows: usize, pos0: usize, want: usize, batc
         try dv.embedStreams(d, cd.rid, cd.e, cd.a.h, rows);
         try dv.hcInit(d, cd.a, g.layers[0][r].dA, rows);
     }
+    if (shardOk(g, rows, batch)) return seqShard(g, rows, pos0, want);
     for (0..NLY) |li| {
         if (li == 1) if (g.ple) |p| try pleLayer1B(g, p, rows, batch);
         try dumpCard0(g, li, "hIn", g.cd[0].a.h, rows * WIDE, 2);
@@ -1535,6 +1630,49 @@ fn bodyB(g: *Gen4, ids: []const i32, rows: usize, pos0: usize, want: usize, batc
     for (0..R) |r| {
         const d = g.dev(r);
         try dv.hcReadout(d, g.cd[r].a, g.mixW[r], rows, false);
+        if (want > 0) try dv.gemmBf16(d, dv.off(g.cd[r].a.mixed, (rows - want) * D * 2), g.vs.lm[r], g.cd[r].logq, want, VOCAB_PER, D, 0, VOCAB_PER);
+    }
+}
+
+/// A prompt chunk's layers with the hyper-connections row-sharded: card q writes back, normalises and reads out only
+/// rows [q rows/4, (q+1) rows/4), which the reduce-scatter's quarter q already is, and one all-gather of those rows'
+/// bf16 mixed feeds the TP GEMMs. The same kernels on the same rows: bodyB's bits, with a quarter of its HC work and
+/// no f32 widening. The streams h go whole again (all-gathered) for PLE at layer 1 and at the end (the MTP head and
+/// the verify windows read every row's).
+fn seqShard(g: *Gen4, rows: usize, pos0: usize, want: usize) !void {
+    dv.ran("seq_shard");
+    const rq = rows / 4;
+    var views: [R]dv.HcA = undefined;
+    for (0..R) |r| views[r] = dv.hcRows(g.cd[r].a, r * rq);
+    for (0..NLY) |li| {
+        if (li == 1) if (g.ple) |p| {
+            try agRows(g, rows, hPlanes(g), WIDE * 2);
+            try pleLayer1B(g, p, rows, null);
+        };
+        for (0..R) |r| try dv.hcReadout(g.dev(r), views[r], g.layers[li][r].dA, rq, true);
+        try agRows(g, rows, mixedPlanes(g), D * 2);
+        for (0..R) |r| {
+            if (l1.isAttnLayer(li)) try attnCard(g, r, li, rows, pos0) else try gdnCard(g, r, li, rows);
+        }
+        try exchangeRs(g, rows, allCards(g));
+        for (0..R) |r| {
+            const d = g.dev(r);
+            try dv.hcWriteback(d, views[r], g.layers[li][r].dM, rq);
+            try dv.hcReadoutX(d, views[r], g.layers[li][r].dM, rq, true, g.tp.x16[r]);
+        }
+        try agRows(g, rows, mixedPlanes(g), D * 2);
+        for (0..R) |r| try moeCard(g, r, li, rows);
+        try exchangeRs(g, rows, allCards(g));
+        for (0..R) |r| {
+            const nx = if (li + 1 < NLY) g.layers[li + 1][r].dA else g.mixW[r];
+            try dv.hcWriteback(g.dev(r), views[r], nx, rq);
+        }
+    }
+    try agRows(g, rows, hPlanes(g), WIDE * 2);
+    for (0..R) |r| try dv.hcReadout(g.dev(r), views[r], g.mixW[r], rq, false);
+    try agRows(g, rows, mixedPlanes(g), D * 2);
+    for (0..R) |r| {
+        const d = g.dev(r);
         if (want > 0) try dv.gemmBf16(d, dv.off(g.cd[r].a.mixed, (rows - want) * D * 2), g.vs.lm[r], g.cd[r].logq, want, VOCAB_PER, D, 0, VOCAB_PER);
     }
 }
