@@ -1996,6 +1996,9 @@ fn fillTables(g: *Gen4, r: usize, rows: []const Row, tab: []u64) !void {
         if (l1.isAttnLayer(li)) {
             e[0] = @intFromPtr(st.kc[li] orelse return error.NotLoaded);
             e[1] = @intFromPtr(st.vc[li] orelse return error.NotLoaded);
+            // the indexer's key cache and pooled plane (qsa_*_t)
+            e[2] = if (st.ikc[li]) |x| @intFromPtr(x) else 0;
+            e[3] = if (st.pooled[li]) |x| @intFromPtr(x) else 0;
         } else {
             e[2] = @intFromPtr(st.cin[li] orelse return error.NotLoaded);
             e[3] = @intFromPtr(dv.off(g.convscr[r].?, wf[b] * 3 * NCONV_L * 2));
@@ -2130,7 +2133,17 @@ fn attnMulti(g: *Gen4, r: usize, li: usize, bt: []const Row) !void {
     var wf: [MAXS]usize = undefined;
     var ww: [MAXS]usize = undefined;
     winShape(bt, &wf, &ww);
-    if (q.on) for (bt, 0..) |row, b| {
+    // every window's rows in one launch a kernel (the stream tables carry each row's caches): the per-window launches'
+    // work row for row, 5 launches instead of 5 a window (Q4_QSA_BATCH=0: a window at a time)
+    if (q.on and std.c.getenv("Q4_QSA_BATCH") == null) {
+        dv.ran("qsa_batch");
+        const bn: i32 = @intCast(B);
+        try d.launch(q.k_iq, .{ .x = @intCast(4 * B) }, .{ q.ip, gq, cd.aa.invf, q.iq, @as(i32, 0), cd.aa.pos });
+        try d.launch(q.k_ikc_t, .{ .x = @intCast((B * 128 + 255) / 256) }, .{ q.ip, mt, bn, cd.aa.pos });
+        try d.launch(q.k_pool_t, .{ .x = @intCast(B) }, .{ mt, gk, cd.aa.invf, @as(i32, 0), cd.aa.pos });
+        try d.launch(q.k_scores_t, .{ .x = @intCast(B), .y = @intCast(ys) }, .{ q.iq, mt, q.sc, @as(i32, @intCast(q.maxblocks)), @as(i32, 0), cd.aa.pos });
+        try d.launch(q.k_select, .{ .x = @intCast(B) }, .{ q.sc, q.ids, q.nkr, q.spr, @as(i32, @intCast(q.maxblocks)), @as(i32, 0), cd.aa.pos });
+    } else if (q.on) for (bt, 0..) |row, b| {
         if (wf[b] != b) continue;
         const w: usize = ww[b];
         const st = &g.st[r][row.slot];

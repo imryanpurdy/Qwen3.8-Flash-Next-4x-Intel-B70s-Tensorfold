@@ -530,3 +530,110 @@ kernel void qsa_scores_x2(global const ushort *IQ, global const ushort *POOLED, 
       }
   }
 }
+
+
+// ---- the same three kernels for a batched step's rows of different streams in one launch each: row r's key cache
+// and pooled plane from its stream table (TAB = the layer's mtab rows: word 2 the indexer key cache, word 3 the pooled
+// plane), each row's work exactly the per-window launch's (qsa_ikc / qsa_pool / qsa_scores with POS).
+KERNEL(256) void qsa_ikc_t(global const ushort *P, global const ulong *TAB, int rows, global const int *POS) {
+  const long g = (long)get_group_id(0) * 256 + get_local_id(0);
+  if (g >= (long)rows * QSA_DI) return;
+  const int r = (int)(g / QSA_DI), d = (int)(g % QSA_DI);
+  global ushort *IKC = (global ushort *)TAB[(long)r * 8 + 2];
+  const long at = POS ? (long)POS[r] * QSA_DI + d : g;
+  IKC[at] = P[(long)r * QSA_PW + QSA_HI * QSA_DI + d];
+}
+KERNEL(128) void qsa_pool_t(global const ulong *TAB, global const float *GK, global const float *INV,
+                          int pos0, global const int *POS) {
+  global const ushort *IKC = (global const ushort *)TAB[(long)get_group_id(0) * 8 + 2];
+  global ushort *POOLED = (global ushort *)TAB[(long)get_group_id(0) * 8 + 3];
+  local float ssbuf[QSA_DI];
+  local float xs[QSA_DI];
+  local float total_l;
+  int b = get_group_id(0);
+  if (POS) { // a window's rows (one work-group each): row g's block, if it completes one
+    const int end = POS[get_group_id(0)] + 1;
+    if (end % QSA_RATIO) return;
+    b = end / QSA_RATIO - 1;
+    pos0 = 0;
+  }
+  const int tid = get_local_id(0), warp = tid >> 5, lane = tid & 31;
+  const global ushort *k0 = IKC + (long)(b * QSA_RATIO + 0) * QSA_DI;
+  float acc = bf2f(k0[tid]);
+  acc += bf2f(k0[QSA_DI + tid]);
+  acc += bf2f(k0[2 * QSA_DI + tid]);
+  acc += bf2f(k0[3 * QSA_DI + tid]);
+  const float x = rbf(acc / (float)QSA_RATIO);
+  ssbuf[tid] = x * x;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  xor32(&ssbuf[warp * 32], lane);
+  if (tid == 0) {
+    float t = 0.0f;
+    t += ssbuf[0];
+    t += ssbuf[32];
+    t += ssbuf[64];
+    t += ssbuf[96];
+    total_l = t;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const float rinv = rms_scale(total_l);
+  const float xn = rbf((x * rinv) * (1.0f + GK[tid]));
+  xs[tid] = xn;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  float out = xn;
+  const int pos = pos0 + b * QSA_RATIO;
+  if (tid < QSA_HALF) {
+    const float ang = (float)pos * INV[tid];
+    const float c = cos(ang), s = sin(ang);
+    out = rbf(xn * c - xs[tid + QSA_HALF] * s);
+  } else if (tid < QSA_ROT) {
+    const float ang = (float)pos * INV[tid - QSA_HALF];
+    const float c = cos(ang), s = sin(ang);
+    out = rbf(xs[tid - QSA_HALF] * s + xn * c);
+  }
+  POOLED[(long)b * QSA_DI + tid] = f2bf(out);
+}
+KERNEL(256) void qsa_scores_t(global const ushort *IQ, global const ulong *TAB, global float *SC,
+                            int maxblocks, int pos0, global const int *POS) {
+  global const ushort *POOLED = (global const ushort *)TAB[(long)get_group_id(0) * 8 + 3];
+  local float buf[8][QSA_HI][32];
+  const int row = get_group_id(0);
+  const int q = get_local_id(0) >> 5, lane = get_local_id(0) & 31;
+  const int complete = ((POS ? POS[row] : pos0 + row) + 1) / QSA_RATIO;
+  for (int tile = get_group_id(1); tile * 8 < complete && complete > QSA_TOP; tile += get_num_groups(1)) {
+  const int b = tile * 8 + q;
+  const bool live = (b < complete) && (complete > QSA_TOP);
+  const global ushort *k = POOLED + (long)b * QSA_DI + lane * 4;
+  const global ushort *iq = IQ + (long)row * QSA_HI * QSA_DI + lane * 4;
+  if (live) {
+#pragma unroll
+    for (int h = 0; h < QSA_HI; ++h) {
+      float part = 0.0f;
+#pragma unroll
+      for (int e = 0; e < 4; ++e) part = fma(bf2f(iq[h * QSA_DI + e]), bf2f(k[e]), part);
+      buf[q][h][lane] = part;
+    }
+  } else {
+#pragma unroll
+    for (int h = 0; h < QSA_HI; ++h) buf[q][h][lane] = 0.0f;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+#pragma unroll
+  for (int o = 16; o >= 1; o >>= 1) {
+    float t[QSA_HI];
+#pragma unroll
+    for (int h = 0; h < QSA_HI; ++h) t[h] = buf[q][h][lane] + buf[q][h][lane ^ o];
+    barrier(CLK_LOCAL_MEM_FENCE);
+#pragma unroll
+    for (int h = 0; h < QSA_HI; ++h) buf[q][h][lane] = t[h];
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+  if (lane == 0 && live) {
+    float total = 0.0f;
+#pragma unroll
+    for (int h = 0; h < QSA_HI; ++h) total += fmax(buf[q][h][0], 0.0f);
+    SC[(long)row * maxblocks + b] = total / sqrt((float)QSA_DI);
+  }
+  barrier(CLK_LOCAL_MEM_FENCE); // the next tile reuses buf
+  }
+}

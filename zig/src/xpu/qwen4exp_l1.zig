@@ -3472,6 +3472,9 @@ pub const Qsa = struct {
     k_ikc: ze.H = null,
     k_pool: ze.H = null,
     k_scores: ze.H = null,
+    k_ikc_t: ze.H = null, // qsa_ikc_t / qsa_pool_t / qsa_scores_t: a batched step's rows of different streams at once
+    k_pool_t: ze.H = null,
+    k_scores_t: ze.H = null,
     k_scores_x: ze.H = null, // qsa_scores_x: prompt chunks' scores on the XMX (qsa_x; Q4_QSA_X=0: qsa_scores)
     k_select: ze.H = null,
 
@@ -3497,6 +3500,9 @@ pub const Qsa = struct {
         q.k_scores = try d.kernel(m, "qsa_scores", 256);
         if (qsa_x != 0) q.k_scores_x = try d.kernel(m, if (qsa_x == 2) "qsa_scores_x2" else "qsa_scores_x", 64);
         q.k_select = try d.kernel(m, "qsa_select", 256);
+        q.k_ikc_t = try d.kernel(m, "qsa_ikc_t", 256);
+        q.k_pool_t = try d.kernel(m, "qsa_pool_t", 128);
+        q.k_scores_t = try d.kernel(m, "qsa_scores_t", 256);
         return q;
     }
 
