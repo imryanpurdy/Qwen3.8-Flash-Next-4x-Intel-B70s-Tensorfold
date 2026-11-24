@@ -149,30 +149,32 @@ fn g1(n: usize) ze.GroupCount {
 /// rows f32 [n / 4][2560] in `rows` (device).
 /// `stop` (debug, Q4_VIS_STOP): 1 the rows before block 0, 2 after it, 3 after the last, copied to `rows` ([n][1152]).
 pub fn forward(t: *const Tower, d: *dv.Dev, pixels: *anyopaque, pos: *anyopaque, taps: *anyopaque, tapw: *anyopaque, n: usize, rows: *anyopaque, stop: u8) !void {
-    const pb = try d.alloc(n * PATCH * 2);
-    const y = try d.alloc(n * VI * 4); // the widest GEMM output (fc1)
+    // every GEMM runs over 2n rows: its input as fp16 hi rows then lo rows (vision.cl put2), its consumers add the halves
+    dv.ran("vis_split");
+    const pb = try d.alloc(2 * n * PATCH * 2);
+    const y = try d.alloc(2 * n * VI * 4); // the widest GEMM output (fc1)
     const x = try d.alloc(n * VD * 4); // the residual stream
-    const xb = try d.alloc(n * VI * 2); // GEMM inputs (bf16): normed, attention out, the MLP's activation
+    const xb = try d.alloc(2 * n * VI * 2); // GEMM inputs (fp16 pairs): normed, attention out, the MLP's activation
     const q = try d.alloc(n * VD * 4);
     const k = try d.alloc(n * VD * 4);
     const v = try d.alloc(n * VD * 4);
     const ni: i32 = @intCast(n);
     try d.launch(t.k_bf, g1(n * PATCH), .{ pixels, pb, @as(i32, @intCast(n * PATCH)) });
-    try dv.gemmF16(d, pb, t.patch_w, y, n, VD, PATCH, 0, VD);
+    try dv.gemmF16(d, pb, t.patch_w, y, 2 * n, VD, PATCH, 0, VD);
     try d.launch(t.k_embed, .{ .x = @intCast(n) }, .{ y, t.patch_b, t.pos, taps, tapw, x });
     const scale: f32 = 1.0 / @sqrt(72.0);
     if (stop == 1) return stopAt(d, x, rows, n);
     for (t.blocks, 0..) |B, bi| {
         try d.launch(t.k_ln, .{ .x = @intCast(n) }, .{ x, B.n1w, B.n1b, xb, @as(i32, VD) });
-        try dv.gemmMx(d, xb, B.qkv, y, n, 3 * VD, VD, 0, 3 * VD, true);
+        try dv.gemmMx(d, xb, B.qkv, y, 2 * n, 3 * VD, VD, 0, 3 * VD, true);
         try d.launch(t.k_rope, .{ .x = @intCast(n), .y = 16 }, .{ y, B.qkvb, pos, t.inv, q, k, v, ni });
         try d.launch(t.k_attn, .{ .x = @intCast(n), .y = 16 }, .{ q, k, v, xb, ni, scale });
-        try dv.gemmMx(d, xb, B.proj, y, n, VD, VD, 0, VD, true);
+        try dv.gemmMx(d, xb, B.proj, y, 2 * n, VD, VD, 0, VD, true);
         try d.launch(t.k_res, g1(n * VD), .{ y, B.projb, @as(f32, 1.0), x, @as(i32, VD), @as(i32, @intCast(n * VD)) });
         try d.launch(t.k_ln, .{ .x = @intCast(n) }, .{ x, B.n2w, B.n2b, xb, @as(i32, VD) });
-        try dv.gemmF16(d, xb, B.fc1.w, y, n, VI, VD, 0, VI);
+        try dv.gemmF16(d, xb, B.fc1.w, y, 2 * n, VI, VD, 0, VI);
         try d.launch(t.k_gelu, g1(n * VI), .{ y, B.fc1b, B.fc1.g, xb, @as(i32, VI), @as(i32, @intCast(n * VI)), @as(i32, 0) });
-        try dv.gemmF16(d, xb, B.fc2.w, y, n, VD, VI, 0, VD);
+        try dv.gemmF16(d, xb, B.fc2.w, y, 2 * n, VD, VI, 0, VD);
         try d.launch(t.k_res, g1(n * VD), .{ y, B.fc2b, B.fc2.g, x, @as(i32, VD), @as(i32, @intCast(n * VD)) });
         if (stop == 2 and bi == 0) return stopAt(d, x, rows, n);
     }
@@ -180,10 +182,10 @@ pub fn forward(t: *const Tower, d: *dv.Dev, pixels: *anyopaque, pos: *anyopaque,
     // merger: LayerNorm a patch, 4 consecutive patches (one 2 x 2 window, the processor's order) as one 4,608 row
     const nm4 = n / 4;
     try d.launch(t.k_ln, .{ .x = @intCast(n) }, .{ x, t.mnw, t.mnb, xb, @as(i32, VD) });
-    try dv.gemmF16(d, xb, t.mfc1.w, y, nm4, MRG, MRG, 0, MRG);
-    const xb2 = try d.alloc(nm4 * MRG * 2);
+    try dv.gemmF16(d, xb, t.mfc1.w, y, 2 * nm4, MRG, MRG, 0, MRG);
+    const xb2 = try d.alloc(2 * nm4 * MRG * 2);
     try d.launch(t.k_gelu, g1(nm4 * MRG), .{ y, t.mfc1b, t.mfc1.g, xb2, @as(i32, MRG), @as(i32, @intCast(nm4 * MRG)), @as(i32, 1) });
-    try dv.gemmF16(d, xb2, t.mfc2.w, y, nm4, OUT, MRG, 0, OUT);
+    try dv.gemmF16(d, xb2, t.mfc2.w, y, 2 * nm4, OUT, MRG, 0, OUT);
     try d.launch(t.k_out, g1(nm4 * OUT), .{ y, t.mfc2b, t.mfc2.g, rows, @as(i32, OUT), @as(i32, @intCast(nm4 * OUT)) });
     try d.sync();
     for ([_]*anyopaque{ pb, y, x, xb, q, k, v, xb2 }) |p| d.g.free(p);
