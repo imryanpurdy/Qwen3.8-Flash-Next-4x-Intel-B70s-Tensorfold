@@ -296,7 +296,9 @@ pub const Gen4 = struct {
         dv.tile2 = if (std.c.getenv("Q4_TILE2")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         seq_shard = if (std.c.getenv("Q4_SEQ_SHARD")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true; // bit-identical, 412 -> 363 ms a chunk
         dv.tile3 = if (std.c.getenv("Q4_TILE3")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false; // 432 vs 412 ms a chunk: off
-        l1.qsa_x = if (std.c.getenv("Q4_QSA_X")) |v| (std.fmt.parseInt(u8, std.mem.span(v), 10) catch 0) else 0;
+        // prompt chunks' indexer scores on the XMX (qsa_scores_x2) by default: the 64K 1,024-step gate SHIP (Nov 24),
+        // 64K prefill 1,756 -> 2,588 tok/s; Q4_QSA_X=0 the scalar scores
+        l1.qsa_x = if (std.c.getenv("Q4_QSA_X")) |v| (std.fmt.parseInt(u8, std.mem.span(v), 10) catch 0) else if (dv.xmx_on) 2 else 0;
         dv.mxr_wide = if (std.c.getenv("Q4_MXR_WIDE") != null) 1 else 0;
         dv.mx_dpas = if (std.c.getenv("Q4_MX_DPAS")) |v| std.fmt.parseInt(u8, std.mem.span(v), 10) catch 1 else 0;
         if (std.c.getenv("Q4_GEN_HDUMP")) |e| g.hdump = std.mem.span(e);
