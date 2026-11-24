@@ -769,11 +769,13 @@ fn initCard(g: *Gen4, r: usize) !void {
         // slice); the arithmetic order of a row is the same in every one (fn_expert.cl's header)
         .kgemm32 = blk: {
             const pv: []const u8 = if (std.c.getenv("Q4_EXP_PV")) |v| std.mem.span(v) else "";
+            if (std.mem.eql(u8, pv, "px")) break :blk try d.kernel(try d.module(kb.expert_px[0..]), "fn_expert_px", 64);
             const img_pv: []const u8 = if (std.mem.eql(u8, pv, "p32k320")) kb.expert_p32k320[0..] else if (std.mem.eql(u8, pv, "p32k640")) kb.expert_p32k640[0..] else if (std.mem.eql(u8, pv, "p24k128")) kb.expert_p24k128[0..] else if (std.mem.eql(u8, pv, "p24k320")) kb.expert_p24k320[0..] else if (std.mem.eql(u8, pv, "pre32")) kb.expert_pre32[0..] else kb.expert32[0..];
             break :blk try d.kernel(try d.module(img_pv), "fn_expert_gemm", 128);
         },
         .kshadow = blk: {
             const sv: []const u8 = if (std.c.getenv("Q4_EXP_SHADOW")) |v| std.mem.span(v) else break :blk null;
+            if (std.mem.eql(u8, sv, "px")) break :blk try d.kernel(try d.module(kb.expert_px[0..]), "fn_expert_px", 64);
             const simg: []const u8 = if (std.mem.eql(u8, sv, "nodpas")) kb.expert_abl_nodpas[0..] else if (std.mem.eql(u8, sv, "now")) kb.expert_abl_now[0..] else if (std.mem.eql(u8, sv, "nostage")) kb.expert_abl_nostage[0..] else if (std.mem.eql(u8, sv, "pre32")) kb.expert_pre32[0..] else if (std.mem.eql(u8, sv, "pad40")) kb.expert_pad40[0..] else kb.expert32[0..];
             break :blk try d.kernel(try d.module(simg), "fn_expert_gemm", 128);
         },
@@ -2685,7 +2687,9 @@ fn headReplay(g: *Gen4, rows: []const Row, lasts: []const usize) !void {
     var key: [MAXS]u8 = @splat(0xff);
     for (rows, 0..) |row, b| key[b] = @intCast(row.slot);
     var gr: ?*GraphH = null;
-    for (&g.hgraphs) |*e| if (e.*) |*x| if (x.n == B and std.mem.eql(u8, &x.key, &key)) {
+    // depth 0: a single head pass; chainDevice's whole-chain graphs share g.hgraphs at depth k >= 1 (a one-pass
+    // lookup matching one replayed the whole chain: the sampled host chain read the last pass's logits)
+    for (&g.hgraphs) |*e| if (e.*) |*x| if (x.n == B and x.depth == 0 and std.mem.eql(u8, &x.key, &key)) {
         gr = x;
     };
     if (gr == null) {
@@ -2729,6 +2733,7 @@ fn headReplay(g: *Gen4, rows: []const Row, lasts: []const usize) !void {
         g.xr = 0;
         ng.key = key;
         ng.n = B;
+        ng.depth = 0;
         g.hgraphs[at] = ng;
         gr = &(g.hgraphs[at].?);
     }

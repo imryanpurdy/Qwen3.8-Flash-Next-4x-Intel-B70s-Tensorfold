@@ -724,3 +724,129 @@ kernel void fn_expert_kxp(__global const ushort *x, uint x_stride, __global cons
       }
   }
 }
+
+#ifdef PX
+// fn_expert_px: a prompt chunk's experts in fn_expert_gemm's arithmetic, on a schedule without activation staging
+// (notes/flash-expert-gemm-v2.md in the ops notes). A work-group is 4 sub-groups on one item, each owning PXNB N16
+// blocks and all the item's rows, 32 a pass in ceil(rows / 8) m8 tiles (not a fixed 4). Its A tiles come straight
+// from the activations by row: a block read of 32 k a row (lane j: k0 + j and k0 + 16 + j, the DPAS A layout),
+// through the row offsets in SLM (one barrier, at the start); rows past the item read its last row and are not
+// stored. Each block's B is decoded once a k16 and used by every tile. Per output element the order is
+// fn_expert_gemm's: k ascending, a DPAS from zero a k16, acc = fma(partial, scale, acc), x weight_scale_2 at the
+// end, so its bits are fn_expert_gemm's.
+#ifndef PXNB
+#define PXNB 2
+#endif
+#define PXSG 4
+__attribute__((intel_reqd_sub_group_size(SG))) __attribute__((reqd_work_group_size(SG * PXSG, 1, 1)))
+kernel void fn_expert_px(__global const ushort *x, uint x_stride, __global const uint *members,
+                         __global const uint *items, __global const uint *out_base,
+                         __global const uchar *w, __global const uchar *bases,
+                         __global const ushort *abs_rows, __global const uchar *abs_bytes,
+                         __global const float *lut, __global float *out,
+                         uint n, uint k, uint groups, uint wgs, float gscale,
+                         __global const float *gscales, uint item_count) {
+  __local float lut_s[256];
+  __local uint rowoff[1024];
+  const uint tid = get_local_id(0);
+  const uint lane = get_sub_group_local_id();
+  const uint sg = get_sub_group_id();
+  const uint it = get_group_id(0) / wgs;
+  const uint e = items[3 * it];
+  const uint first = items[3 * it + 1];
+  const uint cnt = min(items[3 * it + 2], 1024u);
+  for (uint i = tid; i < 256u; i += SG * PXSG) lut_s[i] = lut[i];
+  for (uint i = tid; i < cnt; i += SG * PXSG) rowoff[i] = members[first + i] * x_stride;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (cnt == 0) return;
+  const uint nblk = n / 16u;
+  const uint cols = k / 16u;
+  const uint ob = out_base[it];
+  const uint cb0 = ((get_group_id(0) % wgs) * PXSG + sg) * PXNB;
+  if (cb0 >= nblk) return;
+  bool act[PXNB];
+  float gs[PXNB];
+  uchar base[PXNB];
+  uint ord[PXNB];
+  __global const uchar *wp[PXNB];
+#pragma unroll
+  for (uint j = 0; j < PXNB; j++) {
+    const uint cb = cb0 + j;
+    act[j] = cb < nblk;
+    const uint cbc = act[j] ? cb : cb0;
+    gs[j] = (gscales == 0) ? gscale : gscales[(ulong)e * nblk + cbc];
+    wp[j] = w + ((ulong)e * nblk + cbc) * (ulong)groups * 272u;
+    base[j] = intel_sub_group_block_read_uc((__global uchar *)(bases + (ulong)e * n + cbc * 16u));
+    ord[j] = (base[j] == ABS_BASE) ? abs_rows[(ulong)e * n + cbc * 16u + lane] : 0;
+  }
+  for (uint r0 = 0; r0 < cnt; r0 += 32u) {
+    const uint nr = min(32u, cnt - r0);
+    const uint nt = (nr + 7u) / 8u;
+    float8 acc[4][PXNB];
+#pragma unroll
+    for (uint q = 0; q < 4; q++)
+#pragma unroll
+      for (uint j = 0; j < PXNB; j++) acc[q][j] = 0.0f;
+    for (uint g = 0; g < groups; g++) {
+      uint4 wv[PXNB];
+      uchar nb[PXNB];
+#pragma unroll
+      for (uint j = 0; j < PXNB; j++) {
+        wv[j] = vload4(0, (__global const uint *)(wp[j] + (ulong)g * 272u + lane * 16u));
+        nb[j] = intel_sub_group_block_read_uc((__global uchar *)(wp[j] + (ulong)g * 272u + 256u));
+      }
+      // the k32 group's A: a tile's 8 rows, two k16 halves each
+      short8 a[4][2];
+#pragma unroll
+      for (uint q = 0; q < 4; q++) {
+        if (q < nt) {
+#pragma unroll
+          for (uint r = 0; r < 8; r++) {
+            const uint row = min(r0 + q * 8u + r, cnt - 1u);
+            const ushort2 v = intel_sub_group_block_read_us2(x + rowoff[row] + g * 32u);
+            a[q][0][r] = as_short(v.s0);
+            a[q][1][r] = as_short(v.s1);
+          }
+        }
+      }
+#pragma unroll
+      for (uint j = 0; j < PXNB; j++) {
+        float s0, s1;
+        if (base[j] == ABS_BASE) {
+          s0 = lut_s[abs_bytes[(ulong)ord[j] * cols + 2u * g]];
+          s1 = lut_s[abs_bytes[(ulong)ord[j] * cols + 2u * g + 1u]];
+        } else {
+          s0 = lut_s[base[j] + (nb[j] & 15u)];
+          s1 = lut_s[base[j] + (nb[j] >> 4)];
+        }
+#pragma unroll
+        for (uint t = 0; t < 2; t++) {
+          const int8 b = t ? dec16(wv[j].z, wv[j].w) : dec16(wv[j].x, wv[j].y);
+          const float sv = t ? s1 : s0;
+#pragma unroll
+          for (uint q = 0; q < 4; q++) {
+            if (q < nt) {
+              const float8 p = intel_sub_group_f16_f16_matrix_mad_k16(a[q][t], b, (float8)(0.0f));
+              acc[q][j] = fma(p, (float8)(sv), acc[q][j]);
+            }
+          }
+        }
+      }
+    }
+#pragma unroll
+    for (uint j = 0; j < PXNB; j++) {
+      if (!act[j]) continue;
+#pragma unroll
+      for (uint q = 0; q < 4; q++) {
+        if (q >= nt) continue;
+        const float8 gv = acc[q][j] * gs[j];
+#pragma unroll
+        for (uint i = 0; i < 8; i++) {
+          const uint r = r0 + q * 8u + i;
+          if (r < cnt) out[(ulong)(ob + r) * n + (cb0 + j) * 16u + lane] = gv[i];
+        }
+      }
+    }
+  }
+}
+#endif
