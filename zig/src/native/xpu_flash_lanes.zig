@@ -683,6 +683,7 @@ pub const Lanes = struct {
                         const sp = w.stream.sampling.?;
                         try spec.target(try r.rowLogits(row), sp, &b.dist);
                         const d = b.ids[b.wfirst[i] + 1 + j];
+                        xq.pathRan("spec_decide");
                         const t = try spec.decide(&b.dist, d, rec, sp, w.positions[j]);
                         o.sampled[j] = t;
                         b.spec_rows += 1;

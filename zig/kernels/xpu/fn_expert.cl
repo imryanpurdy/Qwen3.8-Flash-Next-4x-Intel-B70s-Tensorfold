@@ -855,3 +855,105 @@ kernel void fn_expert_px(__global const ushort *x, uint x_stride, __global const
   }
 }
 #endif
+
+#ifdef GX
+// fn_expert_gx: fn_expert_gemm's arithmetic and pass split over a contiguous activation plane: an item's rows at
+// X + first * x_stride (gate/up: exp_gather's copy of the routed rows; down: actd, already in pair order), so a 16-k
+// step's four A tiles are one 2D block read (rows past the item read as zero, not stored). No SLM staging, no
+// barriers in the k loop. Per output element: k ascending, a DPAS from zero a k16, acc = fma(partial, scale, acc),
+// x weight_scale_2: fn_expert_gemm's bits.
+__attribute__((intel_reqd_sub_group_size(SG))) __attribute__((reqd_work_group_size(WGL, 1, 1)))
+kernel void fn_expert_gx(__global const ushort *x, uint x_stride, __global const uint *members,
+                         __global const uint *items, __global const uint *out_base,
+                         __global const uchar *w, __global const uchar *bases,
+                         __global const ushort *abs_rows, __global const uchar *abs_bytes,
+                         __global const float *lut, __global float *out,
+                         uint n, uint k, uint groups, uint wgs, float gscale,
+                         __global const float *gscales, uint item_count) {
+  __local float lut_s[256];
+  const uint tid = get_local_id(0);
+  const uint lane = get_sub_group_local_id();
+  const uint sg = get_sub_group_id();
+  for (uint i = tid; i < 256u; i += WGL) lut_s[i] = lut[i];
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const uint it = get_group_id(0) / wgs;
+  const uint cb = (get_group_id(0) % wgs) * SGW + sg;
+  const uint nblk = n / 16u;
+  const uint cols = k / 16u;
+  const uint e = items[3 * it];
+  const uint first = items[3 * it + 1];
+  const uint cnt = items[3 * it + 2];
+  const uint ob = out_base[it];
+  if (cb >= nblk || cnt == 0) return;
+  const float gs = (gscales == 0) ? gscale : gscales[(ulong)e * nblk + cb];
+  __global const uchar *wp = w + ((ulong)e * nblk + cb) * (ulong)groups * 272u;
+  const uchar base = intel_sub_group_block_read_uc((__global uchar *)(bases + (ulong)e * n + cb * 16u));
+  const uint ord = (base == ABS_BASE) ? abs_rows[(ulong)e * n + cb * 16u + lane] : 0;
+  __global const ushort *xa = x + (ulong)first * x_stride;
+  for (uint r0 = get_group_id(1) * 32u; r0 < cnt; r0 += 32u * get_num_groups(1)) {
+    float8 acc[4];
+#pragma unroll
+    for (uint h = 0; h < 4; h++) acc[h] = 0.0f;
+    for (uint s = 0; s < k / 128u; s++) {
+      uint4 wv[4];
+      uchar nb[4];
+#pragma unroll
+      for (uint gg = 0; gg < 4; gg++) {
+        const __global uchar *gb = wp + (ulong)(s * 4u + gg) * 272u;
+        wv[gg] = vload4(0, (__global const uint *)(gb + lane * 16u));
+        nb[gg] = intel_sub_group_block_read_uc((__global uchar *)(gb + 256u));
+      }
+#pragma unroll
+      for (uint gg = 0; gg < 4; gg++) {
+        const uint g = s * 4u + gg;
+        float s0, s1;
+        if (base == ABS_BASE) {
+          s0 = lut_s[abs_bytes[(ulong)ord * cols + 2u * g]];
+          s1 = lut_s[abs_bytes[(ulong)ord * cols + 2u * g + 1u]];
+        } else {
+          s0 = lut_s[base + (nb[gg] & 15u)];
+          s1 = lut_s[base + (nb[gg] >> 4)];
+        }
+#pragma unroll
+        for (uint t = 0; t < 2; t++) {
+          const int8 b = t ? dec16(wv[gg].z, wv[gg].w) : dec16(wv[gg].x, wv[gg].y);
+          const float sv = t ? s1 : s0;
+          ushort a32[32];
+          intel_sub_group_2d_block_read_16b_32r16x1c((__global void *)xa, k * 2, cnt, x_stride * 2, (int2)(g * 32u + t * 16u, r0), a32);
+#pragma unroll
+          for (uint h = 0; h < 4; h++) {
+            short8 a;
+#pragma unroll
+            for (uint q = 0; q < 8; q++) a[q] = as_short(a32[h * 8 + q]);
+            const float8 p = intel_sub_group_f16_f16_matrix_mad_k16(a, b, (float8)(0.0f));
+            acc[h] = fma(p, (float8)(sv), acc[h]);
+          }
+        }
+      }
+    }
+#pragma unroll
+    for (uint h = 0; h < 4; h++) {
+      const float8 gv = acc[h] * gs;
+#pragma unroll
+      for (uint i = 0; i < 8; i++) {
+        const uint r = r0 + 8 * h + i;
+        if (r < cnt) out[(ulong)(ob + r) * n + cb * 16u + lane] = gv[i];
+      }
+    }
+  }
+}
+
+// exp_gather: an item's routed rows of x (members, pair order) into the contiguous plane XG [pairs][k], a work-group
+// an item (the card's own experts' rows only), 8 halves a lane.
+__attribute__((reqd_work_group_size(256, 1, 1)))
+kernel void exp_gather(__global const ushort *x, __global const uint *members, __global ushort *xg, uint k,
+                       __global const uint *items) {
+  const uint it = get_group_id(0);
+  const uint first = items[3 * it + 1], cnt = items[3 * it + 2];
+  const uint per = k / 8u;
+  for (uint i = get_local_id(0); i < cnt * per; i += 256u) {
+    const uint p = first + i / per, c = (i % per) * 8u;
+    vstore8(vload8(0, x + (ulong)members[p] * k + c), 0, xg + (ulong)p * k + c);
+  }
+}
+#endif

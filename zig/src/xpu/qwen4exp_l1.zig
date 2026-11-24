@@ -58,6 +58,8 @@ const NG: usize = 2 * NLY + 1; // chain groups: attn-HC and mlp-HC per layer, th
 pub const SPLIT_ATTN: usize = 256;
 pub var ctx_len: usize = 4096;
 /// Qsa.init allocates the indexer's key caches (false: the TP4 engine's pool holds them).
+/// Prompt chunks' indexer scores on the XMX (qsa_scores_x); a different summation order, gated on the CPU reference.
+pub var qsa_x: u8 = 0; // 1: qsa_scores_x, 2: qsa_scores_x2
 pub var qsa_caches = true;
 /// Q4_KV_PEER=1 (the single-card control at long context): its K/V and indexer caches live on card 1, resident for
 /// card 0, read over peer access. The same kernels on the same bytes; only slower. Set by Gen.init.
@@ -3470,6 +3472,7 @@ pub const Qsa = struct {
     k_ikc: ze.H = null,
     k_pool: ze.H = null,
     k_scores: ze.H = null,
+    k_scores_x: ze.H = null, // qsa_scores_x: prompt chunks' scores on the XMX (qsa_x; Q4_QSA_X=0: qsa_scores)
     k_select: ze.H = null,
 
     pub fn init(d: *dv.Dev) !Qsa {
@@ -3492,6 +3495,7 @@ pub const Qsa = struct {
         q.k_ikc = try d.kernel(m, "qsa_ikc", 256);
         q.k_pool = try d.kernel(m, "qsa_pool", 128);
         q.k_scores = try d.kernel(m, "qsa_scores", 256);
+        if (qsa_x != 0) q.k_scores_x = try d.kernel(m, if (qsa_x == 2) "qsa_scores_x2" else "qsa_scores_x", 64);
         q.k_select = try d.kernel(m, "qsa_select", 256);
         return q;
     }
@@ -3531,7 +3535,15 @@ pub const Qsa = struct {
             const blocks = (pos0 + r0 + n) / 4;
             const ys: usize = if (pos != null) @min(256, (q.maxblocks + 7) / 8) else (blocks + 7) / 8;
             const po: ?*anyopaque = if (pos) |x| dv.off(x, r0 * 4) else null;
-            try d.launch(q.k_scores, .{ .x = @intCast(n), .y = @intCast(ys) }, .{
+            // prompt chunks (more than 16 rows; decode and verify windows keep qsa_scores): the XMX scores, a grid
+            // over the whole cache when the positions are the device's (each work-group stops at its rows' blocks)
+            if (rows > 16 and q.k_scores_x != null) {
+                if (qsa_x == 2) dv.ran("qsa_x2") else dv.ran("qsa_x");
+                const yx: usize = if (pos != null) (q.maxblocks + 127) / 128 else (blocks + 127) / 128;
+                try d.launch(q.k_scores_x, .{ .x = @intCast((n + 15) / 16), .y = @intCast(@min(256, yx)) }, .{
+                    dv.off(q.iq, r0 * 4 * 128 * 2), pooled, q.sc, @as(i32, @intCast(q.maxblocks)), p, po, @as(i32, @intCast(n)),
+                });
+            } else try d.launch(q.k_scores, .{ .x = @intCast(n), .y = @intCast(ys) }, .{
                 dv.off(q.iq, r0 * 4 * 128 * 2), pooled, q.sc, @as(i32, @intCast(q.maxblocks)), p, po,
             });
             try d.launch(q.k_select, .{ .x = @intCast(n) }, .{

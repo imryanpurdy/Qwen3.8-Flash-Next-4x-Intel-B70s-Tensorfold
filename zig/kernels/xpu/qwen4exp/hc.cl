@@ -1806,6 +1806,43 @@ KERNEL(256) void row_argmax(global const float *L, global float2 *OUT, int N, in
 Q4_GEMM_W16_TILE(bf16, intel_sub_group_bf16_bf16_matrix_mad_k16)
 Q4_GEMM_W16_TILE(f16, intel_sub_group_f16_f16_matrix_mad_k16)
 
+// gemm_w16_tile2 / gemm_mx_tile2: the same tiles and arithmetic (bits) as gemm_w16_tile / gemm_mx_tile, the operands
+// by 2D block reads: a 16-k step's four A tiles (32 rows) in one read, not 32 row reads (rows past M read as zero and
+// are not stored); w16's B tiles (16 columns x 16 k of W [N][K]) as one transposed 32-bit read each, the k pairs a
+// lane already holds. Needs 64-byte aligned X / W and row pitches that are multiples of 16 bytes.
+#define TILE2_A(a, X, ald, M, K, k0, m0)                                                              \
+  {                                                                                                  \
+    ushort a32[32];                                                                                  \
+    intel_sub_group_2d_block_read_16b_32r16x1c((global void *)X, K * 2, M, ald * 2, (int2)(k0, m0), a32); \
+    _Pragma("unroll") for (int t = 0; t < 4; ++t)                                                   \
+      _Pragma("unroll") for (int r = 0; r < 8; ++r) a[t][r] = as_short(a32[t * 8 + r]);             \
+  }
+#define Q4_GEMM_W16_TILE2(SFX, MAD)                                                                \
+  __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(128, 1, 1)))  \
+  kernel void gemm_w16_tile2_##SFX(global const ushort *X, int ald, global const ushort *W, global void *Y, \
+                                   int M, int N, int K, int out_mode, int yld) {                   \
+    const int lane = get_sub_group_local_id(), sg = get_sub_group_id();                            \
+    const int m0 = get_group_id(1) * 64 + (sg / 4) * 32, n0 = get_group_id(0) * 128 + (sg % 4) * 32; \
+    float8 acc[4][2];                                                                              \
+    _Pragma("unroll") for (int t = 0; t < 4; ++t) acc[t][0] = acc[t][1] = (float8)(0.0f);        \
+    for (int k0 = 0; k0 < K; k0 += 16) {                                                           \
+      uint b0u[8], b1u[8];                                                                         \
+      intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void *)W, K * 2, N, K * 2, (int2)(k0 / 2, n0), b0u); \
+      intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void *)W, K * 2, N, K * 2, (int2)(k0 / 2, n0 + 16), b1u); \
+      const int8 b0 = (int8)(b0u[0], b0u[1], b0u[2], b0u[3], b0u[4], b0u[5], b0u[6], b0u[7]);    \
+      const int8 b1 = (int8)(b1u[0], b1u[1], b1u[2], b1u[3], b1u[4], b1u[5], b1u[6], b1u[7]);    \
+      short8 a[4];                                                                                 \
+      TILE2_A(a, X, ald, M, K, k0, m0)                                                             \
+      _Pragma("unroll") for (int t = 0; t < 4; ++t) {                                              \
+        acc[t][0] = MAD(a[t], b0, acc[t][0]);                                                      \
+        acc[t][1] = MAD(a[t], b1, acc[t][1]);                                                      \
+      }                                                                                            \
+    }                                                                                              \
+    TILE_STORE(Y, M, N, yld, out_mode, m0, n0, acc)                                                \
+  }
+Q4_GEMM_W16_TILE2(bf16, intel_sub_group_bf16_bf16_matrix_mad_k16)
+Q4_GEMM_W16_TILE2(f16, intel_sub_group_f16_f16_matrix_mad_k16)
+
 // gemm_mx_tile: gemm_mx_*'s arithmetic (each 16-k step's B decoded to bf16 or fp16 as e4m3 x its block scale, exact
 // for bf16, the A rows as stored, one DPAS a step into the running total) on the 32-row x 32-column sub-group tile of
 // gemm_w16_tile. The earlier form (activations bf16 -> fp16, a 32-k block's DPAS sum scaled into the total) failed
@@ -1840,6 +1877,33 @@ Q4_GEMM_W16_TILE(f16, intel_sub_group_f16_f16_matrix_mad_k16)
   }
 Q4_GEMM_MX_TILE(bf16, intel_sub_group_bf16_bf16_matrix_mad_k16, mx_b_bf16)
 Q4_GEMM_MX_TILE(f16, intel_sub_group_f16_f16_matrix_mad_k16, mx_b_f16)
+#define Q4_GEMM_MX_TILE2(SFX, MAD, BCVT)                                                           \
+  __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(128, 1, 1)))  \
+  kernel void gemm_mx_tile2_##SFX(global const ushort *X, int ald, global const uchar *W, global const uchar *S, \
+                                  global void *Y, int M, int N, int K, int out_mode, int yld) {    \
+    local float lut[256];                                                                          \
+    mx_lut(lut);                                                                                   \
+    const int lane = get_sub_group_local_id(), sg = get_sub_group_id();                            \
+    const int m0 = get_group_id(1) * 64 + (sg / 4) * 32, n0 = get_group_id(0) * 128 + (sg % 4) * 32; \
+    float8 acc[4][2];                                                                              \
+    _Pragma("unroll") for (int t = 0; t < 4; ++t) acc[t][0] = acc[t][1] = (float8)(0.0f);        \
+    const int na = min(n0 + lane, N - 1), nbb = min(n0 + 16 + lane, N - 1);                         \
+    global const uchar *wr0 = W + (long)na * K, *wr1 = W + (long)nbb * K;                          \
+    global const uchar *sr0 = S + (long)na * (K / 32), *sr1 = S + (long)nbb * (K / 32);            \
+    for (int k0 = 0; k0 + 16 <= K; k0 += 16) {                                                     \
+      const int8 b0 = BCVT(lut, wr0 + k0, mx_scale(sr0[k0 >> 5]));                                 \
+      const int8 b1 = BCVT(lut, wr1 + k0, mx_scale(sr1[k0 >> 5]));                                 \
+      short8 a[4];                                                                                 \
+      TILE2_A(a, X, ald, M, K, k0, m0)                                                             \
+      _Pragma("unroll") for (int t = 0; t < 4; ++t) {                                              \
+        acc[t][0] = MAD(a[t], b0, acc[t][0]);                                                      \
+        acc[t][1] = MAD(a[t], b1, acc[t][1]);                                                      \
+      }                                                                                            \
+    }                                                                                              \
+    TILE_STORE(Y, M, N, yld, out_mode, m0, n0, acc)                                                \
+  }
+Q4_GEMM_MX_TILE2(bf16, intel_sub_group_bf16_bf16_matrix_mad_k16, mx_b_bf16)
+Q4_GEMM_MX_TILE2(f16, intel_sub_group_f16_f16_matrix_mad_k16, mx_b_f16)
 
 // ---- the prompt-chunk exchange as reduce-scatter + all-gather (half the bytes of the 3-way push, the same sums):
 // ar_rs_push3: quarter Q[t] of this rank's partial into its slot on peer t (each peer sums its own quarter);
@@ -1870,6 +1934,25 @@ KERNEL(256) void ar_ag_push3(global const float *OUT, global float *D0, global f
   D0[at] = v;
   D1[at] = v;
   D2[at] = v;
+}
+// ar_ag_push3_bf: the all-gather of ar_sum4q's quarter as bf16 bits (its values are rounded to bf16 already, so the
+// upper half of each float is the whole value): half the bytes; ar_expand_bf widens the other quarters back in place.
+// (8 values a work-item in one 16-byte store: 2-byte peer stores ran 8.6x slower than the f32 push)
+KERNEL(256) void ar_ag_push3_bf(global const float *OUT, global ushort *D0, global ushort *D1, global ushort *D2, int q, int nq) {
+  const int i = get_global_id(0) * 8;
+  if (i >= nq) return;
+  const long at = (long)q * nq + i;
+  const uint8 u = as_uint8(vload8(0, OUT + at));
+  const uint4 v = (uint4)((u.s0 >> 16) | (u.s1 & 0xffff0000u), (u.s2 >> 16) | (u.s3 & 0xffff0000u),
+                          (u.s4 >> 16) | (u.s5 & 0xffff0000u), (u.s6 >> 16) | (u.s7 & 0xffff0000u));
+  vstore4(v, 0, (global uint *)(D0 + at));
+  vstore4(v, 0, (global uint *)(D1 + at));
+  vstore4(v, 0, (global uint *)(D2 + at));
+}
+KERNEL(256) void ar_expand_bf(global const ushort *B, global float *OUT, int q, int nq) {
+  const int i = get_global_id(0);
+  if (i >= 4 * nq || i / nq == q) return;
+  OUT[i] = as_float((uint)B[i] << 16);
 }
 KERNEL(16) void ar_fence_q(global const volatile float *D0, global const volatile float *D1, global const volatile float *D2,
                            int a0, int a1, int a2, global float *SINK) {

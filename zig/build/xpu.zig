@@ -601,15 +601,17 @@ fn q4Imports(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         .{ .name = "fn_expert_p24k128", .defs = " -DPASSROWS=24" },
         .{ .name = "fn_expert_p24k320", .defs = " -DPASSROWS=24 -DKS=320" },
         // attribution (Q4_EXP_SHADOW: launched on the real items before the served kernel, which overwrites them)
-        .{ .name = "fn_expert_abl_nodpas", .defs = " -DPASSROWS=32 -DABL_NODPAS" },
-        .{ .name = "fn_expert_abl_now", .defs = " -DPASSROWS=32 -DABL_NOW" },
-        .{ .name = "fn_expert_abl_nostage", .defs = " -DPASSROWS=32 -DABL_NOSTAGE" },
+        .{ .name = "fn_expert_abl_nodpas", .defs = " -DPASSROWS=32 -DABL_NODPAS -DPASS_SPLIT" },
+        .{ .name = "fn_expert_abl_now", .defs = " -DPASSROWS=32 -DABL_NOW -DPASS_SPLIT" },
+        .{ .name = "fn_expert_abl_nostage", .defs = " -DPASSROWS=32 -DABL_NOSTAGE -DPASS_SPLIT" },
         .{ .name = "fn_expert_pre32", .defs = " -DPASSROWS=32 -DPRESCALE" },
         .{ .name = "fn_expert_pad40", .defs = " -DPASSROWS=32 -DAROWS_PAD=40" },
         // v2 (fn_expert_px: no activation staging, 2 blocks a sub-group, the item's m8 tiles only)
         .{ .name = "fn_expert_px", .defs = " -DPASSROWS=32 -DPX" },
         // the served kernel with each item's passes spread over a y grid of work-groups (Q4_EXP_PV=py)
         .{ .name = "fn_expert_py", .defs = " -DPASSROWS=32 -DPASS_SPLIT" },
+        // the pass split over a contiguous activation plane, A by 2D block reads (Q4_EXP_GX)
+        .{ .name = "fn_expert_gx", .defs = " -DPASSROWS=32 -DGX" },
     };
     for (pvs) |pv| {
         const c = b.addSystemCommand(&.{ ocloc, "compile", "-file" });
@@ -633,5 +635,6 @@ fn q4Imports(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         \\pub const expert_pad40 align(8) = @embedFile("fn_expert_pad40.bin").*;
         \\pub const expert_px align(8) = @embedFile("fn_expert_px.bin").*;
         \\pub const expert_py align(8) = @embedFile("fn_expert_py.bin").*;
+        \\pub const expert_gx align(8) = @embedFile("fn_expert_gx.bin").*;
     ), .target = target }));
 }

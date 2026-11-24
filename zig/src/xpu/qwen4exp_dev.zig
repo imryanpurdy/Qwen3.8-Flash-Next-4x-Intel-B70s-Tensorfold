@@ -36,6 +36,8 @@ pub const Kernels = struct {
     hc_act324: ze.H = null,
     tile_w16: [2]ze.H = @splat(null), // prompt-chunk XMX GEMMs: [fp16 weights]
     tile_mx: [2]ze.H = @splat(null), // [fp16 activations]
+    tile2_w16: [2]ze.H = @splat(null), // the same tiles with 2D block reads (tile2: same bits)
+    tile2_mx: [2]ze.H = @splat(null),
     hc_upmix_x: ze.H = null,
     r16_bf: [3]ze.H = @splat(null), // lm_head (bf16 weights)
     r16_f16: [3]ze.H = @splat(null), // the router (fp16 weights)
@@ -183,6 +185,8 @@ pub const Dev = struct {
             .hc_act324 = try d.kern(mhc, "hc_act324", 256),
             .tile_w16 = .{ try d.kern(mhc, "gemm_w16_tile_bf16", 128), try d.kern(mhc, "gemm_w16_tile_f16", 128) },
             .tile_mx = .{ try d.kern(mhc, "gemm_mx_tile_bf16", 128), try d.kern(mhc, "gemm_mx_tile_f16", 128) },
+            .tile2_w16 = .{ try d.kern(mhc, "gemm_w16_tile2_bf16", 128), try d.kern(mhc, "gemm_w16_tile2_f16", 128) },
+            .tile2_mx = .{ try d.kern(mhc, "gemm_mx_tile2_bf16", 128), try d.kern(mhc, "gemm_mx_tile2_f16", 128) },
             .hc_upmix_x = try d.kern(mhc, "hc_upmix_x", 32),
             .hc_writeback_norm = try d.kern(mhc, "hc_writeback_norm", 256),
             .hc_wb_pss = try d.kern(mhc, "hc_wb_pss", 256),
@@ -329,8 +333,10 @@ pub const Dev = struct {
         if (kp.dev == d and kp.n < kp.ev.len) {
             sig = kp.ev[kp.n];
             kp.k[kp.n] = k;
+            kp.shape[kp.n] = kp_shape;
             kp.n += 1;
         }
+        kp_shape = .{ 0, 0, 0 };
         try ze.check(d.g.api.zeCommandListAppendLaunchKernel(d.list, k, &groups, sig, 0, null));
     }
 
@@ -357,14 +363,27 @@ fn kernelName(k: ze.H) []const u8 {
 }
 
 /// Q4_KPROF: GPU timestamps of every kernel one device launches over a span (one decode step).
+/// "This path ran": the first use of a path in a process prints `PATH-RAN <name>` (stderr), and every use counts.
+/// Gate and promotion scripts require the line for each path they test: a gate that passed without exercising the
+/// change is a failure.
+pub fn ran(comptime name: []const u8) void {
+    const Once = struct {
+        var n: std.atomic.Value(u64) = .init(0);
+    };
+    if (Once.n.fetchAdd(1, .monotonic) == 0) std.debug.print("PATH-RAN {s}\n", .{name});
+}
+
 pub const KProf = struct {
     dev: ?*Dev = null,
     ev: [4096]ze.H = undefined,
     k: [4096]ze.H = undefined,
+    shape: [4096][3]u32 = undefined, // a GEMM launch's (rows, n, k) (gemm* set kp_shape before launching), else 0s
     n: usize = 0,
     ready: bool = false,
 };
 pub var kp: KProf = .{};
+/// The next launch's GEMM shape for the profile (taken and cleared by launch).
+pub var kp_shape: [3]u32 = .{ 0, 0, 0 };
 
 pub fn kprofBegin(d: *Dev) !void {
     if (!kp.ready) {
@@ -463,6 +482,35 @@ pub fn kprofEnd(d: *Dev) !void {
             return a.t > b.t;
         }
     }.lt);
+    // GEMMs by (kernel, n, k): time and the rate their rows x n x k MACs ran at
+    const Sh = struct { k: ze.H, n: u32, kk: u32, t: f64, c: usize, flop: f64 };
+    var sh: [256]Sh = undefined;
+    var ns: usize = 0;
+    for (0..n) |i| {
+        const s = kp.shape[i];
+        if (s[1] == 0) continue;
+        var r: ze.KernelTimestampResult = .{};
+        try ze.check(d.g.api.zeEventQueryKernelTimestamp(kp.ev[i], &r));
+        const dt = @as(f64, @floatFromInt(r.global_end -% r.global_start)) / res;
+        var j: usize = 0;
+        while (j < ns and !(sh[j].k == kp.k[i] and sh[j].n == s[1] and sh[j].kk == s[2])) j += 1;
+        if (j == ns and ns < sh.len) {
+            sh[ns] = .{ .k = kp.k[i], .n = s[1], .kk = s[2], .t = 0, .c = 0, .flop = 0 };
+            ns += 1;
+        }
+        if (j < ns) {
+            sh[j].t += dt;
+            sh[j].c += 1;
+            sh[j].flop += 2.0 * @as(f64, @floatFromInt(s[0])) * @as(f64, @floatFromInt(s[1])) * @as(f64, @floatFromInt(s[2]));
+        }
+    }
+    std.mem.sort(Sh, sh[0..ns], {}, struct {
+        fn lt(_: void, a: Sh, b: Sh) bool {
+            return a.t > b.t;
+        }
+    }.lt);
+    if (ns > 0) std.debug.print("kprof GEMMs by shape:\n", .{});
+    for (sh[0..@min(ns, 24)]) |x| std.debug.print("  {s:<24} n {d:>6} k {d:>6} {d:>5} x {d:>8.3} ms  {d:.1} TFLOP/s\n", .{ kernelName(x.k), x.n, x.kk, x.c, x.t * 1e3, x.flop / x.t / 1e12 });
     std.debug.print("kprof gaps: {d:.3} ms idle between kernels; by size <2us {d}, <5us {d}, <20us {d}, <100us {d}, >=100us {d}\n", .{ total_gap * 1e3, hist[0], hist[1], hist[2], hist[3], hist[4] });
     for (gaps[0..@min(ng, 16)]) |g_| std.debug.print("  after {s:<24} {d:>5} gaps {d:>7.3} ms (largest {d:.1} us)\n", .{ kernelName(g_.k), g_.c, g_.t * 1e3, g_.big * 1e6 });
 }
@@ -491,7 +539,7 @@ pub const HcA = struct {
     rinv: *anyopaque, // [rows][4] f32
     mixed: *anyopaque, // [rows][2560] bf16
     branch: *anyopaque, // [rows][2560] f32
-    yd: *anyopaque, // [rows][320] f32: prompt-chunk down sums (hcReadoutDense)
+    yd: *anyopaque, // [rows][324] f32: the down and inject sums (hcReadoutDense, and the XMX decode readout)
     yi: *anyopaque, // [rows][16] f32: and inject sums
     g: *anyopaque, // [rows][10240] f32: and up projections
 };
@@ -508,7 +556,7 @@ pub fn hcAlloc(d: *Dev, rows: usize) !HcA {
         .rinv = try d.alloc(rows * S * 4),
         .mixed = try d.alloc(rows * D * 2),
         .branch = try d.alloc(rows * D * 4),
-        .yd = try d.alloc(rows * LOW * 4),
+        .yd = try d.alloc(rows * NDN * 4),
         .yi = try d.alloc(rows * 16 * 4),
         .g = try d.alloc(rows * WIDE * 4),
     };
@@ -578,9 +626,18 @@ pub fn hcReadoutX(d: *Dev, a: HcA, w: HcW, rows: usize, has_inj: bool, x16: ?*an
 /// The readout of a prompt chunk: down (320 rows) and inject (4 of 16) GEMMs over the normed rows,
 /// the activation and gates, the up GEMM, then the gated four-stream mean.
 fn hcReadoutDense(d: *Dev, a: HcA, w: HcW, rows: usize, has_inj: bool) !void {
-    try gemmBf16(d, a.normed, w.down, a.yd, rows, LOW, WIDE, 0, LOW);
-    if (has_inj) try gemmBf16(d, a.normed, w.injp.?, a.yi, rows, 16, WIDE, 0, 16);
-    try d.launch(d.k.hc_act_dense, .{ .x = @intCast(rows) }, .{ a.yd, a.yi, a.act, a.xs, a.inj, @as(i32, @intFromBool(has_inj)) });
+    // down and inject as one GEMM over the stacked 324-row plane (the decode readout's form): a column's sum does not
+    // depend on the others, so the same bits as the 320- and 16-column GEMMs, without re-reading the normed rows for a
+    // 16-column GEMM (1 TFLOP/s, 34 ms a 1,024-row chunk). Q4_HC_SPLIT=1: the two GEMMs.
+    if (std.c.getenv("Q4_HC_SPLIT") == null and d.k.hc_act324 != null) {
+        ran("hc_fused324");
+        try gemmBf16(d, a.normed, w.down, a.yd, rows, NDN, WIDE, 0, NDN);
+        try d.launch(d.k.hc_act324, .{ .x = @intCast(rows) }, .{ a.yd, a.act, a.xs, a.inj, @as(i32, @intFromBool(has_inj)) });
+    } else {
+        try gemmBf16(d, a.normed, w.down, a.yd, rows, LOW, WIDE, 0, LOW);
+        if (has_inj) try gemmBf16(d, a.normed, w.injp.?, a.yi, rows, 16, WIDE, 0, 16);
+        try d.launch(d.k.hc_act_dense, .{ .x = @intCast(rows) }, .{ a.yd, a.yi, a.act, a.xs, a.inj, @as(i32, @intFromBool(has_inj)) });
+    }
     try gemmBf16(d, a.act, w.up, a.g, rows, WIDE, LOW, 0, WIDE);
     try d.launch(d.k.hc_mix_dense, .{ .x = @intCast(rows), .y = D / 256 }, .{ a.g, a.normed, a.mixed });
 }
@@ -629,6 +686,13 @@ const gemv_rows = 8;
 pub var tile_on = false; // the 16-bit tile GEMMs (bf16 x bf16, fp16 x fp16) for prompt rows
 pub var tile_mx = false; // the MXFP8 tile GEMM (activations converted to fp16) for prompt rows
 
+/// The 2D-block-read tiles (gemm_*_tile2, the tiles' bits) where their operands allow: 64-byte aligned bases, row
+/// pitches a multiple of 16 bytes. Q4_TILE2=0: the row-read tiles everywhere.
+pub var tile2 = true;
+fn tile2Ok(x: *anyopaque, w: ?*anyopaque, k: usize) bool {
+    return tile2 and @intFromPtr(x) % 64 == 0 and (w == null or @intFromPtr(w.?) % 64 == 0) and (k * 2) % 16 == 0 and k * 2 >= 64;
+}
+
 fn tileArgs(x: *anyopaque, k: usize, rows: usize, n: usize, out_mode: i32, yld: usize) struct { g: ze.GroupCount } {
     _ = x;
     _ = k;
@@ -646,9 +710,13 @@ fn w16x(d: *Dev, f16w: bool, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: 
 }
 
 pub fn gemmBf16(d: *Dev, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize) !void {
+    kp_shape = .{ @intCast(rows), @intCast(n), @intCast(k) };
     if (try w16x(d, false, x, w, y, rows, n, k, out_mode, yld)) return;
     if (tile_on and rows > 32 and k % 16 == 0)
-        return d.launch(d.k.tile_w16[0], tileArgs(x, k, rows, n, out_mode, yld).g, .{ x, @as(i32, @intCast(k)), w, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)) });
+        return d.launch(if (tile2Ok(x, w, k)) blk: {
+            ran("tile2_w16");
+            break :blk d.k.tile2_w16[0];
+        } else d.k.tile_w16[0], tileArgs(x, k, rows, n, out_mode, yld).g, .{ x, @as(i32, @intCast(k)), w, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)) });
     if (rows == 1 and n >= 16384 and k % 16 == 0 and std.c.getenv("Q4_GEMV_C1") == null) // narrow outputs keep one column a sub-group (occupancy)
         return d.launch(d.k.gemv_c8_bf16, .{ .x = @intCast((n + 127) / 128) }, .{
             x, @as(i32, @intCast(k)), w, y, @as(i32, 1), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)),
@@ -672,9 +740,13 @@ pub const MxW = struct { v: *anyopaque, s: *anyopaque };
 /// Y = X . W^T over an MXFP8 plane, X bf16 (`x_f16` false) or fp16: the same products and k order as
 /// gemmBf16/gemmF16 over the widened plane (e4m3 x 2^e is exact in both), at half the bytes read.
 pub fn gemmMx(d: *Dev, x: *anyopaque, w: MxW, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize, x_f16: bool) !void {
+    kp_shape = .{ @intCast(rows), @intCast(n), @intCast(k) };
     const args = .{ x, @as(i32, @intCast(k)), w.v, w.s, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)) };
     if (xmxPick(rows, k)) |v| return d.launch(d.k.mxx[v][@intFromBool(x_f16)], .{ .x = @intCast((n + 15) / 16) }, args);
-    if (tile_mx and rows > 32 and k % 32 == 0) return d.launch(d.k.tile_mx[@intFromBool(x_f16)], .{ .x = @intCast((n + 127) / 128), .y = @intCast((rows + 63) / 64) }, args);
+    if (tile_mx and rows > 32 and k % 32 == 0) return d.launch(if (tile2Ok(x, null, k)) blk: {
+        ran("tile2_mx");
+        break :blk d.k.tile2_mx[@intFromBool(x_f16)];
+    } else d.k.tile_mx[@intFromBool(x_f16)], .{ .x = @intCast((n + 127) / 128), .y = @intCast((rows + 63) / 64) }, args);
     if (rows <= gemv_rows and k % 16 == 0 and std.c.getenv("Q4_NO_GEMV") == null) {
         const f = gemv_force;
         if (f.len > 0) return if (f[1] == '8')
@@ -765,9 +837,13 @@ fn gemmTiled(d: *Dev, kern: ze.H, x: *anyopaque, w: *anyopaque, y: *anyopaque, r
 }
 
 pub fn gemmF16(d: *Dev, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize) !void {
+    kp_shape = .{ @intCast(rows), @intCast(n), @intCast(k) };
     if (try w16x(d, true, x, w, y, rows, n, k, out_mode, yld)) return;
     if (tile_on and rows > 32 and k % 16 == 0)
-        return d.launch(d.k.tile_w16[1], tileArgs(x, k, rows, n, out_mode, yld).g, .{ x, @as(i32, @intCast(k)), w, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)) });
+        return d.launch(if (tile2Ok(x, w, k)) blk: {
+            ran("tile2_w16");
+            break :blk d.k.tile2_w16[1];
+        } else d.k.tile_w16[1], tileArgs(x, k, rows, n, out_mode, yld).g, .{ x, @as(i32, @intCast(k)), w, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)) });
     if (rows == 1 and n >= 16384 and k % 16 == 0 and std.c.getenv("Q4_GEMV_C1") == null) // narrow outputs keep one column a sub-group (occupancy)
         return d.launch(d.k.gemv_c8_f16, .{ .x = @intCast((n + 127) / 128) }, .{
             x, @as(i32, @intCast(k)), w, y, @as(i32, 1), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)),

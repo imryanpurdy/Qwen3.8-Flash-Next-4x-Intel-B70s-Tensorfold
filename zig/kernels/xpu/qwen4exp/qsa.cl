@@ -398,3 +398,135 @@ KERNEL(256) void qsa_select(global const float *SC, global int *IDS, global int 
     SPR[row] = 1;
   }
 }
+
+// qsa_scores_x: qsa_scores on the XMX, for prompt chunks (Q4_QSA_X; the decode rows keep qsa_scores). Per head the
+// rows' 128-dim dot products against the pooled keys as bf16 DPAS (products exact, f32 sums in the DPAS's order, not
+// the 4-term chains + butterfly), then fmax(., 0) and the four heads added in order 0..3, / sqrt(128). A different
+// summation order than the spec's, so it is gated on the CPU reference, not on bits. A sub-group: 16 rows x 32 blocks
+// (2 m8 tiles x 2 n16 tiles); a work-group of 4 sub-groups 16 rows x 128 blocks, striding over block tiles by the
+// grid's y size. The A tiles and the pooled keys by 2D block reads (rows past NR and blocks past MAXB read as zero).
+__attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(64, 1, 1)))
+kernel void qsa_scores_x(global const ushort *IQ, global const ushort *POOLED, global float *SC,
+                         int maxblocks, int pos0, global const int *POS, int NR) {
+  const int lane = get_sub_group_local_id(), sg = get_sub_group_id();
+  const int row0 = get_group_id(0) * 16;
+  int lastc = 0; // the largest complete among the work-group's rows (they are in position order)
+  for (int i = 0; i < 16; ++i) {
+    const int m = row0 + i;
+    if (m < NR) lastc = max(lastc, ((POS ? POS[m] : pos0 + m) + 1) / QSA_RATIO);
+  }
+  if (lastc <= QSA_TOP) return;
+  for (int tile = get_group_id(1); tile * 128 < lastc; tile += get_num_groups(1)) {
+    const int b0 = tile * 128 + sg * 32;
+    if (b0 >= lastc) continue;
+    float8 total[2][2];
+    total[0][0] = total[0][1] = total[1][0] = total[1][1] = (float8)(0.0f); // 0 + relu0, as qsa_scores (a -0 stays +0)
+    for (int h = 0; h < QSA_HI; ++h) {
+      float8 acc[2][2];
+      acc[0][0] = acc[0][1] = acc[1][0] = acc[1][1] = (float8)(0.0f);
+#pragma unroll
+      for (int kk = 0; kk < QSA_DI / 16; ++kk) {
+        ushort a16[16];
+        intel_sub_group_2d_block_read_16b_16r16x1c((global void *)IQ, QSA_HI * QSA_DI * 2, NR, QSA_HI * QSA_DI * 2,
+                                                    (int2)(h * QSA_DI + kk * 16, row0), a16);
+        short8 a0, a1;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+          a0[r] = as_short(a16[r]);
+          a1[r] = as_short(a16[8 + r]);
+        }
+        uint u0[8], u1[8];
+        intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void *)POOLED, QSA_DI * 2, maxblocks, QSA_DI * 2, (int2)(kk * 8, b0), u0);
+        intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void *)POOLED, QSA_DI * 2, maxblocks, QSA_DI * 2, (int2)(kk * 8, b0 + 16), u1);
+        const int8 bb0 = (int8)(u0[0], u0[1], u0[2], u0[3], u0[4], u0[5], u0[6], u0[7]);
+        const int8 bb1 = (int8)(u1[0], u1[1], u1[2], u1[3], u1[4], u1[5], u1[6], u1[7]);
+        acc[0][0] = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, bb0, acc[0][0]);
+        acc[0][1] = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, bb1, acc[0][1]);
+        acc[1][0] = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, bb0, acc[1][0]);
+        acc[1][1] = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, bb1, acc[1][1]);
+      }
+#pragma unroll
+      for (int t = 0; t < 2; ++t)
+#pragma unroll
+        for (int c = 0; c < 2; ++c) total[t][c] = total[t][c] + fmax(acc[t][c], 0.0f);
+    }
+#pragma unroll
+    for (int t = 0; t < 2; ++t)
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int m = row0 + t * 8 + i;
+        if (m >= NR) continue;
+        const int complete = ((POS ? POS[m] : pos0 + m) + 1) / QSA_RATIO;
+        if (complete <= QSA_TOP) continue;
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+          const int b = b0 + c * 16 + lane;
+          if (b < complete) SC[(long)m * maxblocks + b] = total[t][c][i] / sqrt((float)QSA_DI);
+        }
+      }
+  }
+}
+
+// qsa_scores_x2: qsa_scores_x with each 16-dim DPAS from zero and the head's eight partials added in fp32 (Q4_QSA_X=2)
+__attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(64, 1, 1)))
+kernel void qsa_scores_x2(global const ushort *IQ, global const ushort *POOLED, global float *SC,
+                         int maxblocks, int pos0, global const int *POS, int NR) {
+  const int lane = get_sub_group_local_id(), sg = get_sub_group_id();
+  const int row0 = get_group_id(0) * 16;
+  int lastc = 0; // the largest complete among the work-group's rows (they are in position order)
+  for (int i = 0; i < 16; ++i) {
+    const int m = row0 + i;
+    if (m < NR) lastc = max(lastc, ((POS ? POS[m] : pos0 + m) + 1) / QSA_RATIO);
+  }
+  if (lastc <= QSA_TOP) return;
+  for (int tile = get_group_id(1); tile * 128 < lastc; tile += get_num_groups(1)) {
+    const int b0 = tile * 128 + sg * 32;
+    if (b0 >= lastc) continue;
+    float8 total[2][2];
+    total[0][0] = total[0][1] = total[1][0] = total[1][1] = (float8)(0.0f); // 0 + relu0, as qsa_scores (a -0 stays +0)
+    for (int h = 0; h < QSA_HI; ++h) {
+      float8 acc[2][2];
+      acc[0][0] = acc[0][1] = acc[1][0] = acc[1][1] = (float8)(0.0f);
+#pragma unroll
+      for (int kk = 0; kk < QSA_DI / 16; ++kk) {
+        ushort a16[16];
+        intel_sub_group_2d_block_read_16b_16r16x1c((global void *)IQ, QSA_HI * QSA_DI * 2, NR, QSA_HI * QSA_DI * 2,
+                                                    (int2)(h * QSA_DI + kk * 16, row0), a16);
+        short8 a0, a1;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+          a0[r] = as_short(a16[r]);
+          a1[r] = as_short(a16[8 + r]);
+        }
+        uint u0[8], u1[8];
+        intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void *)POOLED, QSA_DI * 2, maxblocks, QSA_DI * 2, (int2)(kk * 8, b0), u0);
+        intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void *)POOLED, QSA_DI * 2, maxblocks, QSA_DI * 2, (int2)(kk * 8, b0 + 16), u1);
+        const int8 bb0 = (int8)(u0[0], u0[1], u0[2], u0[3], u0[4], u0[5], u0[6], u0[7]);
+        const int8 bb1 = (int8)(u1[0], u1[1], u1[2], u1[3], u1[4], u1[5], u1[6], u1[7]);
+        // a DPAS from zero per 16 dims, the partials added in fp32 (the DPAS does not carry the running sum)
+        acc[0][0] += intel_sub_group_bf16_bf16_matrix_mad_k16(a0, bb0, (float8)(0.0f));
+        acc[0][1] += intel_sub_group_bf16_bf16_matrix_mad_k16(a0, bb1, (float8)(0.0f));
+        acc[1][0] += intel_sub_group_bf16_bf16_matrix_mad_k16(a1, bb0, (float8)(0.0f));
+        acc[1][1] += intel_sub_group_bf16_bf16_matrix_mad_k16(a1, bb1, (float8)(0.0f));
+      }
+#pragma unroll
+      for (int t = 0; t < 2; ++t)
+#pragma unroll
+        for (int c = 0; c < 2; ++c) total[t][c] = total[t][c] + fmax(acc[t][c], 0.0f);
+    }
+#pragma unroll
+    for (int t = 0; t < 2; ++t)
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int m = row0 + t * 8 + i;
+        if (m >= NR) continue;
+        const int complete = ((POS ? POS[m] : pos0 + m) + 1) / QSA_RATIO;
+        if (complete <= QSA_TOP) continue;
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+          const int b = b0 + c * 16 + lane;
+          if (b < complete) SC[(long)m * maxblocks + b] = total[t][c][i] / sqrt((float)QSA_DI);
+        }
+      }
+  }
+}

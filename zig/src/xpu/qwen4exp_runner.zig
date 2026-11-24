@@ -10,6 +10,7 @@ const ck = @import("qwen4exp_ck.zig");
 const plem = @import("qwen4exp_ple_dev.zig");
 const pleref = @import("qwen4exp_ple_ref.zig");
 const tp4 = @import("qwen4exp_tp4.zig");
+pub const pathRan = dv.ran; // PATH-RAN markers (qwen4exp_dev.ran)
 pub const pool = @import("qwen4exp_pool.zig");
 pub const ple = @import("qwen4exp_ple_dev.zig");
 
