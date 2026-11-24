@@ -198,7 +198,7 @@ pub const Gen4 = struct {
     hdump: ?[]const u8 = null,
     boff_live: bool = false, // the prompt chunk's qsa_pool reads cd.boff (an image prompt; text: null, offsets 0)
     rope_word: [MAXS]u64 = @splat(0), // each slot's decode rows' packed M-RoPE offsets (ropeWord; zero for text)
-    vis: ?VisSpan = null, // the active prompt's image (Q4_VIS_IMAGE): its rows replace the pads' embeddings
+    vis: ?*const Vis = null, // the active prompt's images: their rows replace the pads' embeddings
     vis_rows: [R]?*anyopaque = @splat(null), // [rows x cols][D] bf16, on every card
     hostpos: bool = false, // Q4_TP_HOSTPOS: the position-as-argument path (the A/B for the recorded one)
     plerun: bool = false, // Q4_PLE_RUN: Ple.run (host syncs, pointer swap) instead of gatherHost + appendBlock
@@ -981,49 +981,59 @@ const IMAGE_PAD: u32 = 248056; // the checkpoint's image_token_id, vision_start 
 const VISION_START: u32 = 248053;
 const VISION_END: u32 = 248054;
 
-pub const VisSpan = struct {
-    at: usize,
-    rows: usize,
-    cols: usize,
-    base: i32,
+pub const Layout = core.qwen_vl.rope.Layout;
+const vis_ids: core.qwen_vl.rope.Ids = .{ .start = VISION_START, .image = IMAGE_PAD, .end = VISION_END };
 
-    pub fn n(s: VisSpan) usize {
-        return s.rows * s.cols;
-    }
-    /// Rows past the image rotate at their index plus this, on every axis.
-    pub fn delta(s: VisSpan) i32 {
-        return s.base + @as(i32, @intCast(@max(s.rows, s.cols))) - @as(i32, @intCast(s.at + s.n()));
+/// An image prompt being filled: its M-RoPE layout (get_rope_index; core/qwen_vl/rope.zig) and where each image's
+/// rows start in the per-card plane `vis_rows` (the images' rows in prompt order).
+pub const Vis = struct {
+    lay: Layout,
+    first: [core.qwen_vl.rope.max_images]usize = undefined,
+
+    pub fn init(prompt: []const u32, images: anytype) !Vis {
+        var v: Vis = .{ .lay = try Layout.init(prompt, images, vis_ids, 2) };
+        var n: usize = 0;
+        for (v.lay.spans[0..v.lay.count], 0..) |sp, i| {
+            v.first[i] = n;
+            n += @as(usize, sp.rows) * sp.cols;
+        }
+        // a block completed while decoding must start past the last image: 3 rows after it at least
+        if (v.lay.count > 0) {
+            const last = v.lay.spans[v.lay.count - 1];
+            if (@as(usize, last.at) + @as(usize, last.rows) * last.cols + 3 > prompt.len) return error.BadImagePlaceholders;
+        }
+        return v;
     }
     /// Row p's M-RoPE offsets from p (t, h, w).
-    pub fn offsets(s: VisSpan, p: usize) [3]i32 {
-        if (p < s.at) return .{ 0, 0, 0 };
-        const k = p - s.at;
-        if (k >= s.n()) return @splat(s.delta());
+    pub fn offsets(v: *const Vis, p: usize) [3]i32 {
+        const q = v.lay.position(@intCast(p));
         const pi: i32 = @intCast(p);
-        return .{ s.base - pi, s.base + @as(i32, @intCast(k / s.cols)) - pi, s.base + @as(i32, @intCast(k % s.cols)) - pi };
+        return .{ q[0] - pi, q[1] - pi, q[2] - pi };
     }
-    /// The image rows among [pos0, pos0 + rows): (row in the chunk, row in the image, count).
-    pub fn overlap(s: VisSpan, pos0: usize, rows: usize) ?[3]usize {
-        const lo = @max(pos0, s.at);
-        const hi = @min(pos0 + rows, s.at + s.n());
-        if (lo >= hi) return null;
-        return .{ lo - pos0, lo - s.at, hi - lo };
+    /// Rows past every image rotate at their index plus this, on every axis.
+    pub fn delta(v: *const Vis) i32 {
+        return v.lay.shift;
     }
 };
 
-test "VisSpan: get_rope_index's positions" {
-    const s: VisSpan = .{ .at = 4, .rows = 14, .cols = 14, .base = 4 };
-    try std.testing.expectEqual([3]i32{ 0, 0, 0 }, s.offsets(3));
-    try std.testing.expectEqual([3]i32{ 0, 0, 0 }, s.offsets(4)); // (4, 4, 4)
-    try std.testing.expectEqual([3]i32{ -1, -1, 0 }, s.offsets(5)); // (4, 4, 5)
-    try std.testing.expectEqual([3]i32{ -14, -13, -14 }, s.offsets(18)); // (4, 5, 4)
-    try std.testing.expectEqual(@as(i32, -182), s.delta()); // row 200 at 18
-    try std.testing.expectEqual([3]i32{ -182, -182, -182 }, s.offsets(200));
+test "Vis: get_rope_index's positions" {
+    var prompt: [205]u32 = @splat(7);
+    prompt[3] = VISION_START;
+    for (prompt[4..200]) |*t| t.* = IMAGE_PAD;
+    prompt[200] = VISION_END;
+    const Img = struct { at: u32, gh: u32, gw: u32, tokens: u32 };
+    const v = try Vis.init(&prompt, &[_]Img{.{ .at = 4, .gh = 28, .gw = 28, .tokens = 196 }});
+    try std.testing.expectEqual([3]i32{ 0, 0, 0 }, v.offsets(3));
+    try std.testing.expectEqual([3]i32{ 0, 0, 0 }, v.offsets(4)); // (4, 4, 4)
+    try std.testing.expectEqual([3]i32{ -1, -1, 0 }, v.offsets(5)); // (4, 4, 5)
+    try std.testing.expectEqual([3]i32{ -14, -13, -14 }, v.offsets(18)); // (4, 5, 4)
+    try std.testing.expectEqual(@as(i32, -182), v.delta()); // row 200 at 18
+    try std.testing.expectEqual([3]i32{ -182, -182, -182 }, v.offsets(200));
 }
 
 /// The prompt chunk [pos0, pos0 + rows) of slot sl under an image: each row's offsets into word 4 of its row of
 /// the slot's attention tables, and the packed offsets of the blocks it completes (from pos0 / 4) into cd.boff.
-fn visChunk(g: *Gen4, sl: usize, s: VisSpan, pos0: usize, rows: usize) !void {
+fn visChunk(g: *Gen4, sl: usize, s: *const Vis, pos0: usize, rows: usize) !void {
     var words: [TMAX]u64 = undefined;
     for (0..rows) |t| words[t] = ropeWord(s.offsets(pos0 + t));
     try g.writeRopeRows(sl, words[0..rows], ropeWord(@splat(s.delta())));
@@ -1721,9 +1731,13 @@ fn bodyB(g: *Gen4, ids: []const i32, rows: usize, pos0: usize, want: usize, batc
             cd.ids, g.vs.emb[0], g.vs.emb[1], g.vs.emb[2], g.vs.emb[3], @as(i32, @intCast(VOCAB_PER)), cd.e, @as(i32, D),
         });
         // an image prompt's rows among these: the tower's rows over the pads' embeddings (the lists are in order)
-        if (batch == null) if (g.vis) |s| if (s.overlap(pos0, rows)) |o| {
+        if (batch == null) if (g.vis) |v| for (v.lay.spans[0..v.lay.count], 0..) |sp, i| {
+            const lo = @max(pos0, sp.at);
+            const hi = @min(pos0 + rows, @as(usize, sp.at) + @as(usize, sp.rows) * sp.cols);
+            if (lo >= hi) continue;
             dv.ran("vis_embed");
-            try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, dv.off(cd.e, o[0] * D * 2), dv.off(g.vis_rows[r].?, o[1] * D * 2), o[2] * D * 2, null, 0, null));
+            const src = dv.off(g.vis_rows[r].?, (v.first[i] + lo - sp.at) * D * 2);
+            try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, dv.off(cd.e, (lo - pos0) * D * 2), src, (hi - lo) * D * 2, null, 0, null));
         };
         try dv.embedStreams(d, cd.rid, cd.e, cd.a.h, rows);
         try dv.hcInit(d, cd.a, g.layers[0][r].dA, rows);
@@ -2017,6 +2031,18 @@ fn replayB(g: *Gen4, rows: []const Row, ids: []const i32, pos: []const i32, out:
         gr = x;
     };
     const G = gr orelse try recordB(g, rows, key);
+    // a slot's M-RoPE word changed since the tables were filled (a new request, an image's offset): refill them
+    // (the recorded kernels read the tables from memory, so the list itself stands)
+    for (rows, 0..) |row, b| if (G.words[b] != g.rope_word[row.slot]) {
+        const tab = try gpa.alloc(u64, NLH * MAXS * 8);
+        defer gpa.free(tab);
+        for (0..R) |r| {
+            try fillTables(g, r, rows, tab);
+            try g.dev(r).copyIn(G.mtab[r], std.mem.sliceAsBytes(tab));
+        }
+        for (rows, 0..) |rw, i| G.words[i] = g.rope_word[rw.slot];
+        break;
+    };
     g.bclock += 1;
     G.last = g.bclock;
     const kcard: ?usize = if (std.c.getenv("Q4_KPROF")) |v| (std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0) % R else null;
@@ -2085,6 +2111,7 @@ const GraphB = struct {
     hbest: [R]*anyopaque, // pinned: each row's (max, column) over the card's quarter
     used: usize,
     last: u64,
+    words: [MAXS]u64 = @splat(0), // the rows' M-RoPE words (rope_word) its tables were filled with
 };
 
 /// A GDN layer's stash on a card, MAXS rows each: the projection (GDN_IN_L halves a row), q, k, v, g, beta.
@@ -2182,6 +2209,8 @@ fn recordB(g: *Gen4, rows: []const Row, key: [MAXS]u8) !*GraphB {
         imms[r] = d.list;
         d.list = gr.regs[r];
     }
+    gr.words = @splat(0);
+    for (rows, 0..) |rw, i| gr.words[i] = g.rope_word[rw.slot];
     defer for (0..R) |r| {
         g.dev(r).list = imms[r];
     };
@@ -4052,22 +4081,34 @@ pub fn runGen4() !void {
     if (std.c.getenv("Q4_VIS_IMAGE")) |v| {
         const vis = @import("qwen4exp_vision.zig");
         const tv = l1.nowNs();
-        const tower = try vis.load(&c, g.dev(0));
-        const enc = try vis.encodeDump(&tower, g.dev(0), std.mem.span(v));
+        // Q4_VIS_REF_ROWS=1 (the gate's control): the CPU reference tower's fp32 rows (DIR/imgN.rows.f32) instead
+        const enc = if (std.c.getenv("Q4_VIS_REF_ROWS") != null) blk: {
+            const raw = try l1.readWhole(try std.fmt.allocPrint(gpa, "{s}.rows.f32", .{std.mem.span(v)}));
+            const gb = try l1.readWhole(try std.fmt.allocPrint(gpa, "{s}.grid", .{std.mem.span(v)}));
+            const gr: []const i32 = @alignCast(std.mem.bytesAsSlice(i32, gb));
+            const rows = try gpa.alloc(f32, raw.len / 4);
+            @memcpy(std.mem.sliceAsBytes(rows), raw);
+            dv.ran("vis_ref_rows");
+            break :blk vis.Encoded{ .rows = rows, .grid = .{ @intCast(@divExact(gr[1], 2)), @intCast(@divExact(gr[2], 2)) } };
+        } else blk: {
+            const tower = try vis.load(&c, g.dev(0));
+            dv.ran("vis_tower");
+            break :blk try vis.encodeDump(&tower, g.dev(0), std.mem.span(v));
+        };
         defer gpa.free(enc.rows);
+        if (enc.rows.len != enc.grid[0] * enc.grid[1] * D) return error.BadImageRows;
         const at = std.mem.indexOfScalar(u32, pids, IMAGE_PAD) orelse return error.NoImagePads;
-        var n: usize = 0;
-        while (at + n < pids.len and pids[at + n] == IMAGE_PAD) n += 1;
-        const s: VisSpan = .{ .at = at, .rows = enc.grid[0], .cols = enc.grid[1], .base = @intCast(at) };
-        if (n != s.n() or at == 0 or pids[at - 1] != VISION_START or pids[at + n] != VISION_END) return error.BadImagePlaceholders;
-        // a block completed while decoding must start past the image: 3 rows after it at least
-        if (at + n + 3 > pids.len) return error.BadImagePlaceholders;
+        const Img = struct { at: u32, gh: u32, gw: u32, tokens: u32 };
+        const one = [_]Img{.{ .at = @intCast(at), .gh = @intCast(2 * enc.grid[0]), .gw = @intCast(2 * enc.grid[1]), .tokens = @intCast(enc.grid[0] * enc.grid[1]) }};
+        const vp = try gpa.create(Vis);
+        vp.* = try Vis.init(pids, &one);
+        const s = vp;
         const bf = try gpa.alloc(u16, enc.rows.len);
         defer gpa.free(bf);
         for (enc.rows, bf) |x, *y| y.* = ck.toBf16(x);
         for (0..R) |r| g.vis_rows[r] = try g.dev(r).upload(std.mem.sliceAsBytes(bf));
         g.vis = s;
-        std.debug.print("gen4: image {s}: {d} x {d} rows at {d} (tower {d:.0} ms with its load), decode offset {d}\n", .{ std.mem.span(v), s.rows, s.cols, at, @as(f64, @floatFromInt(l1.nowNs() - tv)) / 1e6, s.delta() });
+        std.debug.print("gen4: image {s}: {d} x {d} rows at {d} (tower {d:.0} ms with its load), decode offset {d}\n", .{ std.mem.span(v), enc.grid[0], enc.grid[1], at, @as(f64, @floatFromInt(l1.nowNs() - tv)) / 1e6, s.delta() });
     }
     const ids32 = try gpa.alloc(i32, pids.len);
     defer gpa.free(ids32);
