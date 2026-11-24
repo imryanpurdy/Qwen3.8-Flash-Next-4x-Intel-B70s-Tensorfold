@@ -34,6 +34,7 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         .{ "hc_q4", "zig/kernels/xpu/qwen4exp/hc.cl", " -I zig/kernels/xpu/qwen4exp -DQ27_D=2560 -DQ27_D512=5 -DQ27_AQ=24 -DQ27_AKV=2 -DQ27_GQA=12 -DQ27_QPG=6 -DQ27_QPARTS=2" },
         .{ "ple_q4", "zig/kernels/xpu/qwen4exp/ple.cl", " -I zig/kernels/xpu/qwen4exp -DQ27_D=2560 -DQ27_D512=5 -DQ27_AQ=24 -DQ27_AKV=2 -DQ27_GQA=12 -DQ27_QPG=6 -DQ27_QPARTS=2" },
         .{ "glue_q4", "zig/kernels/xpu/qwen27/glue.cl", " -DQ27_GATE_SIGMOID -DQ27_D=2560 -DQ27_D512=5 -DQ27_AQ=24 -DQ27_AKV=2 -DQ27_GQA=12 -DQ27_QPG=6 -DQ27_QPARTS=2" },
+        .{ "vision_q4", "zig/kernels/xpu/qwen4exp/vision.cl", "" },
         .{ "qsa_q4", "zig/kernels/xpu/qwen4exp/qsa.cl", " -I zig/kernels/xpu/qwen4exp -DQ27_D=2560 -DQ27_D512=5 -DQ27_AQ=24 -DQ27_AKV=2 -DQ27_GQA=12 -DQ27_QPG=6 -DQ27_QPARTS=2" },
         .{ "decode_q4", "zig/kernels/xpu/qwen27/decode.cl", " -DQ27_QSA -DQ27_SPLIT=256 -DQ27_D=2560 -DQ27_D512=5 -DQ27_AQ=24 -DQ27_AKV=2 -DQ27_GQA=12 -DQ27_QPG=6 -DQ27_QPARTS=2" },
         // qwen4_exp at TP4: a card's slice is 6 query heads over 1 K/V head and 4 GDN key / 12 value heads
@@ -128,6 +129,7 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         \\pub const glue27 align(8) = @embedFile("glue.bin").*;
         \\pub const ple align(8) = @embedFile("ple_q4.bin").*;
         \\pub const qsa align(8) = @embedFile("qsa_q4.bin").*;
+        \\pub const vision align(8) = @embedFile("vision_q4.bin").*;
         \\pub const glue_tp4 align(8) = @embedFile("glue_q4tp4.bin").*;
         \\pub const decode_tp4 align(8) = @embedFile("decode_q4tp4.bin").*;
         \\pub const decode_tp4s64 align(8) = @embedFile("decode_q4tp4s64.bin").*;

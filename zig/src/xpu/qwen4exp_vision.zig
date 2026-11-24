@@ -1,0 +1,279 @@
+//! Flash-Next's image tower on one XPU card (notes/flash-vision-xpu-design.md in the ops notes): the Qwen3-VL ViT from
+//! the checkpoint's model.visual.* (attention MXFP8 as stored; the MLP and merger's NVFP4 widened exactly to fp16 as
+//! e2m1 x its e4m3 scale, weight_scale_2 applied in f32 after the GEMM), the residual stream in f32, GEMM inputs fp16.
+//! Q4_MODE=vision (Q4_VIS_DIR, default /models/runs/vision-ref): each imgN there (tools/fn_ref/vision_ref.py's
+//! pixels, grid, positions and taps) through the tower, its rows against the fp32 reference's.
+const std = @import("std");
+const ze = @import("ze");
+const dv = @import("qwen4exp_dev.zig");
+const ck = @import("qwen4exp_ck.zig");
+const img = @import("xpu_qwen4_kernels");
+
+const gpa = std.heap.page_allocator;
+const VD: usize = 1152;
+const VI: usize = 4304;
+const DEPTH: usize = 27;
+const PATCH: usize = 1536;
+const OUT: usize = 2560;
+const MRG: usize = 4 * VD; // 4,608: a 2 x 2 window of patches
+const P = "model.visual.";
+
+const Nv = struct { w: *anyopaque, g: f32 }; // NVFP4 widened to bf16 [n][k], and its weight_scale_2
+const Block = struct {
+    n1w: *anyopaque, n1b: *anyopaque, n2w: *anyopaque, n2b: *anyopaque,
+    qkv: dv.MxW, qkvb: *anyopaque, proj: dv.MxW, projb: *anyopaque,
+    fc1: Nv, fc1b: *anyopaque, fc2: Nv, fc2b: *anyopaque,
+};
+pub const Tower = struct {
+    patch_w: *anyopaque, patch_b: *anyopaque, pos: *anyopaque, inv: *anyopaque,
+    blocks: [DEPTH]Block,
+    mnw: *anyopaque, mnb: *anyopaque, mfc1: Nv, mfc1b: *anyopaque, mfc2: Nv, mfc2b: *anyopaque,
+    k_bf: ze.H, k_bfh: ze.H, k_embed: ze.H, k_ln: ze.H, k_rope: ze.H, k_attn: ze.H, k_res: ze.H, k_gelu: ze.H, k_out: ze.H,
+};
+
+fn bfUp(c: *ck.Ck, d: *dv.Dev, name: []const u8) !*anyopaque {
+    errdefer std.debug.print("vision: loading {s} failed\n", .{name});
+    const t = try c.get(name);
+    if (!std.mem.eql(u8, t.dtype, "BF16")) return error.BadDtype;
+    const v = try c.raw(name); // as stored (any rank: the patch embedding's weight is rank 5)
+    defer c.gpa.free(v);
+    return d.upload(v);
+}
+
+fn nm(comptime f: []const u8, args: anytype) ![]u8 {
+    return std.fmt.allocPrint(gpa, P ++ f, args);
+}
+
+const E2M1 = [16]f32{ 0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6 };
+fn e4m3(b: u8) f32 {
+    const s: f32 = if (b & 0x80 != 0) -1 else 1;
+    const e: i32 = (b >> 3) & 15;
+    const m: f32 = @floatFromInt(b & 7);
+    if (e == 0) return s * m / 8.0 * 0x1p-6;
+    return s * (1.0 + m / 8.0) * std.math.ldexp(@as(f32, 1.0), e - 7);
+}
+
+/// NVFP4 [n][k] (codes [n][k/2] low nibble first, e4m3 scales [n][ceil(k/16)], a global f32) as fp16 e2m1 x scale
+/// (at most 6 significant bits within fp16's range: exact, checked), the global kept for after the GEMM.
+fn nvUp(c: *ck.Ck, d: *dv.Dev, base: []const u8, n: usize, k: usize) !Nv {
+    errdefer std.debug.print("vision: loading {s} (NVFP4 {d} x {d}) failed\n", .{ base, n, k });
+    const wn = try std.fmt.allocPrint(gpa, "{s}.weight", .{base});
+    const sn = try std.fmt.allocPrint(gpa, "{s}.weight_scale", .{base});
+    const gn = try std.fmt.allocPrint(gpa, "{s}.weight_scale_2", .{base});
+    const codes = try c.raw(wn);
+    defer c.gpa.free(codes);
+    const sc = try c.raw(sn);
+    defer c.gpa.free(sc);
+    const g4 = try c.raw(gn); // a rank-0 F32: its 4 bytes
+    defer c.gpa.free(g4);
+    if (g4.len != 4) return error.BadShape;
+    const g = [1]f32{@bitCast(std.mem.readInt(u32, g4[0..4], .little))};
+    const kc = (k + 15) / 16;
+    if (codes.len != n * k / 2 or sc.len != n * kc) return error.BadShape;
+    const out = try gpa.alloc(u16, n * k);
+    defer gpa.free(out);
+    for (0..n) |i| for (0..k) |j| {
+        const b = codes[i * (k / 2) + j / 2];
+        const q = E2M1[if (j % 2 == 0) b & 15 else b >> 4];
+        const v = q * e4m3(sc[i * kc + j / 16]);
+        const h: f16 = @floatCast(v);
+        if (@as(f32, h) != v) return error.NotExactInFp16;
+        out[i * k + j] = @bitCast(h);
+    };
+    return .{ .w = try d.upload(std.mem.sliceAsBytes(out)), .g = g[0] };
+}
+
+fn mxUp(c: *ck.Ck, d: *dv.Dev, name: []const u8, n: usize, k: usize) !dv.MxW {
+    errdefer std.debug.print("vision: loading {s} (MXFP8 {d} x {d}) failed\n", .{ name, n, k });
+    const m = try c.mxRaw(name, n, k);
+    defer c.gpa.free(m.v);
+    defer c.gpa.free(m.s);
+    return .{ .v = try d.upload(m.v), .s = try d.upload(m.s) };
+}
+
+pub fn load(c: *ck.Ck, d: *dv.Dev) !Tower {
+    var t: Tower = undefined;
+    t.patch_w = try bfUp(c, d, P ++ "patch_embed.proj.weight"); // [1152][3][2][16][16]: the patch row's (C, T, y, x) order
+    t.patch_b = try bfUp(c, d, P ++ "patch_embed.proj.bias");
+    t.pos = try bfUp(c, d, P ++ "pos_embed.weight");
+    var inv: [18]f32 = undefined;
+    for (&inv, 0..) |*v, i| v.* = @floatCast(1.0 / std.math.pow(f64, 10000.0, @as(f64, @floatFromInt(2 * i)) / 36.0));
+    t.inv = try d.upload(std.mem.sliceAsBytes(&inv));
+    for (0..DEPTH) |b| {
+        const B = &t.blocks[b];
+        B.n1w = try bfUp(c, d, try nm("blocks.{d}.norm1.weight", .{b}));
+        B.n1b = try bfUp(c, d, try nm("blocks.{d}.norm1.bias", .{b}));
+        B.n2w = try bfUp(c, d, try nm("blocks.{d}.norm2.weight", .{b}));
+        B.n2b = try bfUp(c, d, try nm("blocks.{d}.norm2.bias", .{b}));
+        B.qkv = try mxUp(c, d, try nm("blocks.{d}.attn.qkv.weight", .{b}), 3 * VD, VD);
+        B.qkvb = try bfUp(c, d, try nm("blocks.{d}.attn.qkv.bias", .{b}));
+        B.proj = try mxUp(c, d, try nm("blocks.{d}.attn.proj.weight", .{b}), VD, VD);
+        B.projb = try bfUp(c, d, try nm("blocks.{d}.attn.proj.bias", .{b}));
+        B.fc1 = try nvUp(c, d, try nm("blocks.{d}.mlp.linear_fc1", .{b}), VI, VD);
+        B.fc1b = try bfUp(c, d, try nm("blocks.{d}.mlp.linear_fc1.bias", .{b}));
+        B.fc2 = try nvUp(c, d, try nm("blocks.{d}.mlp.linear_fc2", .{b}), VD, VI);
+        B.fc2b = try bfUp(c, d, try nm("blocks.{d}.mlp.linear_fc2.bias", .{b}));
+    }
+    t.mnw = try bfUp(c, d, P ++ "merger.norm.weight");
+    t.mnb = try bfUp(c, d, P ++ "merger.norm.bias");
+    t.mfc1 = try nvUp(c, d, P ++ "merger.linear_fc1", MRG, MRG);
+    t.mfc1b = try bfUp(c, d, P ++ "merger.linear_fc1.bias");
+    t.mfc2 = try nvUp(c, d, P ++ "merger.linear_fc2", OUT, MRG);
+    t.mfc2b = try bfUp(c, d, P ++ "merger.linear_fc2.bias");
+    const m = try d.module(img.vision[0..]);
+    t.k_bf = try d.kernel(m, "vis_to_bf16", 256);
+    t.k_bfh = try d.kernel(m, "vis_bf_to_h", 256);
+    {
+        // the patch embedding's weights as fp16 on the card (from its bf16)
+        const wb = t.patch_w;
+        t.patch_w = try d.alloc(VD * PATCH * 2);
+        try d.launch(t.k_bfh, g1(VD * PATCH), .{ wb, t.patch_w, @as(i32, @intCast(VD * PATCH)) });
+        try d.sync();
+        d.g.free(wb);
+    }
+    t.k_embed = try d.kernel(m, "vis_embed", 256);
+    t.k_ln = try d.kernel(m, "vis_ln", 256);
+    t.k_rope = try d.kernel(m, "vis_qkv_rope", 128); // a lane a dim: 72 of 128 (64 left dims 64-71 unset)
+    t.k_attn = try d.kernel(m, "vis_attn", 16);
+    t.k_res = try d.kernel(m, "vis_bias_res", 256);
+    t.k_gelu = try d.kernel(m, "vis_bias_gelu", 256);
+    t.k_out = try d.kernel(m, "vis_bias_out", 256);
+    return t;
+}
+
+fn g1(n: usize) ze.GroupCount {
+    return .{ .x = @intCast((n + 255) / 256) };
+}
+
+/// One image: pixels f32 [n][1536], its patches' rotary positions (h, w) and 4 position-table taps, to the merged
+/// rows f32 [n / 4][2560] in `rows` (device).
+/// `stop` (debug, Q4_VIS_STOP): 1 the rows before block 0, 2 after it, 3 after the last, copied to `rows` ([n][1152]).
+pub fn forward(t: *const Tower, d: *dv.Dev, pixels: *anyopaque, pos: *anyopaque, taps: *anyopaque, tapw: *anyopaque, n: usize, rows: *anyopaque, stop: u8) !void {
+    const pb = try d.alloc(n * PATCH * 2);
+    const y = try d.alloc(n * VI * 4); // the widest GEMM output (fc1)
+    const x = try d.alloc(n * VD * 4); // the residual stream
+    const xb = try d.alloc(n * VI * 2); // GEMM inputs (bf16): normed, attention out, the MLP's activation
+    const q = try d.alloc(n * VD * 4);
+    const k = try d.alloc(n * VD * 4);
+    const v = try d.alloc(n * VD * 4);
+    const ni: i32 = @intCast(n);
+    try d.launch(t.k_bf, g1(n * PATCH), .{ pixels, pb, @as(i32, @intCast(n * PATCH)) });
+    try dv.gemmF16(d, pb, t.patch_w, y, n, VD, PATCH, 0, VD);
+    try d.launch(t.k_embed, .{ .x = @intCast(n) }, .{ y, t.patch_b, t.pos, taps, tapw, x });
+    const scale: f32 = 1.0 / @sqrt(72.0);
+    if (stop == 1) return stopAt(d, x, rows, n);
+    for (t.blocks, 0..) |B, bi| {
+        try d.launch(t.k_ln, .{ .x = @intCast(n) }, .{ x, B.n1w, B.n1b, xb, @as(i32, VD) });
+        try dv.gemmMx(d, xb, B.qkv, y, n, 3 * VD, VD, 0, 3 * VD, true);
+        try d.launch(t.k_rope, .{ .x = @intCast(n), .y = 16 }, .{ y, B.qkvb, pos, t.inv, q, k, v, ni });
+        try d.launch(t.k_attn, .{ .x = @intCast(n), .y = 16 }, .{ q, k, v, xb, ni, scale });
+        try dv.gemmMx(d, xb, B.proj, y, n, VD, VD, 0, VD, true);
+        try d.launch(t.k_res, g1(n * VD), .{ y, B.projb, @as(f32, 1.0), x, @as(i32, VD), @as(i32, @intCast(n * VD)) });
+        try d.launch(t.k_ln, .{ .x = @intCast(n) }, .{ x, B.n2w, B.n2b, xb, @as(i32, VD) });
+        try dv.gemmF16(d, xb, B.fc1.w, y, n, VI, VD, 0, VI);
+        try d.launch(t.k_gelu, g1(n * VI), .{ y, B.fc1b, B.fc1.g, xb, @as(i32, VI), @as(i32, @intCast(n * VI)), @as(i32, 0) });
+        try dv.gemmF16(d, xb, B.fc2.w, y, n, VD, VI, 0, VD);
+        try d.launch(t.k_res, g1(n * VD), .{ y, B.fc2b, B.fc2.g, x, @as(i32, VD), @as(i32, @intCast(n * VD)) });
+        if (stop == 2 and bi == 0) return stopAt(d, x, rows, n);
+    }
+    if (stop == 3) return stopAt(d, x, rows, n);
+    // merger: LayerNorm a patch, 4 consecutive patches (one 2 x 2 window, the processor's order) as one 4,608 row
+    const nm4 = n / 4;
+    try d.launch(t.k_ln, .{ .x = @intCast(n) }, .{ x, t.mnw, t.mnb, xb, @as(i32, VD) });
+    try dv.gemmF16(d, xb, t.mfc1.w, y, nm4, MRG, MRG, 0, MRG);
+    const xb2 = try d.alloc(nm4 * MRG * 2);
+    try d.launch(t.k_gelu, g1(nm4 * MRG), .{ y, t.mfc1b, t.mfc1.g, xb2, @as(i32, MRG), @as(i32, @intCast(nm4 * MRG)), @as(i32, 1) });
+    try dv.gemmF16(d, xb2, t.mfc2.w, y, nm4, OUT, MRG, 0, OUT);
+    try d.launch(t.k_out, g1(nm4 * OUT), .{ y, t.mfc2b, t.mfc2.g, rows, @as(i32, OUT), @as(i32, @intCast(nm4 * OUT)) });
+    try d.sync();
+    for ([_]*anyopaque{ pb, y, x, xb, q, k, v, xb2 }) |p| d.g.free(p);
+}
+
+fn stopAt(d: *dv.Dev, x: *anyopaque, rows: *anyopaque, n: usize) !void {
+    try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, rows, x, n * VD * 4, null, 0, null));
+    try d.sync();
+}
+
+fn readFile(path: []const u8) ![]u8 {
+    const z = try std.fmt.allocPrintSentinel(gpa, "{s}", .{path}, 0);
+    defer gpa.free(z);
+    const fd = std.c.open(z.ptr, .{});
+    if (fd < 0) return error.NoFile;
+    defer _ = std.c.close(fd);
+    const end = std.c.lseek(fd, 0, std.c.SEEK.END);
+    if (end < 0) return error.ReadFailed;
+    const size: usize = @intCast(end);
+    const out = try gpa.alloc(u8, size);
+    var done: usize = 0;
+    while (done < size) {
+        const n = std.c.pread(fd, out.ptr + done, size - done, @intCast(done));
+        if (n <= 0) return error.ReadFailed;
+        done += @intCast(n);
+    }
+    return out;
+}
+
+/// Q4_MODE=vision: every imgN in Q4_VIS_DIR through the tower against the reference's rows.
+pub fn run() !void {
+    const dir = if (std.c.getenv("Q4_VIS_DIR")) |v| std.mem.span(v) else "/models/runs/vision-ref";
+    var d = try dv.Dev.open();
+    var c = try ck.Ck.open(gpa, @import("qwen4exp_l1.zig").MODEL);
+    const t0 = @import("qwen4exp_l1.zig").nowNs();
+    const tower = try load(&c, &d);
+    std.debug.print("vision: tower resident on card 0 in {d:.1} s\n", .{@as(f64, @floatFromInt(@import("qwen4exp_l1.zig").nowNs() - t0)) / 1e9});
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        const pf = try std.fmt.allocPrint(gpa, "{s}/img{d}.pixels.f32", .{ dir, i });
+        const px = readFile(pf) catch break;
+        const pos = try readFile(try std.fmt.allocPrint(gpa, "{s}/img{d}.pos", .{ dir, i }));
+        const taps = try readFile(try std.fmt.allocPrint(gpa, "{s}/img{d}.taps", .{ dir, i }));
+        const tapw = try readFile(try std.fmt.allocPrint(gpa, "{s}/img{d}.tapw", .{ dir, i }));
+        const stop: u8 = if (std.c.getenv("Q4_VIS_STOP")) |v| (std.fmt.parseInt(u8, std.mem.span(v), 10) catch 0) else 0;
+        const refname: []const u8 = switch (stop) {
+            1 => "embed",
+            2 => "block0",
+            3 => "blocklast",
+            else => "rows",
+        };
+        const refb = try readFile(try std.fmt.allocPrint(gpa, "{s}/img{d}.{s}.f32", .{ dir, i, refname }));
+        const W: usize = if (stop != 0) VD else OUT;
+        const n = px.len / (PATCH * 4);
+        const R: usize = if (stop != 0) n else n / 4;
+        const dpx = try d.upload(px);
+        const dpos = try d.upload(pos);
+        const dtaps = try d.upload(taps);
+        const dtapw = try d.upload(tapw);
+        const drows = try d.alloc(n * VD * 4);
+        const ts = @import("qwen4exp_l1.zig").nowNs();
+        try forward(&tower, &d, dpx, dpos, dtaps, dtapw, n, drows, stop);
+        const ms = @as(f64, @floatFromInt(@import("qwen4exp_l1.zig").nowNs() - ts)) / 1e6;
+        const got = try gpa.alloc(f32, R * W);
+        try d.read(drows, std.mem.sliceAsBytes(got));
+        const ref: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, refb));
+        var cmin: f64 = 1;
+        var csum: f64 = 0;
+        var maxabs: f64 = 0;
+        var e2: f64 = 0;
+        var r2: f64 = 0;
+        for (0..R) |r| {
+            var dot: f64 = 0;
+            var na: f64 = 0;
+            var nb: f64 = 0;
+            for (0..W) |j| {
+                const a: f64 = got[r * W + j];
+                const b: f64 = ref[r * W + j];
+                dot += a * b;
+                na += a * a;
+                nb += b * b;
+                maxabs = @max(maxabs, @abs(a - b));
+                e2 += (a - b) * (a - b);
+                r2 += b * b;
+            }
+            const cs = dot / @sqrt(na * nb);
+            cmin = @min(cmin, cs);
+            csum += cs;
+        }
+        std.debug.print("vision img{d} ({s}): {d} patches -> {d} rows in {d:.1} ms; vs the fp32 reference: cosine mean {d:.6} min {d:.6}, rel L2 {e:.3}, max abs {e:.3}\n", .{ i, refname, n, R, ms, csum / @as(f64, @floatFromInt(R)), cmin, @sqrt(e2 / r2), maxabs });
+    }
+    std.debug.print("vision: {d} images\n", .{i});
+}
