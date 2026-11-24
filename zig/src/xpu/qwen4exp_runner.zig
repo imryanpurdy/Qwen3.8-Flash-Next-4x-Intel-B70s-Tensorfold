@@ -105,6 +105,10 @@ pub const drafter = struct {
     }
 };
 
+/// Image input (--vision): the shared Qwen-VL geometry, and the checkpoint's vision config.
+pub const qwen_vl = @import("core").qwen_vl;
+pub const visionConfig = @import("qwen4exp_vision.zig").config;
+
 pub const Runner = struct {
     gen: ?*l1.Gen = null,
     gen4: ?*tp4.Gen4 = null,
@@ -351,6 +355,9 @@ pub const Runner = struct {
                 for (n, 0..) |t, i| nx[i] = @intCast(t);
                 break :blk nx[0..n.len];
             } else null;
+            // an image prompt's chunk: its rows' M-RoPE offsets and the tower's rows over its pads (visBegin)
+            if (chunk) try tp4.visBeforeChunk(g4, r.slot, r.pos, ids.len);
+            defer if (chunk) tp4.visAfterChunk(g4);
             try tp4.forwardRowsNext(g4, r.ids32[0..ids.len], ids.len, r.pos, want, r.logit_rows, nxs);
             if (g4.head != null and chunk) {
                 // a prompt chunk: the head's rows for it (one-row steps are the lane rounds', absorbed by drafts())
@@ -374,6 +381,30 @@ pub const Runner = struct {
             at = end;
         }
         r.store();
+    }
+
+    /// --vision: the image tower on card 3 (card 0 holds the most; load it before the KV pool takes what is left).
+    pub fn visionOpen(r: *Runner) !void {
+        const g4 = r.gen4 orelse return error.NoVision;
+        try tp4.visionOpen(g4, 3);
+    }
+    pub fn hasVision(r: *const Runner) bool {
+        const g4 = r.gen4 orelse return false;
+        return g4.tower != null;
+    }
+    /// The selected slot's prompt pass begins with these images (none: text, its positions its own).
+    pub fn visBegin(r: *Runner, ids: []const u32, images: anytype) !void {
+        const g4 = r.gen4 orelse return if (images.len == 0) {} else error.NoVision;
+        try tp4.visBegin(g4, r.slot, ids, images);
+    }
+    /// The selected slot's prompt is in: decode rows take its images' position offset.
+    pub fn visEnd(r: *Runner) !void {
+        const g4 = r.gen4 orelse return;
+        try tp4.visEnd(g4, r.slot);
+    }
+    pub fn visDrop(r: *Runner, slot: u32) void {
+        const g4 = r.gen4 orelse return;
+        tp4.visDrop(g4, slot);
     }
 
     /// One decode row: `token` at the slot's position.

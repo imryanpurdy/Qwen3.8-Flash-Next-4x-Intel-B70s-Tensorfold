@@ -198,8 +198,10 @@ pub const Gen4 = struct {
     hdump: ?[]const u8 = null,
     boff_live: bool = false, // the prompt chunk's qsa_pool reads cd.boff (an image prompt; text: null, offsets 0)
     rope_word: [MAXS]u64 = @splat(0), // each slot's decode rows' packed M-RoPE offsets (ropeWord; zero for text)
-    vis: ?*const Vis = null, // the active prompt's images: their rows replace the pads' embeddings
-    vis_rows: [R]?*anyopaque = @splat(null), // [rows x cols][D] bf16, on every card
+    vis: ?*const Vis = null, // the prompt chunk being run's images: their rows replace the pads' embeddings
+    vis_slot: [MAXS]?*Vis = @splat(null), // each filling slot's image prompt (visBegin .. visEnd)
+    tower: ?*@import("qwen4exp_vision.zig").Tower = null, // --vision: the image tower, on card tower_card
+    tower_card: usize = R - 1,
     hostpos: bool = false, // Q4_TP_HOSTPOS: the position-as-argument path (the A/B for the recorded one)
     plerun: bool = false, // Q4_PLE_RUN: Ple.run (host syncs, pointer swap) instead of gatherHost + appendBlock
     graphs: [MAXS]?Graph = @splat(null), // each slot's recorded decode step (Q4_TP_GRAPH)
@@ -989,6 +991,7 @@ const vis_ids: core.qwen_vl.rope.Ids = .{ .start = VISION_START, .image = IMAGE_
 pub const Vis = struct {
     lay: Layout,
     first: [core.qwen_vl.rope.max_images]usize = undefined,
+    rows: [R]?*anyopaque = @splat(null), // the images' rows, bf16 [total][D], on every card
 
     pub fn init(prompt: []const u32, images: anytype) !Vis {
         var v: Vis = .{ .lay = try Layout.init(prompt, images, vis_ids, 2) };
@@ -1043,6 +1046,72 @@ fn visChunk(g: *Gen4, sl: usize, s: *const Vis, pos0: usize, rows: usize) !void 
     for (b0..b1) |b| bw[b - b0] = ropeWord(s.offsets(4 * b));
     for (0..R) |r| try g.dev(r).copyIn(g.cd[r].boff.?, std.mem.sliceAsBytes(&bw));
     g.boff_live = true;
+}
+
+/// --vision: the image tower resident on `card` (before the KV pool is sized, so the pool leaves it room).
+pub fn visionOpen(g: *Gen4, card: usize) !void {
+    const vis = @import("qwen4exp_vision.zig");
+    const t = try gpa.create(vis.Tower);
+    t.* = try vis.load(g.c, g.dev(card));
+    g.tower = t;
+    g.tower_card = card;
+}
+
+/// Slot `sl`'s prompt pass begins: with images (fields pixels, gh, gw, at, tokens in prompt order), each through
+/// the tower and its rows onto every card, the prompt's M-RoPE layout kept for its chunks; without, the slot's rows
+/// back at their own positions (a slot an image request used before).
+pub fn visBegin(g: *Gen4, sl: usize, prompt: []const u32, images: anytype) !void {
+    visDrop(g, sl);
+    if (images.len == 0) {
+        if (g.rope_word[sl] != 0) try g.setRopeWord(sl, 0);
+        return;
+    }
+    const tower = g.tower orelse return error.NoVision;
+    const vis = @import("qwen4exp_vision.zig");
+    const v = try gpa.create(Vis);
+    errdefer gpa.destroy(v);
+    v.* = try Vis.init(prompt, images);
+    var total: usize = 0;
+    for (images) |im| total += im.tokens;
+    const f = try gpa.alloc(f32, total * D);
+    defer gpa.free(f);
+    const tv = l1.nowNs();
+    for (images, 0..) |im, i| try vis.encodePixels(tower, g.dev(g.tower_card), im.pixels, im.gh, im.gw, f[v.first[i] * D ..][0 .. @as(usize, im.tokens) * D]);
+    const bf = try gpa.alloc(u16, f.len);
+    defer gpa.free(bf);
+    for (f, bf) |x, *y| y.* = ck.toBf16(x);
+    errdefer for (v.rows, 0..) |p, r| if (p) |q| g.dev(r).g.free(q);
+    for (0..R) |r| v.rows[r] = try g.dev(r).upload(std.mem.sliceAsBytes(bf));
+    g.vis_slot[sl] = v;
+    dv.ran("vis_tower");
+    std.log.info("flash vision: slot {d}: {d} images, {d} rows through the tower in {d:.0} ms", .{ sl, images.len, total, @as(f64, @floatFromInt(l1.nowNs() - tv)) / 1e6 });
+}
+
+/// Slot `sl`'s prompt is in: its decode rows at their position plus the layout's offset, the image rows freed.
+pub fn visEnd(g: *Gen4, sl: usize) !void {
+    const v = g.vis_slot[sl] orelse return;
+    try g.setRopeWord(sl, ropeWord(@splat(v.delta())));
+    visDrop(g, sl);
+}
+
+/// Slot `sl`'s image prompt dropped (a cancelled pass, a released slot); its rope word stays for visBegin.
+pub fn visDrop(g: *Gen4, sl: usize) void {
+    const v = g.vis_slot[sl] orelse return;
+    for (v.rows, 0..) |p, r| if (p) |q| g.dev(r).g.free(q);
+    gpa.destroy(v);
+    g.vis_slot[sl] = null;
+}
+
+/// Before prompt chunk [pos0, pos0 + rows) of the selected slot: its images' rows and offsets (visChunk) if it has
+/// any; `visAfterChunk` after it.
+pub fn visBeforeChunk(g: *Gen4, sl: usize, pos0: usize, rows: usize) !void {
+    const v = g.vis_slot[sl] orelse return;
+    try visChunk(g, sl, v, pos0, rows);
+    g.vis = v;
+}
+pub fn visAfterChunk(g: *Gen4) void {
+    g.vis = null;
+    g.boff_live = false;
 }
 
 fn allocSlot(g: *Gen4, r: usize, sl: usize) !void {
@@ -1736,7 +1805,7 @@ fn bodyB(g: *Gen4, ids: []const i32, rows: usize, pos0: usize, want: usize, batc
             const hi = @min(pos0 + rows, @as(usize, sp.at) + @as(usize, sp.rows) * sp.cols);
             if (lo >= hi) continue;
             dv.ran("vis_embed");
-            const src = dv.off(g.vis_rows[r].?, (v.first[i] + lo - sp.at) * D * 2);
+            const src = dv.off(v.rows[r].?, (v.first[i] + lo - sp.at) * D * 2);
             try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, dv.off(cd.e, (lo - pos0) * D * 2), src, (hi - lo) * D * 2, null, 0, null));
         };
         try dv.embedStreams(d, cd.rid, cd.e, cd.a.h, rows);
@@ -4090,6 +4159,16 @@ pub fn runGen4() !void {
             @memcpy(std.mem.sliceAsBytes(rows), raw);
             dv.ran("vis_ref_rows");
             break :blk vis.Encoded{ .rows = rows, .grid = .{ @intCast(@divExact(gr[1], 2)), @intCast(@divExact(gr[2], 2)) } };
+        } else if (std.mem.endsWith(u8, std.mem.span(v), ".png")) blk: {
+            // a PNG: the server's path (core/picture's decode and the processor's patches, the host tables)
+            const tower = try vis.load(&c, g.dev(0));
+            const vc = try vis.config(l1.MODEL);
+            const png = try l1.readWhole(std.mem.span(v));
+            const p = try core.qwen_vl.geometry.prepare(std.Io.Threaded.global_single_threaded.io(), gpa, png, vc, 16384);
+            const rows = try gpa.alloc(f32, @as(usize, p.tokens) * D);
+            try vis.encodePixels(&tower, g.dev(0), p.pixels, p.gh, p.gw, rows);
+            dv.ran("vis_tower");
+            break :blk vis.Encoded{ .rows = rows, .grid = .{ p.gh / 2, p.gw / 2 } };
         } else blk: {
             const tower = try vis.load(&c, g.dev(0));
             dv.ran("vis_tower");
@@ -4106,7 +4185,7 @@ pub fn runGen4() !void {
         const bf = try gpa.alloc(u16, enc.rows.len);
         defer gpa.free(bf);
         for (enc.rows, bf) |x, *y| y.* = ck.toBf16(x);
-        for (0..R) |r| g.vis_rows[r] = try g.dev(r).upload(std.mem.sliceAsBytes(bf));
+        for (0..R) |r| vp.rows[r] = try g.dev(r).upload(std.mem.sliceAsBytes(bf));
         g.vis = s;
         std.debug.print("gen4: image {s}: {d} x {d} rows at {d} (tower {d:.0} ms with its load), decode offset {d}\n", .{ std.mem.span(v), enc.grid[0], enc.grid[1], at, @as(f64, @floatFromInt(l1.nowNs() - tv)) / 1e6, s.delta() });
     }

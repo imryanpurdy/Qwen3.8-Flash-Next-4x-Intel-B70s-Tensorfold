@@ -13,6 +13,12 @@ const Allocator = std.mem.Allocator;
 const ring = 64;
 const TAP_ROW = 5 * xq.D * 2; // bf16 [5 D]
 
+/// The prompt as the host tier's keys name it: the stream's cache key (each image's rows by its image), else its
+/// prompt; two images of one grid never share a key.
+fn keyOf(s: *const lanes.Stream) []const u32 {
+    return if (s.key.len == s.prompt().len and s.key.len > 0) s.key else s.prompt();
+}
+
 /// A kept prompt state (prompt cache): the slot's states after `at` tokens and its DFlash2 context. `id` names it in
 /// the host tier's ledger and `key` is the hash of the prompt prefix it stands after, so a demoted state is found again
 /// by the exact prefix (never another prompt's rows).
@@ -330,11 +336,14 @@ pub const Lanes = struct {
                     }
                 }
             } else s.reuse_failed = true;
-        } else if (b.hostTake(slot, ids)) |at_host| { // no VRAM state: a demoted one, promoted back
+        } else if (b.hostTake(slot, keyOf(s))) |at_host| { // no VRAM state: a demoted one, promoted back
             at = at_host;
             s.cached = at_host;
         }
         if (b.drafter != null) b.prompt_skip = @intCast((ids.len -| xq.drafter.WIN) -| at);
+        // the stream's images through the tower and its M-RoPE layout for the chunks (none: text positions)
+        try r.select(slot);
+        try r.visBegin(ids, s.images);
         return at;
     }
 
@@ -363,6 +372,8 @@ pub const Lanes = struct {
     fn finishSlot(b: *Lanes, s: *lanes.Stream, slot: u32) !void {
         const r = b.runner;
         b.prompt_skip = 0;
+        try r.select(slot);
+        try r.visEnd(); // an image prompt's decode rows past its images: their position offset
         if (s.sampling != null or s.grammar != null) {
             const row = try r.logits();
             const keep = b.first_logits[slot] orelse try b.gpa.alloc(f32, row.len);
@@ -386,7 +397,7 @@ pub const Lanes = struct {
         errdefer b.runner.dropSnap(k.snap);
         k.id = b.next_kept;
         b.next_kept +%= 1;
-        k.key = snap_host.prefixHash(s.prompt(), at);
+        k.key = snap_host.prefixHash(keyOf(s), at);
         b.ledger.add(k.id, k.key, at, b.keptBytes(k)) catch {}; // full: the state stays VRAM-only, freed on drop
         if (b.drafter) |d| {
             const buf = try b.runner.d.alloc_(Drafter.ctxBytes());
@@ -925,6 +936,7 @@ pub const Lanes = struct {
         b.settle() catch {};
         const slot = b.slotOf(s) orelse return;
         b.fill_at[slot] = null;
+        b.runner.visDrop(slot); // a cancelled image prompt's rows
         if (!b.unspill(slot)) {
             b.dead[slot] = true;
             b.owners[slot] = null;

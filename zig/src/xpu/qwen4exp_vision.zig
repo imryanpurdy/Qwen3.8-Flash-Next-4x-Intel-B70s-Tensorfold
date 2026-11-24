@@ -213,6 +213,31 @@ fn readFile(path: []const u8) ![]u8 {
     return out;
 }
 
+/// One prepared image (core/qwen_vl/geometry's patches, a gh x gw grid in merge order) through the tower on `d`:
+/// its merged rows f32 [gh / 2 x gw / 2][2560] into `out` on the host.
+pub fn encodePixels(t: *const Tower, d: *dv.Dev, pixels: []const f32, gh: u32, gw: u32, out: []f32) !void {
+    const n: usize = @as(usize, gh) * gw;
+    if (pixels.len != n * PATCH or out.len != n / 4 * OUT or gh % 2 != 0 or gw % 2 != 0) return error.BadImage;
+    const tb = try tables(gh, gw, 48);
+    defer {
+        gpa.free(tb.pos);
+        gpa.free(tb.taps);
+        gpa.free(tb.tapw);
+    }
+    const dpx = try d.upload(std.mem.sliceAsBytes(pixels));
+    defer d.g.free(dpx);
+    const dpos = try d.upload(std.mem.sliceAsBytes(tb.pos));
+    defer d.g.free(dpos);
+    const dtaps = try d.upload(std.mem.sliceAsBytes(tb.taps));
+    defer d.g.free(dtaps);
+    const dtapw = try d.upload(std.mem.sliceAsBytes(tb.tapw));
+    defer d.g.free(dtapw);
+    const drows = try d.alloc(n * VD * 4);
+    defer d.g.free(drows);
+    try forward(t, d, dpx, dpos, dtaps, dtapw, n, drows, 0);
+    try d.read(drows, std.mem.sliceAsBytes(out));
+}
+
 /// One image of tools/fn_ref/vision_ref.py's dump (`prefix`.pixels.f32 / .pos / .taps / .tapw / .grid) through the
 /// tower on `d`: its merged rows f32 [rows x cols][2560] on the host, and the merged grid (rows, cols).
 pub const Encoded = struct { rows: []f32, grid: [2]usize };

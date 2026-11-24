@@ -6,6 +6,9 @@ const lanes = @import("lanes");
 const fq = @import("xpu_flash");
 const FlashLanes = @import("xpu_flash_lanes.zig").Lanes;
 const sampling = lanes.sampling;
+const vl = fq.qwen_vl;
+// the tokens the chat template wraps an image in: vision_start, image_pad, vision_end (text that spells one stays text)
+const vis_markers = [3]u32{ 248053, 248056, 248054 };
 const Allocator = std.mem.Allocator;
 
 fn pickCtx(ctx: *anyopaque, row: []const f32, position: u64, s: api.Sampling) !u32 {
@@ -66,6 +69,8 @@ const Served = struct {
     core: lanes.Engine,
     host: api.LaneHost,
     cache: ?api.prompt_cache.Store = null,
+    io: std.Io = undefined,
+    vis_cfg: ?vl.Config = null, // --vision: the checkpoint's processor settings (prepareImage)
 
     fn close(ptr: *anyopaque) void {
         const h: *Served = @ptrCast(@alignCast(ptr));
@@ -106,6 +111,13 @@ const Snaps = struct {
 fn gib(v: ?f64, default: f64) u64 {
     const g = v orelse default;
     return if (g > 0) std.math.lossyCast(u64, g * (1 << 30)) else 0;
+}
+
+/// --vision: an image's bytes as the tower's input (core/picture's decode, the processor's resize and patches).
+fn prepareImage(ctx: *anyopaque, a: Allocator, bytes: []const u8, max_tokens: u32) anyerror!api.PreparedImage {
+    const h: *Served = @ptrCast(@alignCast(ctx));
+    const p = try vl.geometry.prepare(h.io, a, bytes, h.vis_cfg.?, max_tokens);
+    return .{ .pixels = p.pixels, .gh = p.gh, .gw = p.gw, .tokens = p.tokens, .hash = p.hash };
 }
 
 /// /proc/meminfo's MemAvailable, bytes.
@@ -154,6 +166,22 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         problem.* = try std.fmt.allocPrint(a, "the XPU engine could not load {s}: {s}", .{ o.dir, @errorName(err) });
         return null;
     };
+    // --vision: the image tower before the VRAM read below, so the KV pool leaves it room
+    var vis_cfg: ?vl.Config = null;
+    if (o.vision != null) {
+        vis_cfg = fq.visionConfig(o.dir) catch |err| {
+            problem.* = try std.fmt.allocPrint(a, "--vision: {s} has no image tower the XPU engine reads ({s})", .{ o.dir, @errorName(err) });
+            return null;
+        };
+        if (vis_cfg.?.out_hidden != fq.D or vis_cfg.?.image_token != vis_markers[1] or vis_cfg.?.vision_start != vis_markers[0] or vis_cfg.?.vision_end != vis_markers[2]) {
+            problem.* = try std.fmt.allocPrint(a, "--vision: {s}'s vision config is not Flash-Next's (output width or image tokens differ)", .{o.dir});
+            return null;
+        }
+        runner.visionOpen() catch |err| {
+            problem.* = try std.fmt.allocPrint(a, "--vision: the XPU engine could not load the image tower: {s}", .{@errorName(err)});
+            return null;
+        };
+    }
     var budget = gib(o.prompt_cache_gib, 2.0);
     // what every card has left after load: the prompt-cache clamp and the KV pool both depend on it, so a failed
     // read refuses the start (fail closed), never a skipped clamp
@@ -204,6 +232,8 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     gpa_box.* = gpa;
     h.gpa = gpa;
     h.cache = null;
+    h.io = io;
+    h.vis_cfg = vis_cfg;
     h.back = .{ .gpa = gpa, .runner = runner, .drafter = null, .pick = pickCtx, .pick_ctx = gpa_box, .slots = slots };
     h.back.ledger = @import("xpu_qwen27").snap_host.Ledger.init(host_budget);
     h.back.steps = if (std.c.getenv("TF_FLASH_STEPS")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
@@ -245,6 +275,13 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     // stepped prompts: decoders get half the wall time while a long prompt fills (the lane host default, all of it to
     // the prompt, left 14 streams at 0.6 tok/s beside a 200K prefill); --decode-share overrides
     h.host = api.LaneHost.init(gpa, io, &h.core, .{ .name = "flash-next-xpu", .draft_sources = .{ .drafter = null, .mtp = runner.hasHead() }, .lanes = slots, .context_window = context, .prefill_step = 0, .structures = true, .admit = .{ .ctx = &h.back, .fits = poolFits }, .decode_share = if (h.back.steps) 0.5 else null });
+    if (vis_cfg) |c| {
+        const vo = o.vision.?;
+        // v1 tower attention is scalar (O(patches^2)): 1,024 image tokens a request unless --vision-image-tokens says
+        const tokens: u32 = if (vo.image_tokens_set) vo.image_tokens else @min(vo.image_tokens, 1024);
+        h.host.info_.vision = .{ .ctx = h, .prepare = prepareImage, .image_token = c.image_token, .markers = &vis_markers, .image_tokens = tokens, .max_images = vo.max_images, .explain = vl.geometry.problem };
+        std.log.info("flash-next-xpu: image input on (tower on card 3): {d} image tokens and {d} images a request", .{ tokens, vo.max_images });
+    }
     if (budget > 0) {
         h.cache = api.prompt_cache.Store.init(gpa, .{ .ptr = h, .vtable = &.{ .bytes = Snaps.bytes, .save = Snaps.save, .restore = Snaps.restore, .drop = Snaps.drop } }, .{ .planned = true, .grid = 64 }, budget);
         h.host.cache = &h.cache.?;
