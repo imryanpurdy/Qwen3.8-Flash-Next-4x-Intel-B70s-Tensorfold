@@ -71,7 +71,19 @@ KERNEL(256) void attn_prep(global const half *P, global const ushort *QN, global
 
   // MT (if non-null): several streams, one row each: caches MT[8t], MT[8t + 1], position POS[t], where K, V go.
   const int t = get_group_id(0), sg = get_sub_group_id(), lane = get_sub_group_local_id();
-  const float pos = (float)(MT ? POS[t] : p0 + (TREE ? TREE[t * 17] & 255 : t));
+  const int ipos = MT ? POS[t] : p0 + (TREE ? TREE[t * 17] & 255 : t);
+  const float pos = (float)ipos;
+#ifdef Q4_ROPE_MT
+  // M-RoPE (images): with MT, the row's table word 4 packs its rope offsets from POS on the t, h, w axes (21-bit
+  // signed fields from bit 0, 21, 42; all zero for text, whose rope is POS: the same bits as without the word)
+  int ro0 = 0, ro1 = 0, ro2 = 0;
+  if (MT) {
+    const long rw = (long)MT[t * 8 + 4];
+    ro0 = (int)((rw << 43) >> 43);
+    ro1 = (int)((rw << 22) >> 43);
+    ro2 = (int)((rw << 1) >> 43);
+  }
+#endif
   const int wf = MT ? (int)MT[t * 8 + 6] : 0;
   const long krow = MT ? (TREE ? POS[wf] + t - wf : POS[t]) : p0 + t; // cache row where K and V go
   if (MT) {
@@ -105,6 +117,10 @@ KERNEL(256) void attn_prep(global const half *P, global const ushort *QN, global
       const int j = i * 16 + lane;
       const int ax = (j % 3 == 1 && j < 33) ? 1 : (j % 3 == 2 && j < 30) ? 2 : 0;
       const float ang = (ROPE ? (float)ROPE[t * 3 + ax] : pos) * INVF[j], c = cos(ang), s = sin(ang);
+#elif defined(Q4_ROPE_MT)
+      const int j = i * 16 + lane;
+      const int ro = (j % 3 == 1 && j < 33) ? ro1 : (j % 3 == 2 && j < 30) ? ro2 : ro0;
+      const float ang = (float)(ipos + ro) * INVF[j], c = cos(ang), s = sin(ang);
 #else
       const float ang = pos * INVF[i * 16 + lane], c = cos(ang), s = sin(ang);
 #endif

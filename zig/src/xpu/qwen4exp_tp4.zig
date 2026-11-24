@@ -126,6 +126,7 @@ pub const Card = struct {
     ga: dv.GdnA,
     aa: dv.AttnA,
     qsa: l1.Qsa,
+    boff: ?*anyopaque = null, // [TMAX / 4 + 2] u64: an image prompt chunk's blocks' packed M-RoPE offsets (boff_live)
     pout: *anyopaque,
     logits: *anyopaque,
     pick: *anyopaque,
@@ -195,6 +196,10 @@ pub const Gen4 = struct {
     pleIdsNext: [TMAX][16]usize = undefined, // the next prompt chunk's n-gram ids (forwardRowsNext's prefetch)
     xcheck: bool = false,
     hdump: ?[]const u8 = null,
+    boff_live: bool = false, // the prompt chunk's qsa_pool reads cd.boff (an image prompt; text: null, offsets 0)
+    rope_word: [MAXS]u64 = @splat(0), // each slot's decode rows' packed M-RoPE offsets (ropeWord; zero for text)
+    vis: ?VisSpan = null, // the active prompt's image (Q4_VIS_IMAGE): its rows replace the pads' embeddings
+    vis_rows: [R]?*anyopaque = @splat(null), // [rows x cols][D] bf16, on every card
     hostpos: bool = false, // Q4_TP_HOSTPOS: the position-as-argument path (the A/B for the recorded one)
     plerun: bool = false, // Q4_PLE_RUN: Ple.run (host syncs, pointer swap) instead of gatherHost + appendBlock
     graphs: [MAXS]?Graph = @splat(null), // each slot's recorded decode step (Q4_TP_GRAPH)
@@ -399,10 +404,48 @@ pub const Gen4 = struct {
             try g.resetStates();
         }
         try g.select(0);
+        // Q4_ROPE_TEST=a,b,c (the M-RoPE plumbing's invariance test): every row's rope at its position plus (a, b, c)
+        // on the t, h, w axes, prompt and decode, every slot. Rope is relative, so the logits barely move unless a
+        // rope site misses the offsets (Q4_ROPE_TEST_BREAK=1 leaves the prompt's pooled keys unshifted: the control)
+        if (std.c.getenv("Q4_ROPE_TEST")) |v| {
+            var o: [3]i32 = .{ 0, 0, 0 };
+            var it = std.mem.tokenizeScalar(u8, std.mem.span(v), ',');
+            for (&o) |*x| x.* = try std.fmt.parseInt(i32, it.next() orelse return error.BadRopeTest, 10);
+            const w = ropeWord(o);
+            for (0..nslots) |sl| try g.setRopeWord(sl, w);
+            if (std.c.getenv("Q4_ROPE_TEST_BREAK") == null) {
+                var bw: [TMAX / 4 + 2]u64 = @splat(w);
+                for (0..R) |r| try g.dev(r).copyIn(g.cd[r].boff.?, std.mem.sliceAsBytes(&bw));
+                g.boff_live = true;
+            }
+            dv.ran("rope_test");
+            std.debug.print("tp4: Q4_ROPE_TEST offsets {d} {d} {d} (word {x})\n", .{ o[0], o[1], o[2], w });
+        }
         for (0..R) |r| std.debug.print("tp4: card {d} allocated {d:.2} GiB (context {d})\n", .{ r, @as(f64, @floatFromInt(g.dev(r).g.deviceBytes())) / (1 << 30), l1.ctx_len });
         try l1.vramGuard(&g.tp.devs);
         std.debug.print("tp4: model resident, {d:.1} s\n", .{@as(f64, @floatFromInt(l1.nowNs() - t0)) / 1e9});
         return g;
+    }
+
+    /// Slot `sl`'s decode rows at their position plus the offsets packed in `w` (ropeWord): word 4 of every row of
+    /// its attention and head tables (the single-stream paths) and of its rows in the batched tables (fillTables).
+    pub fn setRopeWord(g: *Gen4, sl: usize, w: u64) !void {
+        g.rope_word[sl] = w;
+        return g.writeRopeRows(sl, &.{}, w);
+    }
+
+    /// Word 4 of the slot's attention and head table rows: rows[t] for t < rows.len, `rest` after.
+    pub fn writeRopeRows(g: *Gen4, sl: usize, rows: []const u64, rest: u64) !void {
+        const words = try gpa.alloc(u64, TMAX * 8);
+        defer gpa.free(words);
+        for (0..R) |r| for (0..NLH) |li| {
+            if (!(l1.isAttnLayer(li) or (li == HL and g.mtp))) continue;
+            const mt = g.st[r][sl].mt[li] orelse continue;
+            const d = g.dev(r);
+            try d.read(mt, std.mem.sliceAsBytes(words));
+            for (0..TMAX) |t| words[t * 8 + 4] = if (t < rows.len) rows[t] else rest;
+            try d.copyIn(mt, std.mem.sliceAsBytes(words));
+        };
     }
 
     /// Slot `sl`'s rows below `tokens` mapped before this returns (the mapper maps them; kvp.Pool.need).
@@ -865,6 +908,7 @@ fn initCard(g: *Gen4, r: usize) !void {
         .ahi = try d.alloc(TMAX * 96 * 2),
         .alo = try d.alloc(TMAX * 96 * 2),
     };
+    cd.boff = try d.alloc((TMAX / 4 + 2) * 8);
     {
         var invf: [32]f32 = undefined;
         for (&invf, 0..) |*f, i| f.* = @floatCast(std.math.pow(f64, 1e7, -@as(f64, @floatFromInt(i)) / 32.0));
@@ -914,6 +958,83 @@ fn attnSlices(q: *const l1.Qsa) usize {
 
 /// Slot `sl`'s own state on card r: GDN state and conv window a GDN layer; K/V, the MT table and the indexer
 /// caches an attention layer, all at the full context.
+/// M-RoPE offsets (t, h, w) from a row's position as stream-table word 4: 21-bit two's-complement fields at bits 0,
+/// 21, 42 (attn_prep's Q4_ROPE_MT, qsa.cl's word_off); zero is text.
+pub fn ropeWord(o: [3]i32) u64 {
+    var w: u64 = 0;
+    for (o, 0..) |x, i| w |= (@as(u64, @as(u32, @bitCast(x))) & 0x1fffff) << @intCast(21 * i);
+    return w;
+}
+
+test "ropeWord packs three signed offsets" {
+    try std.testing.expectEqual(@as(u64, 0), ropeWord(.{ 0, 0, 0 }));
+    const w = ropeWord(.{ -1, 5, -1048576 });
+    const sw: i64 = @bitCast(w);
+    try std.testing.expectEqual(@as(i64, -1), (sw << 43) >> 43);
+    try std.testing.expectEqual(@as(i64, 5), (sw << 22) >> 43);
+    try std.testing.expectEqual(@as(i64, -1048576), (sw << 1) >> 43);
+}
+
+/// One image in a prompt: its merged rows x cols places from prompt row `at`, all at M-RoPE base `base` (get_rope_index:
+/// the text before it counts up, the image sits at one t, text resumes past its larger side).
+const IMAGE_PAD: u32 = 248056; // the checkpoint's image_token_id, vision_start / vision_end around a run of them
+const VISION_START: u32 = 248053;
+const VISION_END: u32 = 248054;
+
+pub const VisSpan = struct {
+    at: usize,
+    rows: usize,
+    cols: usize,
+    base: i32,
+
+    pub fn n(s: VisSpan) usize {
+        return s.rows * s.cols;
+    }
+    /// Rows past the image rotate at their index plus this, on every axis.
+    pub fn delta(s: VisSpan) i32 {
+        return s.base + @as(i32, @intCast(@max(s.rows, s.cols))) - @as(i32, @intCast(s.at + s.n()));
+    }
+    /// Row p's M-RoPE offsets from p (t, h, w).
+    pub fn offsets(s: VisSpan, p: usize) [3]i32 {
+        if (p < s.at) return .{ 0, 0, 0 };
+        const k = p - s.at;
+        if (k >= s.n()) return @splat(s.delta());
+        const pi: i32 = @intCast(p);
+        return .{ s.base - pi, s.base + @as(i32, @intCast(k / s.cols)) - pi, s.base + @as(i32, @intCast(k % s.cols)) - pi };
+    }
+    /// The image rows among [pos0, pos0 + rows): (row in the chunk, row in the image, count).
+    pub fn overlap(s: VisSpan, pos0: usize, rows: usize) ?[3]usize {
+        const lo = @max(pos0, s.at);
+        const hi = @min(pos0 + rows, s.at + s.n());
+        if (lo >= hi) return null;
+        return .{ lo - pos0, lo - s.at, hi - lo };
+    }
+};
+
+test "VisSpan: get_rope_index's positions" {
+    const s: VisSpan = .{ .at = 4, .rows = 14, .cols = 14, .base = 4 };
+    try std.testing.expectEqual([3]i32{ 0, 0, 0 }, s.offsets(3));
+    try std.testing.expectEqual([3]i32{ 0, 0, 0 }, s.offsets(4)); // (4, 4, 4)
+    try std.testing.expectEqual([3]i32{ -1, -1, 0 }, s.offsets(5)); // (4, 4, 5)
+    try std.testing.expectEqual([3]i32{ -14, -13, -14 }, s.offsets(18)); // (4, 5, 4)
+    try std.testing.expectEqual(@as(i32, -182), s.delta()); // row 200 at 18
+    try std.testing.expectEqual([3]i32{ -182, -182, -182 }, s.offsets(200));
+}
+
+/// The prompt chunk [pos0, pos0 + rows) of slot sl under an image: each row's offsets into word 4 of its row of
+/// the slot's attention tables, and the packed offsets of the blocks it completes (from pos0 / 4) into cd.boff.
+fn visChunk(g: *Gen4, sl: usize, s: VisSpan, pos0: usize, rows: usize) !void {
+    var words: [TMAX]u64 = undefined;
+    for (0..rows) |t| words[t] = ropeWord(s.offsets(pos0 + t));
+    try g.writeRopeRows(sl, words[0..rows], ropeWord(@splat(s.delta())));
+    var bw: [TMAX / 4 + 2]u64 = @splat(0);
+    const b0 = pos0 / 4;
+    const b1 = (pos0 + rows) / 4;
+    for (b0..b1) |b| bw[b - b0] = ropeWord(s.offsets(4 * b));
+    for (0..R) |r| try g.dev(r).copyIn(g.cd[r].boff.?, std.mem.sliceAsBytes(&bw));
+    g.boff_live = true;
+}
+
 fn allocSlot(g: *Gen4, r: usize, sl: usize) !void {
     const d = g.dev(r);
     var st: SlotSt = .{};
@@ -1218,7 +1339,7 @@ fn attnCard(g: *Gen4, r: usize, li: usize, rows: usize, pos0: usize) !void {
     // the indexer, replicated: the same selections on every card
     const q = &cd.qsa;
     try dv.gemmMx(d, cd.a.mixed, (L.iqk orelse return error.NotLoaded), q.ip, rows, 640, D, 1, 640, false);
-    const sparse = try q.runAfterProj(d, li, (L.gq orelse return error.NotLoaded), (L.gk orelse return error.NotLoaded), cd.aa.invf, rows, pos0, if (g.hostpos) null else cd.aa.pos);
+    const sparse = try q.runAfterProj(d, li, (L.gq orelse return error.NotLoaded), (L.gk orelse return error.NotLoaded), cd.aa.invf, rows, pos0, if (g.hostpos) null else cd.aa.pos, if (g.hostpos) null else cd.mt[li], if (g.boff_live) cd.boff else null);
     // q|gate, k, v in one launch (the same row layout; every one-row GEMV variant keeps a column's sum)
     if (std.c.getenv("Q4_QKV_SPLIT") == null and rows <= 8) {
         try dv.gemmMx(d, cd.a.mixed, L.aqkv orelse return error.NotLoaded, cd.aa.p, rows, ATT_IN_L, D, 2, ATT_IN_L, false);
@@ -1599,6 +1720,11 @@ fn bodyB(g: *Gen4, ids: []const i32, rows: usize, pos0: usize, want: usize, batc
         try d.launch(cd.kgather, .{ .x = @intCast(D / 256), .y = @intCast(rows) }, .{
             cd.ids, g.vs.emb[0], g.vs.emb[1], g.vs.emb[2], g.vs.emb[3], @as(i32, @intCast(VOCAB_PER)), cd.e, @as(i32, D),
         });
+        // an image prompt's rows among these: the tower's rows over the pads' embeddings (the lists are in order)
+        if (batch == null) if (g.vis) |s| if (s.overlap(pos0, rows)) |o| {
+            dv.ran("vis_embed");
+            try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, dv.off(cd.e, o[0] * D * 2), dv.off(g.vis_rows[r].?, o[1] * D * 2), o[2] * D * 2, null, 0, null));
+        };
         try dv.embedStreams(d, cd.rid, cd.e, cd.a.h, rows);
         try dv.hcInit(d, cd.a, g.layers[0][r].dA, rows);
     }
@@ -2005,6 +2131,7 @@ fn fillTables(g: *Gen4, r: usize, rows: []const Row, tab: []u64) !void {
             // the indexer's key cache and pooled plane (qsa_*_t)
             e[2] = if (st.ikc[li]) |x| @intFromPtr(x) else 0;
             e[3] = if (st.pooled[li]) |x| @intFromPtr(x) else 0;
+            e[4] = g.rope_word[row.slot]; // M-RoPE offsets (attn_prep, qsa_iq, qsa_pool_t)
         } else {
             e[2] = @intFromPtr(st.cin[li] orelse return error.NotLoaded);
             e[3] = @intFromPtr(dv.off(g.convscr[r].?, wf[b] * 3 * NCONV_L * 2));
@@ -2019,6 +2146,7 @@ fn fillTables(g: *Gen4, r: usize, rows: []const Row, tab: []u64) !void {
         const e = tab[(HL * MAXS + b) * 8 ..][0..8];
         e[0] = @intFromPtr(st.kc[HL] orelse return error.NotLoaded);
         e[1] = @intFromPtr(st.vc[HL] orelse return error.NotLoaded);
+        e[4] = g.rope_word[row.slot];
         e[6] = wf[b];
         e[7] = ww[b];
     };
@@ -2146,7 +2274,7 @@ fn attnMulti(g: *Gen4, r: usize, li: usize, bt: []const Row) !void {
     if (q.on and li != HL and std.c.getenv("Q4_QSA_BATCH") == null) {
         dv.ran("qsa_batch");
         const bn: i32 = @intCast(B);
-        try d.launch(q.k_iq, .{ .x = @intCast(4 * B) }, .{ q.ip, gq, cd.aa.invf, q.iq, @as(i32, 0), cd.aa.pos });
+        try d.launch(q.k_iq, .{ .x = @intCast(4 * B) }, .{ q.ip, gq, cd.aa.invf, q.iq, @as(i32, 0), cd.aa.pos, mt });
         try d.launch(q.k_ikc_t, .{ .x = @intCast((B * 128 + 255) / 256) }, .{ q.ip, mt, bn, cd.aa.pos });
         try d.launch(q.k_pool_t, .{ .x = @intCast(B) }, .{ mt, gk, cd.aa.invf, @as(i32, 0), cd.aa.pos });
         try d.launch(q.k_scores_t, .{ .x = @intCast(B), .y = @intCast(ys) }, .{ q.iq, mt, q.sc, @as(i32, @intCast(q.maxblocks)), @as(i32, 0), cd.aa.pos });
@@ -2161,9 +2289,10 @@ fn attnMulti(g: *Gen4, r: usize, li: usize, bt: []const Row) !void {
         const ip = dv.off(q.ip, b * 640 * 2);
         const iq = dv.off(q.iq, b * 4 * 128 * 2);
         const wn: i32 = @intCast(w);
-        try d.launch(q.k_iq, .{ .x = @intCast(4 * w) }, .{ ip, gq, cd.aa.invf, iq, @as(i32, 0), po });
+        const mo = dv.off(mt, b * 8 * 8);
+        try d.launch(q.k_iq, .{ .x = @intCast(4 * w) }, .{ ip, gq, cd.aa.invf, iq, @as(i32, 0), po, mo });
         try d.launch(q.k_ikc, .{ .x = @intCast((w * 128 + 255) / 256) }, .{ ip, ikc, wn, po });
-        try d.launch(q.k_pool, .{ .x = @intCast(w) }, .{ ikc, gk, cd.aa.invf, pooled, @as(i32, 0), po });
+        try d.launch(q.k_pool, .{ .x = @intCast(w) }, .{ ikc, gk, cd.aa.invf, pooled, @as(i32, 0), po, mo, @as(?*anyopaque, null) });
         try d.launch(q.k_scores, .{ .x = @intCast(w), .y = @intCast(ys) }, .{ iq, pooled, q.sc, @as(i32, @intCast(q.maxblocks)), @as(i32, 0), po });
         try d.launch(q.k_select, .{ .x = @intCast(w) }, .{
             q.sc, dv.off(q.ids, b * l1.QSA_IDW * 4), dv.off(q.nkr, b * 4), dv.off(q.spr, b * 4), @as(i32, @intCast(q.maxblocks)), @as(i32, 0), po,
@@ -3907,9 +4036,39 @@ pub fn runGen4() !void {
         defer _ = std.c.close(fd);
         return runMultiForced(g, &tok, ptxt, list.items, fd);
     }
-    const pids = try tok.encode(gpa, ptxt);
+    // Q4_GEN_PROMPT_IDS=ids.json: the prompt as token ids (an image prompt's, from fn_ref2.py --ids-out)
+    const pids = if (std.c.getenv("Q4_GEN_PROMPT_IDS")) |v| blk: {
+        const js = try l1.readWhole(std.mem.span(v));
+        defer gpa.free(js);
+        var list = std.ArrayList(u32).empty;
+        var it = std.mem.tokenizeAny(u8, js, "[], \n");
+        while (it.next()) |tk| try list.append(gpa, try std.fmt.parseInt(u32, tk, 10));
+        break :blk try list.toOwnedSlice(gpa);
+    } else try tok.encode(gpa, ptxt);
     defer gpa.free(pids);
     if (pids.len == 0 or pids.len + ngen >= l1.ctx_len) return error.PromptTooLong;
+    // Q4_VIS_IMAGE=DIR/imgN (vision_ref.py's dump): the image the prompt's pad run stands for, through the tower on
+    // card 0, its rows (bf16) on every card; the prompt's M-RoPE positions from the run (one image)
+    if (std.c.getenv("Q4_VIS_IMAGE")) |v| {
+        const vis = @import("qwen4exp_vision.zig");
+        const tv = l1.nowNs();
+        const tower = try vis.load(&c, g.dev(0));
+        const enc = try vis.encodeDump(&tower, g.dev(0), std.mem.span(v));
+        defer gpa.free(enc.rows);
+        const at = std.mem.indexOfScalar(u32, pids, IMAGE_PAD) orelse return error.NoImagePads;
+        var n: usize = 0;
+        while (at + n < pids.len and pids[at + n] == IMAGE_PAD) n += 1;
+        const s: VisSpan = .{ .at = at, .rows = enc.grid[0], .cols = enc.grid[1], .base = @intCast(at) };
+        if (n != s.n() or at == 0 or pids[at - 1] != VISION_START or pids[at + n] != VISION_END) return error.BadImagePlaceholders;
+        // a block completed while decoding must start past the image: 3 rows after it at least
+        if (at + n + 3 > pids.len) return error.BadImagePlaceholders;
+        const bf = try gpa.alloc(u16, enc.rows.len);
+        defer gpa.free(bf);
+        for (enc.rows, bf) |x, *y| y.* = ck.toBf16(x);
+        for (0..R) |r| g.vis_rows[r] = try g.dev(r).upload(std.mem.sliceAsBytes(bf));
+        g.vis = s;
+        std.debug.print("gen4: image {s}: {d} x {d} rows at {d} (tower {d:.0} ms with its load), decode offset {d}\n", .{ std.mem.span(v), s.rows, s.cols, at, @as(f64, @floatFromInt(l1.nowNs() - tv)) / 1e6, s.delta() });
+    }
     const ids32 = try gpa.alloc(i32, pids.len);
     defer gpa.free(ids32);
     for (pids, 0..) |id, i| ids32[i] = @intCast(id);
@@ -3934,6 +4093,7 @@ pub fn runGen4() !void {
         if (prof) try dv.kprofBegin(g.dev(kpre.?));
         const tc = l1.nowNs();
         const nend = if (end < pids.len) (if (chunk == 0) l1.chunkEnd(end, pids.len) else @min(end + chunk, pids.len)) else end;
+        if (g.vis) |s| try visChunk(g, g.active, s, at, end - at);
         try forwardRowsNext(g, ids32[at..end], end - at, at, if (end == pids.len) 1 else 0, pl, if (nend > end) ids32[end..nend] else null);
         // with the head (Q4_MTP): its prompt rows as the server runs them, timed apart (Q4_KPROF_PREFILL profiles them)
         if (g.head != null) {
@@ -3970,6 +4130,12 @@ pub fn runGen4() !void {
         at = end;
     }
     if (g.head != null) std.debug.print("gen4: the head's prompt rows took {d:.0} ms of the prefill\n", .{@as(f64, @floatFromInt(head_ns)) / 1e6});
+    // past the prompt: the slot's rows at their index plus the image's offset, the prompt's pooled offsets done
+    if (g.vis) |s| {
+        try g.setRopeWord(g.active, ropeWord(@splat(s.delta())));
+        g.boff_live = false;
+        g.vis = null;
+    }
     const pf_ms = @as(f64, @floatFromInt(l1.nowNs() - tpf)) / 1e6;
     std.debug.print("gen4: prefill {d} rows in {d:.0} ms ({d:.0} tok/s)\n", .{ pids.len, pf_ms, @as(f64, @floatFromInt(pids.len)) / (pf_ms / 1e3) });
     var out = std.ArrayList(u32).empty;

@@ -213,6 +213,31 @@ fn readFile(path: []const u8) ![]u8 {
     return out;
 }
 
+/// One image of tools/fn_ref/vision_ref.py's dump (`prefix`.pixels.f32 / .pos / .taps / .tapw / .grid) through the
+/// tower on `d`: its merged rows f32 [rows x cols][2560] on the host, and the merged grid (rows, cols).
+pub const Encoded = struct { rows: []f32, grid: [2]usize };
+pub fn encodeDump(t: *const Tower, d: *dv.Dev, prefix: []const u8) !Encoded {
+    const px = try readFile(try std.fmt.allocPrint(gpa, "{s}.pixels.f32", .{prefix}));
+    const pos = try readFile(try std.fmt.allocPrint(gpa, "{s}.pos", .{prefix}));
+    const taps = try readFile(try std.fmt.allocPrint(gpa, "{s}.taps", .{prefix}));
+    const tapw = try readFile(try std.fmt.allocPrint(gpa, "{s}.tapw", .{prefix}));
+    const gb = try readFile(try std.fmt.allocPrint(gpa, "{s}.grid", .{prefix}));
+    if (gb.len != 12) return error.BadGrid;
+    const grid: []const i32 = @alignCast(std.mem.bytesAsSlice(i32, gb));
+    const n = px.len / (PATCH * 4);
+    if (grid[0] != 1 or @as(usize, @intCast(grid[1] * grid[2])) != n) return error.BadGrid;
+    const dpx = try d.upload(px);
+    const dpos = try d.upload(pos);
+    const dtaps = try d.upload(taps);
+    const dtapw = try d.upload(tapw);
+    const drows = try d.alloc(n * VD * 4);
+    try forward(t, d, dpx, dpos, dtaps, dtapw, n, drows, 0);
+    const out = try gpa.alloc(f32, n / 4 * OUT);
+    try d.read(drows, std.mem.sliceAsBytes(out));
+    for ([_]*anyopaque{ dpx, dpos, dtaps, dtapw, drows }) |p| d.g.free(p);
+    return .{ .rows = out, .grid = .{ @intCast(@divExact(grid[1], 2)), @intCast(@divExact(grid[2], 2)) } };
+}
+
 /// Q4_MODE=vision: every imgN in Q4_VIS_DIR through the tower against the reference's rows.
 pub fn run() !void {
     const dir = if (std.c.getenv("Q4_VIS_DIR")) |v| std.mem.span(v) else "/models/runs/vision-ref";

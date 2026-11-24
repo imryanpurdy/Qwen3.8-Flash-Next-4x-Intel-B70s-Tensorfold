@@ -3511,26 +3511,28 @@ pub const Qsa = struct {
     /// blocks) scores and selections. Returns whether attention reads the selections.
     fn run(q: *const Qsa, d: *dv.Dev, li: usize, l: *const Layer, mix: *anyopaque, invf: *anyopaque, rows: usize, pos0: usize) !bool {
         try denseMm(d, mix, l.m_iqk.?, l.d_iqk, q.ip, rows, 640, D, 1, 640, false);
-        return q.runAfterProj(d, li, l.d_gq orelse return error.NotLoaded, l.d_gk orelse return error.NotLoaded, invf, rows, pos0, null);
+        return q.runAfterProj(d, li, l.d_gq orelse return error.NotLoaded, l.d_gk orelse return error.NotLoaded, invf, rows, pos0, null, null, null);
     }
 
     /// From the projection (q.ip) on: TP4 (qwen4exp_tp4) runs the projection itself, on every card.
     /// `pos` (TP4's recorded decode step): the rows' positions as the device plane holds them. With it every
     /// launch is position-free (keys at POS, the completed block found on the card, scores over a fixed
     /// grid, selections always written: SPR = 0 for a dense row), and the result is always true.
-    pub fn runAfterProj(q: *const Qsa, d: *dv.Dev, li: usize, gq: *anyopaque, gk: *anyopaque, invf: *anyopaque, rows: usize, pos0: usize, pos: ?*anyopaque) !bool {
+    /// `mt` (nullable): the rows' stream table, whose word 4 holds each row's M-RoPE offsets (images; zero for
+    /// text); `boff` (nullable, prompt chunks): the packed offsets of each block the chunk completes, from b0.
+    pub fn runAfterProj(q: *const Qsa, d: *dv.Dev, li: usize, gq: *anyopaque, gk: *anyopaque, invf: *anyopaque, rows: usize, pos0: usize, pos: ?*anyopaque, mt: ?*anyopaque, boff: ?*anyopaque) !bool {
         const ikc = q.ikc[li] orelse return error.NotLoaded;
         const pooled = q.pooled[li] orelse return error.NotLoaded;
         const p0: i32 = @intCast(pos0);
         const np: ?*anyopaque = null;
-        try d.launch(q.k_iq, .{ .x = @intCast(rows * 4) }, .{ q.ip, gq, invf, q.iq, p0, pos });
+        try d.launch(q.k_iq, .{ .x = @intCast(rows * 4) }, .{ q.ip, gq, invf, q.iq, p0, pos, mt });
         try d.launch(q.k_ikc, .{ .x = @intCast((rows * 128 + 255) / 256) }, .{ q.ip, if (pos != null) ikc else dv.off(ikc, pos0 * 128 * 2), @as(i32, @intCast(rows)), pos });
         const b0 = pos0 / 4;
         const b1 = (pos0 + rows) / 4;
         if (pos != null and rows == 1) {
-            try d.launch(q.k_pool, .{ .x = 1 }, .{ ikc, gk, invf, pooled, @as(i32, 0), pos });
+            try d.launch(q.k_pool, .{ .x = 1 }, .{ ikc, gk, invf, pooled, @as(i32, 0), pos, mt, np });
         } else if (b1 > b0) try d.launch(q.k_pool, .{ .x = @intCast(b1 - b0) }, .{
-            dv.off(ikc, b0 * 4 * 128 * 2), gk, invf, dv.off(pooled, b0 * 128 * 2), @as(i32, @intCast(b0 * 4)), np,
+            dv.off(ikc, b0 * 4 * 128 * 2), gk, invf, dv.off(pooled, b0 * 128 * 2), @as(i32, @intCast(b0 * 4)), np, np, boff,
         });
         if (!q.on) return false;
         if (pos == null and b1 <= QSA_TOP) return false;

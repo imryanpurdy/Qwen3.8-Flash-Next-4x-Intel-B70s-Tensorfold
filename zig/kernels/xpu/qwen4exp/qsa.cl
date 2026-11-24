@@ -121,6 +121,15 @@ KERNEL(256) void qsa_proj_bf16(global const ushort *H, global const ushort *W, g
 
 // ------------------------------------------------------------------ index queries and keys
 
+// M-RoPE (images): a stream-table row's word 4 packs its rope offsets on the t, h, w axes (21-bit signed fields at
+// bits 0, 21, 42; zero for text). Rotary pair i (0..31) takes h if i % 3 == 1 and i < 33, w if i % 3 == 2 and i < 30,
+// else t (the checkpoint's interleaved sections 11 / 11 / 10). A null table or a zero word: the old position.
+static inline int word_off(ulong w, int i) {
+  const long rw = (long)w;
+  return (i % 3 == 1 && i < 33) ? (int)((rw << 22) >> 43) : (i % 3 == 2 && i < 30) ? (int)((rw << 1) >> 43) : (int)((rw << 43) >> 43);
+}
+static inline int rope_off(global const ulong *MT, long row, int i) { return MT ? word_off(MT[row * 8 + 4], i) : 0; }
+
 // One work-group a (row, index head), 128 lanes = one dim each.
 //   ss = block_sum_serial(x*x): four 32-lane butterflies, then the totals added 0,1,2,3
 //   xn = rbf(f32(x*rinv) * (1+gq))
@@ -128,7 +137,7 @@ KERNEL(256) void qsa_proj_bf16(global const ushort *H, global const ushort *W, g
 // pos = pos0 + r.
 // POS (nullable, the recorded decode step): row r's position is POS[r] instead of pos0 + r.
 KERNEL(128) void qsa_iq(global const ushort *P, global const float *GQ, global const float *INV,
-                        global ushort *IQ, int pos0, global const int *POS) {
+                        global ushort *IQ, int pos0, global const int *POS, global const ulong *MT) {
   local float ssbuf[QSA_DI];
   local float xs[QSA_DI];
   local float total_l;
@@ -156,13 +165,13 @@ KERNEL(128) void qsa_iq(global const ushort *P, global const float *GQ, global c
   float out = xn;
   const int pos = POS ? POS[r] : pos0 + r;
   if (tid < QSA_HALF) {
-    const float ang = (float)pos * INV[tid];
+    const float ang = (float)(pos + rope_off(MT, r, tid)) * INV[tid];
     const float c = cos(ang), s = sin(ang);
     const float a = xn * c;                 // __fmul_rn(xn, c)
     const float b = xs[tid + QSA_HALF] * s; // __fmul_rn(xpn, s)
     out = rbf(a - b);                       // fsub, one bf16 cut
   } else if (tid < QSA_ROT) {
-    const float ang = (float)pos * INV[tid - QSA_HALF];
+    const float ang = (float)(pos + rope_off(MT, r, tid - QSA_HALF)) * INV[tid - QSA_HALF];
     const float c = cos(ang), s = sin(ang);
     const float a = xs[tid - QSA_HALF] * s;
     const float b = xn * c;
@@ -190,17 +199,22 @@ KERNEL(256) void qsa_ikc(global const ushort *P, global ushort *IKC, int rows, g
 //   mean = rbf(acc / 4), then the same norm+rope as IQ, at pos = pos0 + 4b, with the k gamma.
 // POS (nullable, one decode row, one work-group): IKC/POOLED are the cache bases and the block is the one
 // that row completes, if any (POS[0] + 1 a multiple of 4); pos0 is then unused.
+// MT (with POS): the completing row's word 4 (a decode row's offsets are its stream's, every axis; its block starts
+// past the prompt's last image row). BOFF (prompt chunks, nullable): block b's first row's packed offsets, BOFF[b].
 KERNEL(128) void qsa_pool(global const ushort *IKC, global const float *GK, global const float *INV,
-                          global ushort *POOLED, int pos0, global const int *POS) {
+                          global ushort *POOLED, int pos0, global const int *POS, global const ulong *MT,
+                          global const ulong *BOFF) {
   local float ssbuf[QSA_DI];
   local float xs[QSA_DI];
   local float total_l;
   int b = get_group_id(0);
+  ulong ow = BOFF ? BOFF[b] : 0; // the block's packed offsets: BOFF[b] (prompt) or the completing row's (decode)
   if (POS) { // a window's rows (one work-group each): row g's block, if it completes one
     const int end = POS[get_group_id(0)] + 1;
     if (end % QSA_RATIO) return;
     b = end / QSA_RATIO - 1;
     pos0 = 0;
+    ow = MT ? MT[(long)get_group_id(0) * 8 + 4] : 0;
   }
   const int tid = get_local_id(0), warp = tid >> 5, lane = tid & 31;
   const global ushort *k0 = IKC + (long)(b * QSA_RATIO + 0) * QSA_DI;
@@ -228,11 +242,11 @@ KERNEL(128) void qsa_pool(global const ushort *IKC, global const float *GK, glob
   float out = xn;
   const int pos = pos0 + b * QSA_RATIO;
   if (tid < QSA_HALF) {
-    const float ang = (float)pos * INV[tid];
+    const float ang = (float)(pos + word_off(ow, tid)) * INV[tid];
     const float c = cos(ang), s = sin(ang);
     out = rbf(xn * c - xs[tid + QSA_HALF] * s);
   } else if (tid < QSA_ROT) {
-    const float ang = (float)pos * INV[tid - QSA_HALF];
+    const float ang = (float)(pos + word_off(ow, tid - QSA_HALF)) * INV[tid - QSA_HALF];
     const float c = cos(ang), s = sin(ang);
     out = rbf(xs[tid - QSA_HALF] * s + xn * c);
   }
@@ -557,6 +571,7 @@ KERNEL(128) void qsa_pool_t(global const ulong *TAB, global const float *GK, glo
     b = end / QSA_RATIO - 1;
     pos0 = 0;
   }
+  const ulong ow = TAB[(long)get_group_id(0) * 8 + 4]; // the row's packed rope offsets (its stream's, decode)
   const int tid = get_local_id(0), warp = tid >> 5, lane = tid & 31;
   const global ushort *k0 = IKC + (long)(b * QSA_RATIO + 0) * QSA_DI;
   float acc = bf2f(k0[tid]);
@@ -583,11 +598,11 @@ KERNEL(128) void qsa_pool_t(global const ulong *TAB, global const float *GK, glo
   float out = xn;
   const int pos = pos0 + b * QSA_RATIO;
   if (tid < QSA_HALF) {
-    const float ang = (float)pos * INV[tid];
+    const float ang = (float)(pos + word_off(ow, tid)) * INV[tid];
     const float c = cos(ang), s = sin(ang);
     out = rbf(xn * c - xs[tid + QSA_HALF] * s);
   } else if (tid < QSA_ROT) {
-    const float ang = (float)pos * INV[tid - QSA_HALF];
+    const float ang = (float)(pos + word_off(ow, tid - QSA_HALF)) * INV[tid - QSA_HALF];
     const float c = cos(ang), s = sin(ang);
     out = rbf(xs[tid - QSA_HALF] * s + xn * c);
   }
