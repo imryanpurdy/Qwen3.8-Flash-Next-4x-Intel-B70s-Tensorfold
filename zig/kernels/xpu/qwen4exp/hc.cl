@@ -1763,8 +1763,8 @@ KERNEL(256) void row_argmax(global const float *L, global float2 *OUT, int N, in
 // A sub-group owns a 32-row x 32-column tile: per 16-k step four A blocks (8 rows each, one block read a row) and two
 // B tiles (16 columns, a lane a column's 16 k), eight DPAS m8n16k16 into eight float8 accumulators. A work-group is
 // 8 sub-groups: 64 rows x 128 columns. gemm_w16_tile_*: 16-bit weights as stored (bf16 x bf16, fp16 x fp16).
-// gemm_mx_tile: MXFP8 weights, e4m3 -> fp16 exact, a 32-k block's two DPAS steps scaled by its e8m0 into the total,
-// activations bf16 -> fp16. Rows past M and columns past N are computed on clamped addresses and not stored.
+// gemm_mx_tile: MXFP8 weights in gemm_mx_*'s arithmetic (below, at its definition). Rows past M and columns past N
+// are computed on clamped addresses and not stored.
 #define TILE_STORE(Y, M, N, yld, out_mode, m0, n0, acc)                                            \
   _Pragma("unroll") for (int t = 0; t < 4; ++t)                                                   \
     _Pragma("unroll") for (int c = 0; c < 2; ++c)                                                 \

@@ -9,9 +9,9 @@
 // Arithmetic order per output row: k ascending; per k16 a DPAS partial from zero, then
 // acc = fma(part, scale, acc) in fp32; the matrix's weight_scale_2 multiplies once at the end.
 // The same order is used for every row count and for the PASSROWS=16 prompt tile, so the bits of
-// a row do not depend on the number of rows or on the tiling. Measured 2026-11-23 on the 1,024-step gate: true for
-// PASSROWS 24/32 at KS 128 and for KS 640; NOT true for KS 320 (different logits), so a new KS or schedule is
-// checked byte for byte against the served kernel before it is used.
+// a row do not depend on the number of rows or on the tiling (the 1,024-step logits byte for byte, 2026-11-23:
+// PASSROWS 24/32, KS 128/640). KS must be a multiple of 128: stage() covers KS / 128 x 128 k of a slice, so the
+// KS 320 builds were wrong (64 k of each slice stale), not a reordering.
 //
 // v1 knobs (all default to the v0 behaviour):
 //   gscales != 0: per-N16-block weight_scale_2, gscales[e * nblk + cb]. Fused gate|up packs the
@@ -38,7 +38,11 @@
 #ifndef PASSROWS
 #define PASSROWS 8            // rows per pass: 8 = decode tile, 16 = prompt tile, 1/4 = sparse items
 #endif
+#ifdef AROWS_PAD
+#define AROWS AROWS_PAD                           // (attribution: a padded staging row against SLM bank conflicts)
+#else
 #define AROWS ((PASSROWS) < 8 ? 8 : (PASSROWS))   // DPAS A slice always holds 8 rows per m8 tile
+#endif
 #define NACC (((PASSROWS) + 7) / 8)               // float8 accumulators per pass
 
 // Two E2M1 codes at bits 0..3 and 4..7 of v as a half2: the magnitude goes to the exponent
@@ -130,10 +134,14 @@ kernel void fn_expert_gemm(__global const ushort *x, uint x_stride, __global con
     float8 acc[NACC];
 #pragma unroll
     for (uint h = 0; h < NACC; h++) acc[h] = 0.0f;
+#ifndef ABL_NOSTAGE
     stage(&abuf[0][0][0], x, x_stride, members, first, r0, nr, 0, tid, k);
+#endif
     barrier(CLK_LOCAL_MEM_FENCE);
     for (uint s = 0; s < nslice; s++) {
+#ifndef ABL_NOSTAGE
       if (s + 1 < nslice) stage(&abuf[(s + 1) & 1][0][0], x, x_stride, members, first, r0, nr, s + 1, tid, k);
+#endif
       if (act) {
         __local ushort *ab = &abuf[s & 1][0][0];
         // every k32 tile of this slice in flight at once: one DRAM round-trip per slice
@@ -143,8 +151,13 @@ kernel void fn_expert_gemm(__global const ushort *x, uint x_stride, __global con
         uchar nb[KS / 32];
 #pragma unroll
         for (uint gg = 0; gg < KS / 32; gg++) {
+#ifdef ABL_NOW
+          wv[gg] = (uint4)(0x12345678u * (s + gg + 1), 0x23456781u ^ lane, 0x34567812u + s, 0x45678123u);
+          nb[gg] = (uchar)(lane + gg);
+#else
           wv[gg] = vload4(0, (__global const uint *)(gbase + (ulong)gg * 272u + lane * 16u));
           nb[gg] = intel_sub_group_block_read_uc((__global uchar *)(gbase + (ulong)gg * 272u + 256u));
+#endif
         }
 #pragma unroll
         for (uint gg = 0; gg < KS / 32; gg++) {
@@ -162,11 +175,24 @@ kernel void fn_expert_gemm(__global const ushort *x, uint x_stride, __global con
           for (uint t = 0; t < 2; t++) {
             const int8 b = t ? dec16(wv[gg].z, wv[gg].w) : dec16(wv[gg].x, wv[gg].y);
             const float sv = t ? s1 : s0;
+#if defined(PRESCALE)
+            // B scaled in fp16 (fp4 x e4m3 is exact there), the DPAS accumulating the running total
+            const half2 sh = (half2)((half)sv, (half)sv);
+            const int8 bs = (int8)(as_int(as_half2(b.s0) * sh), as_int(as_half2(b.s1) * sh), as_int(as_half2(b.s2) * sh), as_int(as_half2(b.s3) * sh),
+                                   as_int(as_half2(b.s4) * sh), as_int(as_half2(b.s5) * sh), as_int(as_half2(b.s6) * sh), as_int(as_half2(b.s7) * sh));
+#endif
 #pragma unroll
             for (uint h = 0; h < NACC; h++) {
+#if defined(ABL_NODPAS)
+              acc[h] += (float8)(as_float(b.s0 ^ b.s5) * sv);
+#elif defined(PRESCALE)
+              const ushort8 av = vload8(0, &ab[(gg * 32u + 16u * t + lane) * AROWS + 8u * h]);
+              acc[h] = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(av), bs, acc[h]);
+#else
               const ushort8 av = vload8(0, &ab[(gg * 32u + 16u * t + lane) * AROWS + 8u * h]);
               const float8 p = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(av), b, (float8)(0.0f));
               acc[h] = fma(p, (float8)(sv), acc[h]);
+#endif
             }
           }
         }

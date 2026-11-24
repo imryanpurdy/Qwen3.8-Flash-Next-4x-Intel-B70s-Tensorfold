@@ -113,6 +113,7 @@ pub const Card = struct {
     kswigu: ze.H, // swiglu_gu over the stacked shared gate|up output
     shgu_buf: *anyopaque,
     kgemm32: ze.H, // fn_expert_gemm at 32-row passes (fn_expert32): prompt-chunk experts (Q4_EXP_P8=1: 8-row passes)
+    kshadow: ze.H = null, // Q4_EXP_SHADOW: a variant launched on the same items first, for its time only
     a: dv.HcA,
     ga: dv.GdnA,
     aa: dv.AttnA,
@@ -768,8 +769,13 @@ fn initCard(g: *Gen4, r: usize) !void {
         // slice); the arithmetic order of a row is the same in every one (fn_expert.cl's header)
         .kgemm32 = blk: {
             const pv: []const u8 = if (std.c.getenv("Q4_EXP_PV")) |v| std.mem.span(v) else "";
-            const img_pv: []const u8 = if (std.mem.eql(u8, pv, "p32k320")) kb.expert_p32k320[0..] else if (std.mem.eql(u8, pv, "p32k640")) kb.expert_p32k640[0..] else if (std.mem.eql(u8, pv, "p24k128")) kb.expert_p24k128[0..] else if (std.mem.eql(u8, pv, "p24k320")) kb.expert_p24k320[0..] else kb.expert32[0..];
+            const img_pv: []const u8 = if (std.mem.eql(u8, pv, "p32k320")) kb.expert_p32k320[0..] else if (std.mem.eql(u8, pv, "p32k640")) kb.expert_p32k640[0..] else if (std.mem.eql(u8, pv, "p24k128")) kb.expert_p24k128[0..] else if (std.mem.eql(u8, pv, "p24k320")) kb.expert_p24k320[0..] else if (std.mem.eql(u8, pv, "pre32")) kb.expert_pre32[0..] else kb.expert32[0..];
             break :blk try d.kernel(try d.module(img_pv), "fn_expert_gemm", 128);
+        },
+        .kshadow = blk: {
+            const sv: []const u8 = if (std.c.getenv("Q4_EXP_SHADOW")) |v| std.mem.span(v) else break :blk null;
+            const simg: []const u8 = if (std.mem.eql(u8, sv, "nodpas")) kb.expert_abl_nodpas[0..] else if (std.mem.eql(u8, sv, "now")) kb.expert_abl_now[0..] else if (std.mem.eql(u8, sv, "nostage")) kb.expert_abl_nostage[0..] else if (std.mem.eql(u8, sv, "pre32")) kb.expert_pre32[0..] else if (std.mem.eql(u8, sv, "pad40")) kb.expert_pad40[0..] else kb.expert32[0..];
+            break :blk try d.kernel(try d.module(simg), "fn_expert_gemm", 128);
         },
         .a = try dv.hcAlloc(d, TMAX),
         .ga = try dv.gdnAlloc(d, TMAX),
@@ -1176,6 +1182,10 @@ fn moeCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
             @as(u32, @intCast(gm.n)), @as(u32, @intCast(gm.k)), @as(u32, @intCast(gm.k / 32)), wgs, maxitems,
         });
     } else {
+        if (ek == cd.kgemm32) if (cd.kshadow) |sk| {
+            try l1.launchExpert(d, sk, &gm, tp.x16[r], @intCast(HID), tp.members[r], tp.items[r], tp.obd[r], tp.gbuf[r], tp.dlut[r], maxitems);
+            try l1.launchExpert(d, sk, &um, tp.x16[r], @intCast(HID), tp.members[r], tp.items[r], tp.obd[r], tp.ubuf[r], tp.dlut[r], maxitems);
+        };
         try l1.launchExpert(d, ek, &gm, tp.x16[r], @intCast(HID), tp.members[r], tp.items[r], tp.obd[r], tp.gbuf[r], tp.dlut[r], maxitems);
         try l1.launchExpert(d, ek, &um, tp.x16[r], @intCast(HID), tp.members[r], tp.items[r], tp.obd[r], tp.ubuf[r], tp.dlut[r], maxitems);
     }
@@ -1189,7 +1199,10 @@ fn moeCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
             dm_.w, dm_.bases, dm_.abs_rows, dm_.abs_bytes, dm_.gsc, tp.ey[r],
             tp.dlut[r], @as(u32, @intCast(dm_.n)), @as(u32, @intCast(dm_.k)), @as(u32, @intCast(dm_.k / 32)), wgs_d, @as(u32, 1), maxitems,
         });
-    } else try l1.launchExpert(d, ek, &dm_, tp.actd[r], @intCast(MOE), tp.slotd[r], tp.items[r], tp.obd[r], tp.ey[r], tp.dlut[r], maxitems);
+    } else {
+        if (ek == cd.kgemm32) if (cd.kshadow) |sk| try l1.launchExpert(d, sk, &dm_, tp.actd[r], @intCast(MOE), tp.slotd[r], tp.items[r], tp.obd[r], tp.ey[r], tp.dlut[r], maxitems);
+        try l1.launchExpert(d, ek, &dm_, tp.actd[r], @intCast(MOE), tp.slotd[r], tp.items[r], tp.obd[r], tp.ey[r], tp.dlut[r], maxitems);
+    }
     const part = sendBuf(g, r);
     // the shared expert's slice: 160 gate/up rows, the matching 160 columns of down
     const ns: u32 = @intCast(rows * SH_L);
@@ -2079,8 +2092,9 @@ const Head = struct {
     dmap_host: []u32 = &.{},
     lo_host: [R]*anyopaque = undefined, // pinned: its scored rows' logits, [MAXS][VOCAB_PER] f32
     // sampled drafts (notes/flash-spec-sampling-design.md): a window's sampling (null: the argmax), set by the caller
-    // in window order before chainFrom, and each pass's draft record out. Q4_SPEC_HOST=1: the host chain draws them
-    // from each pass's logits copied whole to lof_host.
+    // in window order before chainFrom, and each pass's draft record out. A round with a sampled window takes the host
+    // chain, which draws them from each pass's logits copied whole to lof_host (measured as fast as the device chain);
+    // Q4_SPEC=0: argmax drafts for every stream (exact match, today's draws).
     samp: [MAXS]?Samp = @splat(null),
     recs: [MAXS][8]Rec = undefined,
     full: bool = false,
@@ -2093,6 +2107,10 @@ pub const Samp = struct { seed: u64, temperature: f32, top_k: u32, top_p: f32, m
 /// A draft's record: its kept candidates (best first), their q, the drawn one's index. n == 0: an argmax draft.
 pub const Rec = extern struct { n: u32 = 0, d: u32 = 0, ids: [32]u32 = undefined, q: [32]f32 = undefined };
 pub const DRAFT_SALT: u64 = 0x3c6ef372fe94f82b;
+
+fn specOn() bool {
+    return if (std.c.getenv("Q4_SPEC")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+}
 /// q's temperature over the request's (Q4_SPEC_QT; any value is lossless, it only moves acceptance)
 pub var spec_qt: f32 = 1.0;
 
@@ -2307,7 +2325,7 @@ fn loadHead(g: *Gen4) !void {
         h.vh[r] = try d.alloc(MAXS * WIDE * 2);
         h.hin_host[r] = try d.g.hostAlloc(HIN_TAB + MAXS * 8 * 8);
         h.lo_host[r] = try d.g.hostAlloc(MAXS * VOCAB_PER * 4);
-        if (std.c.getenv("Q4_SPEC_HOST") != null) h.lof_host[r] = try d.g.hostAlloc(MAXS * VOCAB_PER * 4);
+        if (specOn()) h.lof_host[r] = try d.g.hostAlloc(MAXS * VOCAB_PER * 4);
         h.chain_host[r] = try d.g.hostAlloc(8 * MAXS * 4 + MAXS * 8 * 8);
         h.pairbuf[r] = try d.alloc(4 * 16 * 8);
         h.kpush[r] = try d.kernel(m, "pair_push4", 16);
@@ -2353,7 +2371,7 @@ fn loadHead(g: *Gen4) !void {
         h.dv_on = true;
         std.debug.print("tp4: MTP head drafts over {d} ids ({d} / {d} / {d} / {d} a card)\n", .{ h.dmap_host.len, h.dnc[0], h.dnc[1], h.dnc[2], h.dnc[3] });
     }
-    h.full = std.c.getenv("Q4_SPEC_HOST") != null;
+    h.full = specOn();
     if (std.c.getenv("Q4_SPEC_QT")) |v| spec_qt = std.fmt.parseFloat(f32, std.mem.span(v)) catch 1.0;
     g.head = h;
     for (0..R) |r| for (0..R) |q| if (q != r) try g.dev(r).g.makeResident(h.pairbuf[q], 4 * 16 * 8);
@@ -2974,7 +2992,11 @@ fn chain(g: *Gen4, hr: []const Row, k: usize, drafts: *[MAXS][8]u32) !void {
 /// The head over `hr` (each slot's absorbed rows, a window a slot in `slots` order), then the chain to k drafts.
 pub fn chainFrom(g: *Gen4, hr: []const Row, k: usize, drafts: *[MAXS][8]u32, slots: []const usize) !void {
     const h = g.head.?;
-    if (k >= 1 and k <= 8 and g.want_graph and !g.xcheck and g.hdump == null and std.c.getenv("Q4_CHAIN_HOST") == null) {
+    var sampled = false;
+    if (h.full) for (h.samp[0..slots.len]) |s| {
+        sampled = sampled or s != null;
+    };
+    if (k >= 1 and k <= 8 and g.want_graph and !g.xcheck and g.hdump == null and !sampled and std.c.getenv("Q4_CHAIN_HOST") == null) {
         // the whole chain on the cards, one replay
         var wf0: [MAXS]usize = undefined;
         var ww0: [MAXS]usize = undefined;
@@ -3639,6 +3661,27 @@ pub fn runGen4() !void {
         if (prof) {
             std.debug.print("gen4: prefill chunk {d} ({d} rows at {d}): {d:.1} ms; kernel profile of card {d}:\n", .{ nchunk, end - at, at, @as(f64, @floatFromInt(l1.nowNs() - tc)) / 1e6, kpre.? });
             try dv.kprofEnd(g.dev(kpre.?));
+        }
+        // Q4_EXP_HIST: the rows an expert of card 0's last layer of the first full chunk (the prompt expert GEMM's items)
+        if (nchunk == 1 and std.c.getenv("Q4_EXP_HIST") != null) {
+            for (0..R) |r| try g.dev(r).sync();
+            var raw: [NLOC512 * 3]u32 = undefined;
+            try g.dev(0).read(g.tp.items[0], std.mem.sliceAsBytes(&raw));
+            const edges = [_]u32{ 0, 8, 16, 24, 32, 48, 64, 1 << 30 };
+            var nb: [edges.len]u32 = @splat(0);
+            var rb: [edges.len]u32 = @splat(0);
+            var total: u32 = 0;
+            for (0..NLOC512) |it| {
+                const cn = raw[3 * it + 2];
+                var b: usize = 0;
+                while (cn > edges[b]) b += 1;
+                nb[b] += 1;
+                rb[b] += cn;
+                total += cn;
+            }
+            std.debug.print("gen4: expert rows (card 0, last layer, {d} pairs): items / rows with 0, 1-8, 9-16, 17-24, 25-32, 33-48, 49-64, >64:", .{total});
+            for (nb, rb) |x, y| std.debug.print(" {d}/{d}", .{ x, y });
+            std.debug.print("\n", .{});
         }
         nchunk += 1;
         at = end;

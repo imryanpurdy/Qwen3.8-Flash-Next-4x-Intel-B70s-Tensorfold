@@ -600,6 +600,12 @@ fn q4Imports(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         .{ .name = "fn_expert_p32k640", .defs = " -DPASSROWS=32 -DKS=640" },
         .{ .name = "fn_expert_p24k128", .defs = " -DPASSROWS=24" },
         .{ .name = "fn_expert_p24k320", .defs = " -DPASSROWS=24 -DKS=320" },
+        // attribution (Q4_EXP_SHADOW: launched on the real items before the served kernel, which overwrites them)
+        .{ .name = "fn_expert_abl_nodpas", .defs = " -DPASSROWS=32 -DABL_NODPAS" },
+        .{ .name = "fn_expert_abl_now", .defs = " -DPASSROWS=32 -DABL_NOW" },
+        .{ .name = "fn_expert_abl_nostage", .defs = " -DPASSROWS=32 -DABL_NOSTAGE" },
+        .{ .name = "fn_expert_pre32", .defs = " -DPASSROWS=32 -DPRESCALE" },
+        .{ .name = "fn_expert_pad40", .defs = " -DPASSROWS=32 -DAROWS_PAD=40" },
     };
     for (pvs) |pv| {
         const c = b.addSystemCommand(&.{ ocloc, "compile", "-file" });
@@ -616,5 +622,10 @@ fn q4Imports(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         \\pub const expert_p32k640 align(8) = @embedFile("fn_expert_p32k640.bin").*;
         \\pub const expert_p24k128 align(8) = @embedFile("fn_expert_p24k128.bin").*;
         \\pub const expert_p24k320 align(8) = @embedFile("fn_expert_p24k320.bin").*;
+        \\pub const expert_abl_nodpas align(8) = @embedFile("fn_expert_abl_nodpas.bin").*;
+        \\pub const expert_abl_now align(8) = @embedFile("fn_expert_abl_now.bin").*;
+        \\pub const expert_abl_nostage align(8) = @embedFile("fn_expert_abl_nostage.bin").*;
+        \\pub const expert_pre32 align(8) = @embedFile("fn_expert_pre32.bin").*;
+        \\pub const expert_pad40 align(8) = @embedFile("fn_expert_pad40.bin").*;
     ), .target = target }));
 }
