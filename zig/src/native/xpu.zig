@@ -209,8 +209,8 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         problem.* = "--rope-yarn: the native Intel GPU engine has no YaRN rope; serve without --rope-yarn, or on CUDA";
         return null;
     }
-    if (o.vision != null) {
-        problem.* = "--vision: the native Intel GPU engine reads text only";
+    if (o.vision != null and !(has_qwen27 and q4fam.accepts(o.model_type))) { // Flash-Next's tower: xpu_flash.zig
+        problem.* = "--vision: the native Intel GPU engine reads pictures for Qwen3.8-Flash-Next only";
         return null;
     }
     if (nem.serves(o.model_type)) {
