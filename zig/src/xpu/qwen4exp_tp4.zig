@@ -779,7 +779,13 @@ fn initCard(g: *Gen4, r: usize) !void {
         .kplan1 = try d.kernel(mr, "fn_route_plan1", 128),
         .kgu = try d.kernel(try d.module(kb.expert8[0..]), "fn_expert_gemv1_gu", 128),
         .kks = try d.kernel(try d.module(kb.expert8[0..]), if (dv.xmx_on) "fn_expert_kx" else "fn_expert_ks", 128),
-        .kx1 = try d.kernel(try d.module(kb.expert8[0..]), "fn_expert_kx1", 128),
+        .kx1 = if (std.c.getenv("Q4_KX_Q")) |v| (if (std.mem.eql(u8, std.mem.span(v), "8")) blk: {
+            dv.ran("kx1_q8");
+            break :blk try d.kernel(try d.module(kb.expert8q8[0..]), "fn_expert_kx1", 128);
+        } else if (std.mem.eql(u8, std.mem.span(v), "g128")) blk: {
+            dv.ran("kx1_g128");
+            break :blk try d.kernel(try d.module(kb.expert8g128[0..]), "fn_expert_kx1", 128);
+        } else try d.kernel(try d.module(kb.expert8[0..]), "fn_expert_kx1", 128)) else try d.kernel(try d.module(kb.expert8[0..]), "fn_expert_kx1", 128),
         .kxp = try d.kernel(try d.module(kb.expert8[0..]), "fn_expert_kxp", 128),
         .kswigu = try d.kernel(mh, "swiglu_gu", 256),
         .shgu_buf = try d.alloc(TMAX * 2 * SH_L * 4),
@@ -3375,6 +3381,8 @@ fn runMulti(g: *Gen4, tok: anytype, base: []const u8, k: usize) !void {
         gpa.free(pids[sl]);
     }
     std.debug.print("MULTI {s}: {d} streams x {d} steps\n", .{ if (bad == 0) "PASS" else "FAIL", N, k });
+    // Q4_MULTI_DUMP=path: the batched (together) logits, to compare builds byte for byte
+    if (std.c.getenv("Q4_MULTI_DUMP")) |v| l1.dumpFile(std.mem.span(v), std.mem.sliceAsBytes(together));
 }
 
 /// Q4_MULTI_FORCE=ids.json (with Q4_SLOTS=N, Q4_GEN_PROMPT_FILE, Q4_GEN_LOGDUMP): stream 0 is the prompt file

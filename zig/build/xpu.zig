@@ -613,11 +613,16 @@ fn q4Imports(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         // the pass split over a contiguous activation plane, A by 2D block reads (Q4_EXP_GX)
         .{ .name = "fn_expert_gx", .defs = " -DPASSROWS=32 -DGX" },
         .{ .name = "fn_expert_gx64", .defs = " -DPASSROWS=32 -DGX -DGXR=64" },
+        // decode experts with 8 k32 tiles loaded ahead (Q4_KX_Q=8; same bits)
+        .{ .name = "fn_expert8q8", .defs = " -DPASSROWS=8 -DKXQ=8" },
+        // the decode experts in 128-register mode (twice the threads an EU; Q4_KX_Q=g128; same bits)
+        .{ .name = "fn_expert8g128", .defs = " -DPASSROWS=8 -DGRF128" },
     };
     for (pvs) |pv| {
         const c = b.addSystemCommand(&.{ ocloc, "compile", "-file" });
         c.addFileArg(b.path("zig/kernels/xpu/fn_expert.cl"));
-        c.addArgs(&.{ "-device", device, "-options", b.fmt("-cl-std=CL3.0 -cl-intel-256-GRF-per-thread{s}", .{pv.defs}), "-output_no_suffix", "-output", pv.name, "-out_dir" });
+        const grf: []const u8 = if (std.mem.indexOf(u8, pv.defs, "GRF128") != null) "128" else "256";
+        c.addArgs(&.{ "-device", device, "-options", b.fmt("-cl-std=CL3.0 -cl-intel-{s}-GRF-per-thread{s}", .{ grf, pv.defs }), "-output_no_suffix", "-output", pv.name, "-out_dir" });
         c.setCwd(b.path("."));
         const dir = c.addOutputDirectoryArg(b.fmt("ocloc-{s}-{s}", .{ pv.name, tag }));
         _ = files_x.addCopyFile(dir.path(b, b.fmt("{s}.bin", .{pv.name})), b.fmt("{s}.bin", .{pv.name}));
@@ -638,5 +643,7 @@ fn q4Imports(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         \\pub const expert_py align(8) = @embedFile("fn_expert_py.bin").*;
         \\pub const expert_gx align(8) = @embedFile("fn_expert_gx.bin").*;
         \\pub const expert_gx64 align(8) = @embedFile("fn_expert_gx64.bin").*;
+        \\pub const expert8q8 align(8) = @embedFile("fn_expert8q8.bin").*;
+        \\pub const expert8g128 align(8) = @embedFile("fn_expert8g128.bin").*;
     ), .target = target }));
 }

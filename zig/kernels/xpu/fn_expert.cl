@@ -567,6 +567,9 @@ kernel void fn_expert_ks(__global const ushort *x, uint x_stride, __global const
 // passes. The per-(column, 16-k) e4m3 scale multiplies all 8 rows' partial at once.
 // fn_expert_kx1: the same with the whole K a sub-group (no K split): each row's sum is fn_expert_gemv1's (a 16-k DPAS
 // product, then fma with its scale, k ascending), the expert tile decoded once for all the rows.
+#ifndef KXQ
+#define KXQ 4 // k32 weight tiles loaded ahead a sub-group (fn_expert_kx*)
+#endif
 #define FN_EXPERT_KX(NAME, KS_) \
 __attribute__((intel_reqd_sub_group_size(SG))) __attribute__((reqd_work_group_size(WGL, 1, 1))) \
 kernel void NAME(__global const ushort *x, uint x_stride, __global const uint *members, \
@@ -607,17 +610,17 @@ kernel void NAME(__global const ushort *x, uint x_stride, __global const uint *m
       __global const ushort *xr[8]; \
 _Pragma("unroll") \
       for (uint r = 0; r < 8; r++) xr[r] = x + (ulong)members[first + r0 + min(r, nr - 1u)] * x_stride; \
-      for (uint g0 = gbeg; g0 < gend; g0 += 4u) { \
-        uint4 wv[4]; \
-        uchar nb[4]; \
+      for (uint g0 = gbeg; g0 < gend; g0 += KXQ) { \
+        uint4 wv[KXQ]; \
+        uchar nb[KXQ]; \
 _Pragma("unroll") \
-        for (uint q = 0; q < 4; q++) { \
+        for (uint q = 0; q < KXQ; q++) { \
           const __global uchar *tp = wp + (ulong)min(g0 + q, gend - 1u) * 272u; \
           wv[q] = vload4(0, (__global const uint *)(tp + lane * 16u)); \
           nb[q] = intel_sub_group_block_read_uc((__global uchar *)(tp + 256u)); \
         } \
 _Pragma("unroll") \
-        for (uint q = 0; q < 4; q++) { \
+        for (uint q = 0; q < KXQ; q++) { \
           const uint g = g0 + q; \
           if (g < gend) { \
             float s0, s1; \

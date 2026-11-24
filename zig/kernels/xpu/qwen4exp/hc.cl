@@ -1480,6 +1480,18 @@ static inline int2 e4m3x4_h(uint x) {
 }
 #define XH_BF(v) as_short(convert_half(bf2f(v)))
 #define XH_F16(v) as_short(v)
+// X2D_ROWS: rows 0 .. 8 MT - 1 of the 16-k column block at k of X (rows past M read as zero) into u, by 2D block reads
+// (one a 32-row slab): the values the per-row loads of gemm_*_x read, in one or two instructions.
+#define X2D_ROWS(MT, X, ald, M, K, k, u)                                                               \
+  if ((MT) == 1) intel_sub_group_2d_block_read_16b_8r16x1c((global void *)X, K * 2, M, ald * 2, (int2)(k, 0), u); \
+  else if ((MT) == 2) intel_sub_group_2d_block_read_16b_16r16x1c((global void *)X, K * 2, M, ald * 2, (int2)(k, 0), u); \
+  else _Pragma("unroll") for (int sl = 0; sl < (MT) / 4; ++sl)                                     \
+    intel_sub_group_2d_block_read_16b_32r16x1c((global void *)X, K * 2, M, ald * 2, (int2)(k, sl * 32), u + sl * 32);
+#ifndef X2D_ON
+#define X2D_ON 1
+#endif
+#define X2D_OK(X, ald, K) ((((ulong)(X)) & 63) == 0 && (((ald) * 2) & 15) == 0 && (K) * 2 >= 64)
+
 #define Q4_GEMM_MXX(MT, KS, SFX, XH)                                                               \
   __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(16 * KS, 1, 1)))          \
   kernel void gemm_mx_x##MT##k##KS##_##SFX(global const ushort *X, int ald, global const uchar *W, global const uchar *S, \
@@ -1488,6 +1500,7 @@ static inline int2 e4m3x4_h(uint x) {
     const int lane = get_sub_group_local_id(), sg = get_sub_group_id();                            \
     const int n0 = get_group_id(0) * 16, n = min(n0 + lane, N - 1);                                \
     const int nb = K / 32, per = (nb + KS - 1) / KS, b0 = sg * per, b1 = min(nb, b0 + per);        \
+    const bool x2d = X2D_ON && X2D_OK(X, ald, K);                                                   \
     float8 acc[MT];                                                                                \
     _Pragma("unroll") for (int t = 0; t < MT; ++t) acc[t] = (float8)(0.0f);                        \
     global const uchar *wr = W + (long)n * K;                                                      \
@@ -1500,14 +1513,16 @@ static inline int2 e4m3x4_h(uint x) {
       const int8 blo = (int8)(q0.x, q0.y, q1.x, q1.y, q2.x, q2.y, q3.x, q3.y);                     \
       const int8 bhi = (int8)(q4.x, q4.y, q5.x, q5.y, q6.x, q6.y, q7.x, q7.y);                     \
       const float sc = mx_scale(sr[b]) * 256.0f;                                                   \
+      ushort u0[8 * MT], u1[8 * MT];                                                               \
+      if (x2d) { X2D_ROWS(MT, X, ald, M, K, k0, u0) X2D_ROWS(MT, X, ald, M, K, k0 + 16, u1) }       \
       _Pragma("unroll") for (int t = 0; t < MT; ++t) {                                             \
         short8 a0, a1;                                                                             \
         _Pragma("unroll") for (int r = 0; r < 8; ++r) {                                            \
           const int m = t * 8 + r;                                                                 \
           const bool live = m < M;                                                                 \
           const long xo = (long)(live ? m : 0) * ald + k0 + lane;                                  \
-          a0[r] = live ? XH(X[xo]) : (short)0;                                                     \
-          a1[r] = live ? XH(X[xo + 16]) : (short)0;                                                \
+          a0[r] = live ? XH((ushort)(x2d ? u0[m] : X[xo])) : (short)0;                                       \
+          a1[r] = live ? XH((ushort)(x2d ? u1[m] : X[xo + 16])) : (short)0;                                  \
         }                                                                                          \
         float8 p = intel_sub_group_f16_f16_matrix_mad_k16(a0, blo, (float8)(0.0f));                 \
         p = intel_sub_group_f16_f16_matrix_mad_k16(a1, bhi, p);                                    \
@@ -1551,6 +1566,7 @@ Q4_MXX_ALL(2, 32)
     const int lane = get_sub_group_local_id(), sg = get_sub_group_id();                            \
     const int n0 = get_group_id(0) * 16, n = min(n0 + lane, N - 1);                                \
     const int nb = K / 32, per = (nb + KS - 1) / KS, b0 = sg * per, b1 = min(nb, b0 + per);        \
+    const bool x2d = X2D_ON && X2D_OK(X, ald, K);                                                   \
     float8 acc[MT];                                                                                \
     _Pragma("unroll") for (int t = 0; t < MT; ++t) acc[t] = (float8)(0.0f);                        \
     global const ushort *wr = W + (long)n * K;                                                     \
@@ -1558,14 +1574,16 @@ Q4_MXX_ALL(2, 32)
       const int k0 = b * 32;                                                                       \
       const uint16 w = vload16(0, (global const uint *)(wr + k0));                                 \
       const int8 blo = as_int8(w.lo), bhi = as_int8(w.hi);                                         \
+      ushort u0[8 * MT], u1[8 * MT];                                                               \
+      if (x2d) { X2D_ROWS(MT, X, ald, M, K, k0, u0) X2D_ROWS(MT, X, ald, M, K, k0 + 16, u1) }       \
       _Pragma("unroll") for (int t = 0; t < MT; ++t) {                                             \
         short8 a0, a1;                                                                             \
         _Pragma("unroll") for (int r = 0; r < 8; ++r) {                                            \
           const int m = t * 8 + r;                                                                 \
           const bool live = m < M;                                                                 \
           const long xo = (long)(live ? m : 0) * ald + k0 + lane;                                  \
-          a0[r] = live ? as_short(X[xo]) : (short)0;                                               \
-          a1[r] = live ? as_short(X[xo + 16]) : (short)0;                                          \
+          a0[r] = live ? as_short((ushort)(x2d ? u0[m] : X[xo])) : (short)0;                                 \
+          a1[r] = live ? as_short((ushort)(x2d ? u1[m] : X[xo + 16])) : (short)0;                            \
         }                                                                                          \
         acc[t] = MAD(a0, blo, acc[t]);                                                             \
         acc[t] = MAD(a1, bhi, acc[t]);                                                             \
