@@ -2135,7 +2135,9 @@ fn attnMulti(g: *Gen4, r: usize, li: usize, bt: []const Row) !void {
     winShape(bt, &wf, &ww);
     // every window's rows in one launch a kernel (the stream tables carry each row's caches): the per-window launches'
     // work row for row, 5 launches instead of 5 a window (Q4_QSA_BATCH=0: a window at a time)
-    if (q.on and std.c.getenv("Q4_QSA_BATCH") == null) {
+    // trunk layers only: the MTP head's tables (fillTables' HL rows, the chain's pinned rows) carry no indexer words,
+    // and reading them as pointers reset all four cards' engines (2026-11-24 06:10)
+    if (q.on and li != HL and std.c.getenv("Q4_QSA_BATCH") == null) {
         dv.ran("qsa_batch");
         const bn: i32 = @intCast(B);
         try d.launch(q.k_iq, .{ .x = @intCast(4 * B) }, .{ q.ip, gq, cd.aa.invf, q.iq, @as(i32, 0), cd.aa.pos });
