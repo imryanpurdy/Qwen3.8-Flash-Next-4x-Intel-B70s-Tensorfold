@@ -114,6 +114,7 @@ pub const Card = struct {
     shgu_buf: *anyopaque,
     kgemm32: ze.H, // fn_expert_gemm at 32-row passes (fn_expert32): prompt-chunk experts (Q4_EXP_P8=1: 8-row passes)
     kshadow: ze.H = null, // Q4_EXP_SHADOW: a variant launched on the same items first, for its time only
+    gemm32_y: u32 = 1, // kgemm32's y work-groups an item (fn_expert_py: its 32-row passes spread over them)
     a: dv.HcA,
     ga: dv.GdnA,
     aa: dv.AttnA,
@@ -770,9 +771,14 @@ fn initCard(g: *Gen4, r: usize) !void {
         .kgemm32 = blk: {
             const pv: []const u8 = if (std.c.getenv("Q4_EXP_PV")) |v| std.mem.span(v) else "";
             if (std.mem.eql(u8, pv, "px")) break :blk try d.kernel(try d.module(kb.expert_px[0..]), "fn_expert_px", 64);
+            if (std.mem.eql(u8, pv, "py") or pv.len == 0) break :blk try d.kernel(try d.module(kb.expert_py[0..]), "fn_expert_gemm", 128);
             const img_pv: []const u8 = if (std.mem.eql(u8, pv, "p32k320")) kb.expert_p32k320[0..] else if (std.mem.eql(u8, pv, "p32k640")) kb.expert_p32k640[0..] else if (std.mem.eql(u8, pv, "p24k128")) kb.expert_p24k128[0..] else if (std.mem.eql(u8, pv, "p24k320")) kb.expert_p24k320[0..] else if (std.mem.eql(u8, pv, "pre32")) kb.expert_pre32[0..] else kb.expert32[0..];
             break :blk try d.kernel(try d.module(img_pv), "fn_expert_gemm", 128);
         },
+        // the default (fn_expert_py): an item's 32-row passes over 8 y work-groups, bit-identical to one work-group
+        // an item (a 142-row expert's 5 passes ran in sequence there): 169 -> 126 ms a 1,024-row chunk.
+        // Q4_EXP_PV=p32: the one-work-group form.
+        .gemm32_y = if (std.c.getenv("Q4_EXP_PV")) |v| (if (std.mem.eql(u8, std.mem.span(v), "py")) @as(u32, 8) else 1) else 8,
         .kshadow = blk: {
             const sv: []const u8 = if (std.c.getenv("Q4_EXP_SHADOW")) |v| std.mem.span(v) else break :blk null;
             if (std.mem.eql(u8, sv, "px")) break :blk try d.kernel(try d.module(kb.expert_px[0..]), "fn_expert_px", 64);
@@ -1188,8 +1194,9 @@ fn moeCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
             try l1.launchExpert(d, sk, &gm, tp.x16[r], @intCast(HID), tp.members[r], tp.items[r], tp.obd[r], tp.gbuf[r], tp.dlut[r], maxitems);
             try l1.launchExpert(d, sk, &um, tp.x16[r], @intCast(HID), tp.members[r], tp.items[r], tp.obd[r], tp.ubuf[r], tp.dlut[r], maxitems);
         };
-        try l1.launchExpert(d, ek, &gm, tp.x16[r], @intCast(HID), tp.members[r], tp.items[r], tp.obd[r], tp.gbuf[r], tp.dlut[r], maxitems);
-        try l1.launchExpert(d, ek, &um, tp.x16[r], @intCast(HID), tp.members[r], tp.items[r], tp.obd[r], tp.ubuf[r], tp.dlut[r], maxitems);
+        const ny: u32 = if (ek == cd.kgemm32) cd.gemm32_y else 1;
+        try l1.launchExpertY(d, ek, &gm, tp.x16[r], @intCast(HID), tp.members[r], tp.items[r], tp.obd[r], tp.gbuf[r], tp.dlut[r], maxitems, ny);
+        try l1.launchExpertY(d, ek, &um, tp.x16[r], @intCast(HID), tp.members[r], tp.items[r], tp.obd[r], tp.ubuf[r], tp.dlut[r], maxitems, ny);
     }
     const na: u32 = @intCast(plane * MOE);
     try d.launch(dr.swi16[r], .{ .x = (na + 127) / 128 }, .{ tp.gbuf[r], tp.ubuf[r], tp.actd[r], na });
@@ -1203,7 +1210,7 @@ fn moeCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
         });
     } else {
         if (ek == cd.kgemm32) if (cd.kshadow) |sk| try l1.launchExpert(d, sk, &dm_, tp.actd[r], @intCast(MOE), tp.slotd[r], tp.items[r], tp.obd[r], tp.ey[r], tp.dlut[r], maxitems);
-        try l1.launchExpert(d, ek, &dm_, tp.actd[r], @intCast(MOE), tp.slotd[r], tp.items[r], tp.obd[r], tp.ey[r], tp.dlut[r], maxitems);
+        try l1.launchExpertY(d, ek, &dm_, tp.actd[r], @intCast(MOE), tp.slotd[r], tp.items[r], tp.obd[r], tp.ey[r], tp.dlut[r], maxitems, if (ek == cd.kgemm32) cd.gemm32_y else 1);
     }
     const part = sendBuf(g, r);
     // the shared expert's slice: 160 gate/up rows, the matching 160 columns of down

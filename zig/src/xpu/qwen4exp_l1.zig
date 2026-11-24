@@ -2758,9 +2758,15 @@ pub fn viewOf(store: *const RankStore, layer: usize, m: usize) ExpMat {
 
 pub fn launchExpert(d: *dv.Dev, k: ze.H, p: *const ExpMat, xdev: *anyopaque, x_stride: u32, members: *anyopaque,
     items: *anyopaque, out_base: *anyopaque, out: *anyopaque, dlut: *anyopaque, item_count: u32) !void {
+    return launchExpertY(d, k, p, xdev, x_stride, members, items, out_base, out, dlut, item_count, 1);
+}
+
+/// launchExpert over `ny` work-groups in y (fn_expert_py: an item's passes spread over them; others take ny = 1).
+pub fn launchExpertY(d: *dv.Dev, k: ze.H, p: *const ExpMat, xdev: *anyopaque, x_stride: u32, members: *anyopaque,
+    items: *anyopaque, out_base: *anyopaque, out: *anyopaque, dlut: *anyopaque, item_count: u32, ny: u32) !void {
     const sgw: u32 = 8;
     const wgs: u32 = @intCast((p.n / 16 + sgw - 1) / sgw);
-    try d.launch(k, .{ .x = item_count * wgs }, .{
+    try d.launch(k, .{ .x = item_count * wgs, .y = ny }, .{
         xdev, x_stride, members, items, out_base,
         p.w, p.bases, p.abs_rows, p.abs_bytes, dlut, out,
         @as(u32, @intCast(p.n)), @as(u32, @intCast(p.k)), @as(u32, @intCast(p.k / 32)),

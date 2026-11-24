@@ -608,6 +608,8 @@ fn q4Imports(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         .{ .name = "fn_expert_pad40", .defs = " -DPASSROWS=32 -DAROWS_PAD=40" },
         // v2 (fn_expert_px: no activation staging, 2 blocks a sub-group, the item's m8 tiles only)
         .{ .name = "fn_expert_px", .defs = " -DPASSROWS=32 -DPX" },
+        // the served kernel with each item's passes spread over a y grid of work-groups (Q4_EXP_PV=py)
+        .{ .name = "fn_expert_py", .defs = " -DPASSROWS=32 -DPASS_SPLIT" },
     };
     for (pvs) |pv| {
         const c = b.addSystemCommand(&.{ ocloc, "compile", "-file" });
@@ -630,5 +632,6 @@ fn q4Imports(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         \\pub const expert_pre32 align(8) = @embedFile("fn_expert_pre32.bin").*;
         \\pub const expert_pad40 align(8) = @embedFile("fn_expert_pad40.bin").*;
         \\pub const expert_px align(8) = @embedFile("fn_expert_px.bin").*;
+        \\pub const expert_py align(8) = @embedFile("fn_expert_py.bin").*;
     ), .target = target }));
 }

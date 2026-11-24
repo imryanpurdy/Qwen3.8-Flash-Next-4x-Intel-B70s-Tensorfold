@@ -129,7 +129,12 @@ kernel void fn_expert_gemm(__global const ushort *x, uint x_stride, __global con
 
   const uint nslice = k / KS;
   const uint tiles = KS / 32;
+#ifdef PASS_SPLIT
+  // a big item's passes over the y work-groups (the one-WG-per-item form ran a 142-row item's 5 passes in sequence)
+  for (uint r0 = get_group_id(1) * PASSROWS; r0 < cnt; r0 += PASSROWS * get_num_groups(1)) {
+#else
   for (uint r0 = 0; r0 < cnt; r0 += PASSROWS) {
+#endif
     const uint nr = min((uint)PASSROWS, cnt - r0);
     float8 acc[NACC];
 #pragma unroll
