@@ -368,8 +368,10 @@ fn kernelName(k: ze.H) []const u8 {
 /// change is a failure.
 pub fn ran(comptime name: []const u8) void {
     const Once = struct {
+        const tag = name; // the name in the type: without it every instantiation is one interned struct, one counter
         var n: std.atomic.Value(u64) = .init(0);
     };
+    _ = Once.tag;
     if (Once.n.fetchAdd(1, .monotonic) == 0) std.debug.print("PATH-RAN {s}\n", .{name});
 }
 
