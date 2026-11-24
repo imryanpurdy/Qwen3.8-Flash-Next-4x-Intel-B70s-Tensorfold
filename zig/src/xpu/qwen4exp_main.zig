@@ -590,6 +590,10 @@ pub fn main() !u8 {
         try @import("qwen4exp_tp4.zig").runGen4();
         return 0;
     }
+    if (std.mem.eql(u8, mode, "visprep")) {
+        try @import("qwen4exp_vision.zig").runPrep();
+        return 0;
+    }
     if (std.mem.eql(u8, mode, "vision")) {
         try @import("qwen4exp_vision.zig").run();
         return 0;

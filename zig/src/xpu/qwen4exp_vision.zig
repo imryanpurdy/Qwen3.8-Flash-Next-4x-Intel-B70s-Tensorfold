@@ -238,6 +238,73 @@ pub fn encodeDump(t: *const Tower, d: *dv.Dev, prefix: []const u8) !Encoded {
     return .{ .rows = out, .grid = .{ @intCast(@divExact(grid[1], 2)), @intCast(@divExact(grid[2], 2)) } };
 }
 
+const core = @import("core");
+const vl = core.qwen_vl;
+
+/// The checkpoint's vision config (config.json, preprocessor_config.json, processor_config.json).
+pub fn config(dir: []const u8) !vl.Config {
+    const l1 = @import("qwen4exp_l1.zig");
+    const cj = try l1.readWhole(try std.fmt.allocPrint(gpa, "{s}/config.json", .{dir}));
+    const pp = l1.readWhole(try std.fmt.allocPrint(gpa, "{s}/preprocessor_config.json", .{dir})) catch null;
+    const pc = l1.readWhole(try std.fmt.allocPrint(gpa, "{s}/processor_config.json", .{dir})) catch null;
+    return (try vl.Config.parse(gpa, cj, pp, pc)) orelse error.NoVisionTower;
+}
+
+/// The tower's host inputs for a gh x gw patch grid in merge order: each patch's rotary (row, col) and its four
+/// position-table taps (bilinear align_corners in fp32, the closed form transformers' vision_utils computes).
+pub const Tables = struct { pos: []i32, taps: []i32, tapw: []f32 };
+pub fn tables(gh: u32, gw: u32, side: u32) !Tables {
+    const n: usize = @as(usize, gh) * gw;
+    const t: Tables = .{ .pos = try gpa.alloc(i32, 2 * n), .taps = try gpa.alloc(i32, 4 * n), .tapw = try gpa.alloc(f32, 4 * n) };
+    for (0..n) |i| {
+        const rc = vl.grid.place(i, gw, 2);
+        t.pos[2 * i] = @intCast(rc[0]);
+        t.pos[2 * i + 1] = @intCast(rc[1]);
+        const tp = vl.grid.taps(rc[0], rc[1], gh, gw, side);
+        for (0..4) |k| {
+            t.taps[4 * i + k] = @intCast(tp.index[k]);
+            t.tapw[4 * i + k] = tp.weight[k];
+        }
+    }
+    return t;
+}
+
+/// Q4_MODE=visprep (CPU only): the server's image path (core/picture's decode and patches, these tables) against
+/// tools/fn_ref/vision_ref.py's dump of each imgN in Q4_VIS_DIR: pixels, positions, taps and weights.
+pub fn runPrep() !void {
+    const dir = if (std.c.getenv("Q4_VIS_DIR")) |v| std.mem.span(v) else "/models/runs/vision-ref";
+    const c = try config(@import("qwen4exp_l1.zig").MODEL);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var i: usize = 0;
+    var bad: usize = 0;
+    while (true) : (i += 1) {
+        const png = readFile(try std.fmt.allocPrint(gpa, "{s}/img{d}.png", .{ dir, i })) catch break;
+        const p = try vl.geometry.prepare(io, gpa, png, c, 16384);
+        const want_px: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, try readFile(try std.fmt.allocPrint(gpa, "{s}/img{d}.pixels.f32", .{ dir, i }))));
+        const gb: []const i32 = @alignCast(std.mem.bytesAsSlice(i32, try readFile(try std.fmt.allocPrint(gpa, "{s}/img{d}.grid", .{ dir, i }))));
+        var maxd: f32 = 0;
+        if (p.pixels.len == want_px.len) for (p.pixels, want_px) |a, b| {
+            maxd = @max(maxd, @abs(a - b));
+        };
+        const t = try tables(p.gh, p.gw, 48);
+        const wpos: []const i32 = @alignCast(std.mem.bytesAsSlice(i32, try readFile(try std.fmt.allocPrint(gpa, "{s}/img{d}.pos", .{ dir, i }))));
+        const wtaps: []const i32 = @alignCast(std.mem.bytesAsSlice(i32, try readFile(try std.fmt.allocPrint(gpa, "{s}/img{d}.taps", .{ dir, i }))));
+        const wtapw: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, try readFile(try std.fmt.allocPrint(gpa, "{s}/img{d}.tapw", .{ dir, i }))));
+        const pos_ok = std.mem.eql(i32, t.pos, wpos);
+        const taps_ok = std.mem.eql(i32, t.taps, wtaps);
+        var wd: f32 = 0;
+        if (t.tapw.len == wtapw.len) for (t.tapw, wtapw) |a, b| {
+            wd = @max(wd, @abs(a - b));
+        };
+        const grid_ok = gb[1] == p.gh and gb[2] == p.gw;
+        const ok = grid_ok and p.pixels.len == want_px.len and maxd <= 1e-6 and pos_ok and taps_ok and wd == 0;
+        if (!ok) bad += 1;
+        std.debug.print("visprep img{d}: grid {d} x {d} (ref {d} x {d}), {d} tokens; pixels max diff {e:.2}; positions {s}, taps {s}, tap weights max diff {e:.2}: {s}\n", .{ i, p.gh, p.gw, gb[1], gb[2], p.tokens, maxd, if (pos_ok) "equal" else "DIFFER", if (taps_ok) "equal" else "DIFFER", wd, if (ok) "OK" else "MISMATCH" });
+    }
+    std.debug.print("visprep: {d} images, {d} mismatched\n", .{ i, bad });
+    if (bad > 0) return error.VisPrepMismatch;
+}
+
 /// Q4_MODE=vision: every imgN in Q4_VIS_DIR through the tower against the reference's rows.
 pub fn run() !void {
     const dir = if (std.c.getenv("Q4_VIS_DIR")) |v| std.mem.span(v) else "/models/runs/vision-ref";
