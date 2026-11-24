@@ -1905,6 +1905,57 @@ Q4_GEMM_MX_TILE(f16, intel_sub_group_f16_f16_matrix_mad_k16, mx_b_f16)
 Q4_GEMM_MX_TILE2(bf16, intel_sub_group_bf16_bf16_matrix_mad_k16, mx_b_bf16)
 Q4_GEMM_MX_TILE2(f16, intel_sub_group_f16_f16_matrix_mad_k16, mx_b_f16)
 
+// gemm_w16_tile3 / gemm_mx_tile3: tile2's operands and arithmetic (bits) on a 32-row x 64-column sub-group tile, one A
+// read feeding four B tiles (16 DPAS a 16-k step); a work-group 2 x 4 sub-groups, 64 rows x 256 columns (wide N).
+#define TILE3_BODY(BLOAD, MAD)                                                                       \
+    const int lane = get_sub_group_local_id(), sg = get_sub_group_id();                            \
+    const int m0 = get_group_id(1) * 64 + (sg / 4) * 32, n0 = get_group_id(0) * 256 + (sg % 4) * 64; \
+    float8 acc[4][4];                                                                              \
+    _Pragma("unroll") for (int t = 0; t < 4; ++t)                                                  \
+      _Pragma("unroll") for (int c = 0; c < 4; ++c) acc[t][c] = (float8)(0.0f);                   \
+    for (int k0 = 0; k0 + 16 <= K; k0 += 16) {                                                     \
+      int8 b[4];                                                                                   \
+      BLOAD                                                                                        \
+      short8 a[4];                                                                                 \
+      TILE2_A(a, X, ald, M, K, k0, m0)                                                             \
+      _Pragma("unroll") for (int t = 0; t < 4; ++t)                                                \
+        _Pragma("unroll") for (int c = 0; c < 4; ++c) acc[t][c] = MAD(a[t], b[c], acc[t][c]);     \
+    }                                                                                              \
+    float8 lo[4][2], hi[4][2];                                                                     \
+    _Pragma("unroll") for (int t = 0; t < 4; ++t) {                                                \
+      lo[t][0] = acc[t][0]; lo[t][1] = acc[t][1]; hi[t][0] = acc[t][2]; hi[t][1] = acc[t][3];     \
+    }                                                                                              \
+    TILE_STORE(Y, M, N, yld, out_mode, m0, n0, lo)                                                 \
+    TILE_STORE(Y, M, N, yld, out_mode, m0, n0 + 32, hi)
+#define W16_B3                                                                                     \
+      _Pragma("unroll") for (int c = 0; c < 4; ++c) {                                              \
+        uint u[8];                                                                                 \
+        intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void *)W, K * 2, N, K * 2, (int2)(k0 / 2, n0 + 16 * c), u); \
+        b[c] = (int8)(u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7]);                             \
+      }
+#define Q4_GEMM_W16_TILE3(SFX, MAD)                                                                \
+  __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(128, 1, 1)))  \
+  kernel void gemm_w16_tile3_##SFX(global const ushort *X, int ald, global const ushort *W, global void *Y, \
+                                   int M, int N, int K, int out_mode, int yld) {                   \
+    TILE3_BODY(W16_B3, MAD)                                                                        \
+  }
+Q4_GEMM_W16_TILE3(bf16, intel_sub_group_bf16_bf16_matrix_mad_k16)
+Q4_GEMM_W16_TILE3(f16, intel_sub_group_f16_f16_matrix_mad_k16)
+#define Q4_GEMM_MX_TILE3(SFX, MAD, BCVT)                                                           \
+  __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(128, 1, 1)))  \
+  kernel void gemm_mx_tile3_##SFX(global const ushort *X, int ald, global const uchar *W, global const uchar *S, \
+                                  global void *Y, int M, int N, int K, int out_mode, int yld) {    \
+    local float lut[256];                                                                          \
+    mx_lut(lut);                                                                                   \
+    TILE3_BODY(                                                                                    \
+      _Pragma("unroll") for (int c = 0; c < 4; ++c) {                                              \
+        const int nc = min(n0 + 16 * c + lane, N - 1);                                             \
+        b[c] = BCVT(lut, W + (long)nc * K + k0, mx_scale(S[(long)nc * (K / 32) + (k0 >> 5)]));     \
+      }, MAD)                                                                                      \
+  }
+Q4_GEMM_MX_TILE3(bf16, intel_sub_group_bf16_bf16_matrix_mad_k16, mx_b_bf16)
+Q4_GEMM_MX_TILE3(f16, intel_sub_group_f16_f16_matrix_mad_k16, mx_b_f16)
+
 // ---- the prompt-chunk exchange as reduce-scatter + all-gather (half the bytes of the 3-way push, the same sums):
 // ar_rs_push3: quarter Q[t] of this rank's partial into its slot on peer t (each peer sums its own quarter);
 // ar_sum4q: this rank's quarter, ((p0 + p1) + p2) + p3 in rank order, rounded once to bf16 (ar_sum4r's sum);

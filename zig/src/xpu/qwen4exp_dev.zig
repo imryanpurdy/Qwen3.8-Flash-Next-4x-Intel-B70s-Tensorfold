@@ -38,6 +38,8 @@ pub const Kernels = struct {
     tile_mx: [2]ze.H = @splat(null), // [fp16 activations]
     tile2_w16: [2]ze.H = @splat(null), // the same tiles with 2D block reads (tile2: same bits)
     tile2_mx: [2]ze.H = @splat(null),
+    tile3_w16: [2]ze.H = @splat(null), // 32 x 64 sub-group tiles for wide N (tile3: same bits)
+    tile3_mx: [2]ze.H = @splat(null),
     hc_upmix_x: ze.H = null,
     r16_bf: [3]ze.H = @splat(null), // lm_head (bf16 weights)
     r16_f16: [3]ze.H = @splat(null), // the router (fp16 weights)
@@ -187,6 +189,8 @@ pub const Dev = struct {
             .tile_mx = .{ try d.kern(mhc, "gemm_mx_tile_bf16", 128), try d.kern(mhc, "gemm_mx_tile_f16", 128) },
             .tile2_w16 = .{ try d.kern(mhc, "gemm_w16_tile2_bf16", 128), try d.kern(mhc, "gemm_w16_tile2_f16", 128) },
             .tile2_mx = .{ try d.kern(mhc, "gemm_mx_tile2_bf16", 128), try d.kern(mhc, "gemm_mx_tile2_f16", 128) },
+            .tile3_w16 = .{ try d.kern(mhc, "gemm_w16_tile3_bf16", 128), try d.kern(mhc, "gemm_w16_tile3_f16", 128) },
+            .tile3_mx = .{ try d.kern(mhc, "gemm_mx_tile3_bf16", 128), try d.kern(mhc, "gemm_mx_tile3_f16", 128) },
             .hc_upmix_x = try d.kern(mhc, "hc_upmix_x", 32),
             .hc_writeback_norm = try d.kern(mhc, "hc_writeback_norm", 256),
             .hc_wb_pss = try d.kern(mhc, "hc_wb_pss", 256),
@@ -691,6 +695,12 @@ pub var tile_mx = false; // the MXFP8 tile GEMM (activations converted to fp16) 
 /// The 2D-block-read tiles (gemm_*_tile2, the tiles' bits) where their operands allow: 64-byte aligned bases, row
 /// pitches a multiple of 16 bytes. Q4_TILE2=0: the row-read tiles everywhere.
 pub var tile2 = true;
+/// The 32 x 64 sub-group tiles (gemm_*_tile3, tile2's bits) at N >= 1024: slower than tile2 (fewer work-groups,
+/// 432 vs 412 ms a 1,024-row chunk), so off; Q4_TILE3=1 for measurement.
+pub var tile3 = false;
+fn tile3Ok(x: *anyopaque, w: ?*anyopaque, k: usize, n: usize) bool {
+    return tile3 and n >= 1024 and tile2Ok(x, w, k);
+}
 fn tile2Ok(x: *anyopaque, w: ?*anyopaque, k: usize) bool {
     return tile2 and @intFromPtr(x) % 64 == 0 and (w == null or @intFromPtr(w.?) % 64 == 0) and (k * 2) % 16 == 0 and k * 2 >= 64;
 }
@@ -714,6 +724,10 @@ fn w16x(d: *Dev, f16w: bool, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: 
 pub fn gemmBf16(d: *Dev, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize) !void {
     kp_shape = .{ @intCast(rows), @intCast(n), @intCast(k) };
     if (try w16x(d, false, x, w, y, rows, n, k, out_mode, yld)) return;
+    if (tile_on and rows > 32 and k % 16 == 0 and tile3Ok(x, w, k, n)) {
+        ran("tile3_w16");
+        return d.launch(d.k.tile3_w16[0], .{ .x = @intCast((n + 255) / 256), .y = @intCast((rows + 63) / 64) }, .{ x, @as(i32, @intCast(k)), w, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)) });
+    }
     if (tile_on and rows > 32 and k % 16 == 0)
         return d.launch(if (tile2Ok(x, w, k)) blk: {
             ran("tile2_w16");
@@ -745,6 +759,10 @@ pub fn gemmMx(d: *Dev, x: *anyopaque, w: MxW, y: *anyopaque, rows: usize, n: usi
     kp_shape = .{ @intCast(rows), @intCast(n), @intCast(k) };
     const args = .{ x, @as(i32, @intCast(k)), w.v, w.s, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)) };
     if (xmxPick(rows, k)) |v| return d.launch(d.k.mxx[v][@intFromBool(x_f16)], .{ .x = @intCast((n + 15) / 16) }, args);
+    if (tile_mx and rows > 32 and k % 32 == 0 and tile3Ok(x, null, k, n)) {
+        ran("tile3_mx");
+        return d.launch(d.k.tile3_mx[@intFromBool(x_f16)], .{ .x = @intCast((n + 255) / 256), .y = @intCast((rows + 63) / 64) }, args);
+    }
     if (tile_mx and rows > 32 and k % 32 == 0) return d.launch(if (tile2Ok(x, null, k)) blk: {
         ran("tile2_mx");
         break :blk d.k.tile2_mx[@intFromBool(x_f16)];
@@ -841,6 +859,10 @@ fn gemmTiled(d: *Dev, kern: ze.H, x: *anyopaque, w: *anyopaque, y: *anyopaque, r
 pub fn gemmF16(d: *Dev, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize) !void {
     kp_shape = .{ @intCast(rows), @intCast(n), @intCast(k) };
     if (try w16x(d, true, x, w, y, rows, n, k, out_mode, yld)) return;
+    if (tile_on and rows > 32 and k % 16 == 0 and tile3Ok(x, w, k, n)) {
+        ran("tile3_w16");
+        return d.launch(d.k.tile3_w16[1], .{ .x = @intCast((n + 255) / 256), .y = @intCast((rows + 63) / 64) }, .{ x, @as(i32, @intCast(k)), w, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)) });
+    }
     if (tile_on and rows > 32 and k % 16 == 0)
         return d.launch(if (tile2Ok(x, w, k)) blk: {
             ran("tile2_w16");
