@@ -2296,6 +2296,9 @@ const Head = struct {
     // draft rows of lm_head, and every quarter's ids (MAP) on every card
     dv_on: bool = false,
     dlm: [R]*anyopaque = undefined,
+    // the draft rows as MXFP8 (e4m3, an e8m0 scale a 32 inputs; Q4_DRAFT_MX=0: bf16): half the bytes a pass, and the
+    // drafts only move acceptance (the trunk verifies every one)
+    dlm_mx: [R]?dv.MxW = @splat(null),
     dnc: [R]usize = @splat(0),
     dmoff: [R]usize = @splat(0),
     dmap: [R]*anyopaque = undefined,
@@ -2321,6 +2324,53 @@ pub const DRAFT_SALT: u64 = 0x3c6ef372fe94f82b;
 /// Q4_EXP_GXR=64: fn_expert_gx at 64-row passes (same per-row sums)
 fn gx64() bool {
     return if (std.c.getenv("Q4_EXP_GXR")) |v| std.mem.eql(u8, std.mem.span(v), "64") else false;
+}
+
+fn draftMx() bool {
+    return if (std.c.getenv("Q4_DRAFT_MX")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+}
+
+/// One float as e4m3 (round to nearest, ties to even; |x| past 448 clamps to 448, no NaN).
+fn toE4m3(x: f32) u8 {
+    const sign: u8 = if (x < 0) 0x80 else 0;
+    const a = @abs(x);
+    if (!(a >= 0x1p-10)) return sign; // under half the least subnormal (2^-9): zero
+    if (a >= 448.0) return sign | 0x7E;
+    const fr = std.math.frexp(a); // a = m 2^e, m in [0.5, 1)
+    const e: i32 = fr.exponent - 1; // a = (2m) 2^e, 2m in [1, 2)
+    if (e < -6) { // subnormal: a / 2^-9 rounded, 8 is the least normal
+        const q: u8 = @intFromFloat(@round(a * 512.0));
+        return sign | q;
+    }
+    const frac = a / std.math.ldexp(@as(f32, 1.0), e) - 1.0; // [0, 1)
+    var m: i32 = @intFromFloat(@round(frac * 8.0));
+    var be: i32 = e + 7;
+    if (m == 8) {
+        m = 0;
+        be += 1;
+    }
+    if (be > 15 or (be == 15 and m == 7)) return sign | 0x7E;
+    return sign | @as(u8, @intCast(be << 3)) | @as(u8, @intCast(m));
+}
+
+/// bf16 rows [n][k] as MXFP8 on card d: a 32-input block's e8m0 exponent floor(log2 amax) - 8 (e4m3's largest power
+/// of two), its values over 2^that as e4m3.
+fn mxQuant(d: *dv.Dev, rows: []const u16, n: usize, k: usize) !dv.MxW {
+    const v = try gpa.alloc(u8, n * k);
+    defer gpa.free(v);
+    const s = try gpa.alloc(u8, n * (k / 32));
+    defer gpa.free(s);
+    for (0..n) |i| for (0..k / 32) |b| {
+        const blk = rows[i * k + b * 32 ..][0..32];
+        var amax: f32 = 0;
+        for (blk) |u| amax = @max(amax, @abs(@as(f32, @bitCast(@as(u32, u) << 16))));
+        var e: i32 = if (amax > 0) std.math.frexp(amax).exponent - 1 - 8 else -127;
+        e = std.math.clamp(e, -127, 127);
+        s[i * (k / 32) + b] = @intCast(e + 127);
+        const inv = std.math.ldexp(@as(f32, 1.0), -e);
+        for (blk, 0..) |u, j| v[i * k + b * 32 + j] = toE4m3(@as(f32, @bitCast(@as(u32, u) << 16)) * inv);
+    };
+    return .{ .v = try d.upload(v), .s = try d.upload(s) };
 }
 
 fn gxOn() bool {
@@ -2584,7 +2634,10 @@ fn loadHead(g: *Gen4) !void {
         }
         for (0..R) |r| {
             const d = g.dev(r);
-            h.dlm[r] = try d.upload(std.mem.sliceAsBytes(host[r]));
+            if (draftMx()) {
+                h.dlm_mx[r] = try mxQuant(d, host[r], h.dnc[r], D);
+                h.dlm[r] = undefined; // not uploaded: the MXFP8 rows replace it
+            } else h.dlm[r] = try d.upload(std.mem.sliceAsBytes(host[r]));
             h.dmap[r] = try d.upload(std.mem.sliceAsBytes(h.dmap_host));
         }
         h.dv_on = true;
@@ -2890,7 +2943,10 @@ fn headCore(g: *Gen4, rows: []const Row, lasts: []const usize) !void {
         try dv.hcReadout(d, cd.a, h.mix[r], B, false);
         for (lasts, 0..) |b, w| try devCopy(d, dv.off(h.lmx[r], w * D * 2), dv.off(cd.a.mixed, b * D * 2), D * 2);
         const nv: usize = if (h.dv_on) h.dnc[r] else VOCAB_PER;
-        try dv.gemmBf16(d, h.lmx[r], if (h.dv_on) h.dlm[r] else g.vs.lm[r], h.lo[r], nw, nv, D, 0, nv);
+        if (h.dv_on and h.dlm_mx[r] != null) {
+            dv.ran("draft_mx");
+            try dv.gemmMx(d, h.lmx[r], h.dlm_mx[r].?, h.lo[r], nw, nv, D, 0, nv, false);
+        } else try dv.gemmBf16(d, h.lmx[r], if (h.dv_on) h.dlm[r] else g.vs.lm[r], h.lo[r], nw, nv, D, 0, nv);
         // each draft row's (max, column) over the card's quarter, down to pinned memory (not the logits)
         try d.launch(g.kargmax[r], .{ .x = @intCast(nw) }, .{ h.lo[r], g.best_dev[r].?, @as(i32, @intCast(nv)), @as(i32, @intCast(nv)) });
         try devCopy(d, h.lo_host[r], g.best_dev[r].?, nw * 8);
