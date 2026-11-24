@@ -612,6 +612,7 @@ fn q4Imports(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         .{ .name = "fn_expert_py", .defs = " -DPASSROWS=32 -DPASS_SPLIT" },
         // the pass split over a contiguous activation plane, A by 2D block reads (Q4_EXP_GX)
         .{ .name = "fn_expert_gx", .defs = " -DPASSROWS=32 -DGX" },
+        .{ .name = "fn_expert_gx64", .defs = " -DPASSROWS=32 -DGX -DGXR=64" },
     };
     for (pvs) |pv| {
         const c = b.addSystemCommand(&.{ ocloc, "compile", "-file" });
@@ -636,5 +637,6 @@ fn q4Imports(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         \\pub const expert_px align(8) = @embedFile("fn_expert_px.bin").*;
         \\pub const expert_py align(8) = @embedFile("fn_expert_py.bin").*;
         \\pub const expert_gx align(8) = @embedFile("fn_expert_gx.bin").*;
+        \\pub const expert_gx64 align(8) = @embedFile("fn_expert_gx64.bin").*;
     ), .target = target }));
 }

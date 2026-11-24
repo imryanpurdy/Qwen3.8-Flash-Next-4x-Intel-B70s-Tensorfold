@@ -857,6 +857,10 @@ kernel void fn_expert_px(__global const ushort *x, uint x_stride, __global const
 #endif
 
 #ifdef GX
+#ifndef GXR
+#define GXR 32 // rows a pass (32 or 64): 64 decodes a big item's weights half as often, the same per-row sums
+#endif
+#define GXT (GXR / 8)
 // fn_expert_gx: fn_expert_gemm's arithmetic and pass split over a contiguous activation plane: an item's rows at
 // X + first * x_stride (gate/up: exp_gather's copy of the routed rows; down: actd, already in pair order), so a 16-k
 // step's four A tiles are one 2D block read (rows past the item read as zero, not stored). No SLM staging, no
@@ -890,10 +894,10 @@ kernel void fn_expert_gx(__global const ushort *x, uint x_stride, __global const
   const uchar base = intel_sub_group_block_read_uc((__global uchar *)(bases + (ulong)e * n + cb * 16u));
   const uint ord = (base == ABS_BASE) ? abs_rows[(ulong)e * n + cb * 16u + lane] : 0;
   __global const ushort *xa = x + (ulong)first * x_stride;
-  for (uint r0 = get_group_id(1) * 32u; r0 < cnt; r0 += 32u * get_num_groups(1)) {
-    float8 acc[4];
+  for (uint r0 = get_group_id(1) * GXR; r0 < cnt; r0 += GXR * get_num_groups(1)) {
+    float8 acc[GXT];
 #pragma unroll
-    for (uint h = 0; h < 4; h++) acc[h] = 0.0f;
+    for (uint h = 0; h < GXT; h++) acc[h] = 0.0f;
     for (uint s = 0; s < k / 128u; s++) {
       uint4 wv[4];
       uchar nb[4];
@@ -918,10 +922,12 @@ kernel void fn_expert_gx(__global const ushort *x, uint x_stride, __global const
         for (uint t = 0; t < 2; t++) {
           const int8 b = t ? dec16(wv[gg].z, wv[gg].w) : dec16(wv[gg].x, wv[gg].y);
           const float sv = t ? s1 : s0;
-          ushort a32[32];
-          intel_sub_group_2d_block_read_16b_32r16x1c((__global void *)xa, k * 2, cnt, x_stride * 2, (int2)(g * 32u + t * 16u, r0), a32);
+          ushort a32[GXR];
 #pragma unroll
-          for (uint h = 0; h < 4; h++) {
+          for (uint hb = 0; hb < GXR / 32; hb++)
+            intel_sub_group_2d_block_read_16b_32r16x1c((__global void *)xa, k * 2, cnt, x_stride * 2, (int2)(g * 32u + t * 16u, r0 + hb * 32u), a32 + hb * 32);
+#pragma unroll
+          for (uint h = 0; h < GXT; h++) {
             short8 a;
 #pragma unroll
             for (uint q = 0; q < 8; q++) a[q] = as_short(a32[h * 8 + q]);
@@ -932,7 +938,7 @@ kernel void fn_expert_gx(__global const ushort *x, uint x_stride, __global const
       }
     }
 #pragma unroll
-    for (uint h = 0; h < 4; h++) {
+    for (uint h = 0; h < GXT; h++) {
       const float8 gv = acc[h] * gs;
 #pragma unroll
       for (uint i = 0; i < 8; i++) {

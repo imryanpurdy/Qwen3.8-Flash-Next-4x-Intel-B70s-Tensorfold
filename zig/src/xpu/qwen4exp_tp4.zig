@@ -797,7 +797,7 @@ fn initCard(g: *Gen4, r: usize) !void {
         // Q4_EXP_PV=p32: the one-work-group form.
         // the default prompt experts: fn_expert_gx over the gathered plane (bit-identical to fn_expert_py, 126 -> 61 ms
         // a 1,024-row chunk + the gather); Q4_EXP_GX=0: fn_expert_py over x16 by rows
-        .kgx = if (gxOn()) try d.kernel(try d.module(kb.expert_gx[0..]), "fn_expert_gx", 128) else null,
+        .kgx = if (gxOn()) try d.kernel(try d.module(if (gx64()) kb.expert_gx64[0..] else kb.expert_gx[0..]), "fn_expert_gx", 128) else null,
         .kxgather = if (gxOn()) try d.kernel(try d.module(kb.expert_gx[0..]), "exp_gather", 256) else null,
         .gemm32_y = if (std.c.getenv("Q4_EXP_Y")) |v| (std.fmt.parseInt(u32, std.mem.span(v), 10) catch 8) else if (std.c.getenv("Q4_EXP_PV")) |v| (if (std.mem.eql(u8, std.mem.span(v), "py")) @as(u32, 8) else 1) else 8,
         .kshadow = blk: {
@@ -1319,6 +1319,7 @@ fn moeCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
         if (ny > 1) dv.ran("exp_pass_split");
         if (ek == cd.kgemm32 and cd.kgx != null) {
             dv.ran("exp_gx");
+            if (gx64()) dv.ran("exp_gx64");
             if (cd.xg == null) cd.xg = try d.alloc(TMAX * TOPK * HID * 2);
             const pairs: u32 = @intCast(rows * TOPK);
             _ = pairs;
@@ -2295,6 +2296,11 @@ pub const Samp = struct { seed: u64, temperature: f32, top_k: u32, top_p: f32, m
 /// A draft's record: its kept candidates (best first), their q, the drawn one's index. n == 0: an argmax draft.
 pub const Rec = extern struct { n: u32 = 0, d: u32 = 0, ids: [32]u32 = undefined, q: [32]f32 = undefined };
 pub const DRAFT_SALT: u64 = 0x3c6ef372fe94f82b;
+
+/// Q4_EXP_GXR=64: fn_expert_gx at 64-row passes (same per-row sums)
+fn gx64() bool {
+    return if (std.c.getenv("Q4_EXP_GXR")) |v| std.mem.eql(u8, std.mem.span(v), "64") else false;
+}
 
 fn gxOn() bool {
     return if (std.c.getenv("Q4_EXP_GX")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
