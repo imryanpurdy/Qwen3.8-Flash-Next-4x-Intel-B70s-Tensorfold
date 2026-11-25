@@ -1632,6 +1632,212 @@ Q4_W16X_ALL(4, 32)
 Q4_W16X_ALL(8, 4)
 Q4_W16X_ALL(8, 16)
 
+// ---- gemm_mx_v / gemm_w16_v: the decode XMX GEMMs above with their sums for every row and column, restructured
+// for the cost of an added row. gemm_*_v{MT}k{KS}c{NC}j{J}{w|t}_{bf16,f16} gives row m, column n the bits that
+// gemm_*_x{any}k{KS} gives it: K in KS slices of per = ceil(nb / KS) 32-k blocks, each block's DPAS pair (k 0-15
+// into a zero start, then k 16-31; MX: scaled by the column's e8m0 and added into the slice's total in block order,
+// 16-bit: accumulated in place), the KS slice totals summed in SLM in slice order from 0. A row's bits depend on KS
+// alone (the dispatch picks it from K, as xmxPick does), never on M or the variant. What changes:
+//  - MT 8-row tiles at most a work-group, tiles wholly past M skipped (a uniform branch), grid y the row blocks of
+//    8 MT: one KS for 1..64 rows, so every batched row keeps its solo bits (x4k8 at 17-32 rows does not);
+//  - activations only by 2D block reads (the dispatch checks X2D_OK), one 8-row read a tile and 16-k half, landing
+//    in the DPAS A layout: no per-row selects, and for fp16 activations no moves;
+//  - the next block's activations, weights and scales issued before this block's math, into two register sets
+//    used in turn (the loop unrolled by two: no copies);
+//  - NC 16-column blocks a sub-group: each activation tile (and its bf16 -> fp16 conversion) read once for NC
+//    weight tiles;
+//  - J slices a sub-group, one after another (KS / J sub-groups a work-group): fewer, longer threads;
+//  - WT t: the weights by transposed 2D block reads (each lane its own column's contiguous k, the values vload
+//    hands it), w: vload a lane as gemm_*_x;
+//  - flags bit 0: each sub-group first prefetches its whole weight range into the cache (2D prefetch, 64 B rows).
+// The same arithmetic in the same order: the same bits (xmxprobe checks every variant against solo rows).
+#define MXV_XREAD(XB, k, t)                                                                       \
+  intel_sub_group_2d_block_read_16b_8r16x1c((global void *)X, K * 2, M, ald * 2, (int2)((k), m0 + 8 * (t)), (private ushort *)&(XB))
+#define MXV_XH8_BF(v) ((short8)(XH_BF(v.s0), XH_BF(v.s1), XH_BF(v.s2), XH_BF(v.s3), XH_BF(v.s4), XH_BF(v.s5), XH_BF(v.s6), XH_BF(v.s7)))
+#define MXV_XH8_F16(v) as_short8(v)
+#define MXV_W_w(WV, b, c) WV = vload8(0, (global const uint *)(W + (long)ncol[c] * K + (b) * 32))
+#define MXV_W_t(WV, b, c)                                                                         \
+  intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void *)W, K, N, K, (int2)((b) * 8, n0 + 16 * (c)), (private uint *)&(WV))
+#define MXV_LOAD(WT, WV, SV, XA, XB, b)                                                           \
+  {                                                                                               \
+    _Pragma("unroll") for (int c = 0; c < NC_; ++c) {                                              \
+      MXV_W_##WT(WV[c], b, c);                                                                    \
+      SV[c] = S[(long)ncol[c] * nb + (b)];                                                        \
+    }                                                                                             \
+    _Pragma("unroll") for (int t = 0; t < MT_; ++t) if (t == 0 || t < mt) {                       \
+      MXV_XREAD(XA[t], (b) * 32, t);                                                              \
+      MXV_XREAD(XB[t], (b) * 32 + 16, t);                                                         \
+    }                                                                                             \
+  }
+#define MXV_MATH(XH8, WV, SV, XA, XB)                                                             \
+  {                                                                                               \
+    int8 blo[NC_], bhi[NC_];                                                                      \
+    float sc[NC_];                                                                                \
+    _Pragma("unroll") for (int c = 0; c < NC_; ++c) {                                             \
+      const uint8 w = WV[c];                                                                      \
+      const int2 q0 = e4m3x4_h(w.s0), q1 = e4m3x4_h(w.s1), q2 = e4m3x4_h(w.s2), q3 = e4m3x4_h(w.s3); \
+      const int2 q4 = e4m3x4_h(w.s4), q5 = e4m3x4_h(w.s5), q6 = e4m3x4_h(w.s6), q7 = e4m3x4_h(w.s7); \
+      blo[c] = (int8)(q0.x, q0.y, q1.x, q1.y, q2.x, q2.y, q3.x, q3.y);                            \
+      bhi[c] = (int8)(q4.x, q4.y, q5.x, q5.y, q6.x, q6.y, q7.x, q7.y);                            \
+      sc[c] = mx_scale(SV[c]) * 256.0f;                                                           \
+    }                                                                                             \
+    /* tile 0 is always live (a work-group has a row); a tile's A operands built once for the NC columns */ \
+    _Pragma("unroll") for (int t = 0; t < MT_; ++t) if (t == 0 || t < mt) {                       \
+      const short8 a0 = XH8(XA[t]), a1 = XH8(XB[t]);                                             \
+      _Pragma("unroll") for (int c = 0; c < NC_; ++c) {                                           \
+        float8 p = intel_sub_group_f16_f16_matrix_mad_k16(a0, blo[c], (float8)(0.0f));            \
+        p = intel_sub_group_f16_f16_matrix_mad_k16(a1, bhi[c], p);                                \
+        acc[c][t] = fma(p, (float8)(sc[c]), acc[c][t]);                                           \
+      }                                                                                           \
+    }                                                                                             \
+  }
+// slice q's last block done: its totals to SLM, the next slice from zero
+#define MXV_FLUSH(bb)                                                                             \
+  if ((bb) + 1 == qend) {                                                                         \
+    _Pragma("unroll") for (int c = 0; c < NC_; ++c)                                                \
+      _Pragma("unroll") for (int t = 0; t < MT_; ++t) {                                            \
+        if (t == 0 || t < mt) _Pragma("unroll") for (int r = 0; r < 8; ++r) part[q][t * 8 + r][c * 16 + lane] = acc[c][t][r]; \
+        acc[c][t] = (float8)(0.0f);                                                               \
+      }                                                                                           \
+    q++;                                                                                          \
+    qend = min(nb, (q + 1) * per);                                                                \
+  }
+// the work-group's rows, the KS totals in slice order from 0, as gemm_*_x
+#define MXV_TAIL                                                                                  \
+  for (; q < qlo + J_; ++q)                                                                        \
+    _Pragma("unroll") for (int c = 0; c < NC_; ++c)                                                \
+      _Pragma("unroll") for (int t = 0; t < MT_; ++t)                                              \
+        if (t < mt) _Pragma("unroll") for (int r = 0; r < 8; ++r) part[q][t * 8 + r][c * 16 + lane] = 0.0f; \
+  barrier(CLK_LOCAL_MEM_FENCE);                                                                   \
+  const int rows = min(8 * MT_, M - m0);                                                           \
+  for (int i = sg; i < rows * NC_; i += KS_ / J_) {                                                  \
+    const int m = i / NC_, c = i - m * NC_;                                                         \
+    float s = 0.0f;                                                                               \
+    _Pragma("unroll") for (int qq = 0; qq < KS_; ++qq) s += part[qq][m][c * 16 + lane];             \
+    const int col = n0 + c * 16 + lane;                                                           \
+    if (col >= N) continue;                                                                       \
+    const long at = (long)(m0 + m) * yld + col;                                                   \
+    if (out_mode == 0) ((global float *)Y)[at] = s;                                               \
+    else if (out_mode == 1) ((global ushort *)Y)[at] = f2bf(s);                                   \
+    else if (out_mode == 2) ((global half *)Y)[at] = convert_half_rte(s);                         \
+    else ((global float *)Y)[at] = rbf(s);                                                        \
+  }
+// the common head: this work-group's 16 NC columns and 8 MT rows, the sub-group's slices qlo .. qlo + J - 1 and their
+// blocks [B0, B1) (contiguous), the cache prefetch of that weight range (flags bit 0; WB bytes a 32-k block)
+#define MXV_HEAD(WB)                                                                              \
+  const int lane = get_sub_group_local_id(), sg = get_sub_group_id();                             \
+  const int n0 = get_group_id(0) * 16 * NC_, m0 = get_group_id(1) * 8 * MT_;                        \
+  const int mt = min(MT_, (M - m0 + 7) / 8);                                                       \
+  const int nb = K / 32, per = (nb + KS_ - 1) / KS_;                                                \
+  const int qlo = sg * J_, B0 = qlo * per, B1 = min(nb, (qlo + J_) * per);                            \
+  int ncol[NC_];                                                                                   \
+  _Pragma("unroll") for (int c = 0; c < NC_; ++c) ncol[c] = min(n0 + c * 16 + lane, N - 1);        \
+  if (flags & 1)                                                                                  \
+    _Pragma("unroll") for (int c = 0; c < NC_; ++c)                                                \
+      for (int bb = B0; bb < B1; bb += 64 / (WB))                                                 \
+        intel_sub_group_2d_block_prefetch_8b_16r32x2c((global void *)W, K * ((WB) / 32), N, K * ((WB) / 32), (int2)(bb * (WB), n0 + 16 * c)); \
+  float8 acc[NC_][MT_];                                                                             \
+  _Pragma("unroll") for (int c = 0; c < NC_; ++c)                                                  \
+    _Pragma("unroll") for (int t = 0; t < MT_; ++t) acc[c][t] = (float8)(0.0f);                    \
+  int q = qlo, qend = min(nb, (qlo + 1) * per);
+
+#define Q4_GEMM_MXV(MT, KS, NC, J, WT, SFX, XH8)                                                  \
+  __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(16 * (KS / J), 1, 1))) \
+  kernel void gemm_mx_v##MT##k##KS##c##NC##j##J##WT##_##SFX(global const ushort *X, int ald, global const uchar *W, \
+      global const uchar *S, global void *Y, int M, int N, int K, int out_mode, int yld, int flags) {   \
+    enum { MT_ = MT, KS_ = KS, NC_ = NC, J_ = J };                                                \
+    local float part[KS][8 * MT][16 * NC];                                                        \
+    MXV_HEAD(32)                                                                                  \
+    uint8 w0[NC], w1[NC];                                                                         \
+    uchar s0[NC], s1[NC];                                                                         \
+    ushort8 xa0[MT], xb0[MT], xa1[MT], xb1[MT];                                                   \
+    if (B0 < B1) MXV_LOAD(WT, w0, s0, xa0, xb0, B0)                                               \
+    for (int b = B0; b < B1; b += 2) {                                                            \
+      if (b + 1 < B1) MXV_LOAD(WT, w1, s1, xa1, xb1, b + 1)                                       \
+      MXV_MATH(XH8, w0, s0, xa0, xb0)                                                             \
+      MXV_FLUSH(b)                                                                                \
+      if (b + 1 < B1) {                                                                           \
+        if (b + 2 < B1) MXV_LOAD(WT, w0, s0, xa0, xb0, b + 2)                                     \
+        MXV_MATH(XH8, w1, s1, xa1, xb1)                                                           \
+        MXV_FLUSH(b + 1)                                                                          \
+      }                                                                                           \
+    }                                                                                             \
+    MXV_TAIL                                                                                      \
+  }
+
+// gemm_w16_v: gemm_w16_x's sums (bf16 x bf16 or fp16 x fp16, the B tiles straight from the weights) in the same
+// restructured shape; WT t: two transposed 2D reads a block (16 k each, the halves vload16 hands a lane).
+#define W16V_W_w(WL, WH, b, c)                                                                    \
+  {                                                                                               \
+    const uint16 w_ = vload16(0, (global const uint *)(W + (long)ncol[c] * K + (b) * 32));       \
+    WL = as_int8(w_.lo);                                                                          \
+    WH = as_int8(w_.hi);                                                                          \
+  }
+#define W16V_W_t(WL, WH, b, c)                                                                    \
+  {                                                                                               \
+    intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void *)W, K * 2, N, K * 2, (int2)((b) * 16, n0 + 16 * (c)), (private uint *)&(WL)); \
+    intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void *)W, K * 2, N, K * 2, (int2)((b) * 16 + 8, n0 + 16 * (c)), (private uint *)&(WH)); \
+  }
+#define W16V_LOAD(WT, WL, WH, XA, XB, b)                                                          \
+  {                                                                                               \
+    _Pragma("unroll") for (int c = 0; c < NC_; ++c) W16V_W_##WT(WL[c], WH[c], b, c)               \
+    _Pragma("unroll") for (int t = 0; t < MT_; ++t) if (t == 0 || t < mt) {                       \
+      MXV_XREAD(XA[t], (b) * 32, t);                                                              \
+      MXV_XREAD(XB[t], (b) * 32 + 16, t);                                                         \
+    }                                                                                             \
+  }
+#define W16V_MATH(MAD, WL, WH, XA, XB)                                                            \
+  _Pragma("unroll") for (int c = 0; c < NC_; ++c)                                                  \
+    _Pragma("unroll") for (int t = 0; t < MT_; ++t) if (t == 0 || t < mt) {                       \
+      acc[c][t] = MAD(as_short8(XA[t]), WL[c], acc[c][t]);                                        \
+      acc[c][t] = MAD(as_short8(XB[t]), WH[c], acc[c][t]);                                        \
+    }
+#define Q4_GEMM_W16V(MT, KS, NC, J, WT, SFX, MAD)                                                 \
+  __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(16 * (KS / J), 1, 1))) \
+  kernel void gemm_w16_v##MT##k##KS##c##NC##j##J##WT##_##SFX(global const ushort *X, int ald, global const ushort *W, \
+      global void *Y, int M, int N, int K, int out_mode, int yld, int flags) {                    \
+    enum { MT_ = MT, KS_ = KS, NC_ = NC, J_ = J };                                                \
+    local float part[KS][8 * MT][16 * NC];                                                        \
+    MXV_HEAD(64)                                                                                  \
+    int8 l0[NC], h0[NC], l1[NC], h1[NC];                                                          \
+    ushort8 xa0[MT], xb0[MT], xa1[MT], xb1[MT];                                                   \
+    if (B0 < B1) W16V_LOAD(WT, l0, h0, xa0, xb0, B0)                                              \
+    for (int b = B0; b < B1; b += 2) {                                                            \
+      if (b + 1 < B1) W16V_LOAD(WT, l1, h1, xa1, xb1, b + 1)                                      \
+      W16V_MATH(MAD, l0, h0, xa0, xb0)                                                            \
+      MXV_FLUSH(b)                                                                                \
+      if (b + 1 < B1) {                                                                           \
+        if (b + 2 < B1) W16V_LOAD(WT, l0, h0, xa0, xb0, b + 2)                                    \
+        W16V_MATH(MAD, l1, h1, xa1, xb1)                                                          \
+        MXV_FLUSH(b + 1)                                                                          \
+      }                                                                                           \
+    }                                                                                             \
+    MXV_TAIL                                                                                      \
+  }
+
+// The instantiated set (qwen4exp_dev.zig MXV_LIST / W16V_LIST name them; SLM part = KS x MT x NC x 2 KB <= 64 KB).
+// MX at KS 16 (every dense MX shape but the shared down) and 4 (the shared down, K 160).
+#define Q4_MXV_ALL(MT, KS, NC, J, WT) Q4_GEMM_MXV(MT, KS, NC, J, WT, bf16, MXV_XH8_BF) Q4_GEMM_MXV(MT, KS, NC, J, WT, f16, MXV_XH8_F16)
+#define Q4_MXV_KS(MT, NC, J, WT) Q4_MXV_ALL(MT, 16, NC, J, WT) Q4_MXV_ALL(MT, 4, NC, J, WT)
+Q4_MXV_KS(1, 1, 1, w)
+Q4_MXV_KS(1, 1, 1, t)
+Q4_MXV_KS(2, 1, 1, t)
+Q4_MXV_KS(4, 1, 1, w)
+Q4_MXV_KS(4, 1, 1, t)
+Q4_MXV_KS(2, 2, 1, t)
+Q4_MXV_KS(4, 2, 1, t)
+Q4_MXV_KS(4, 2, 2, t)
+Q4_MXV_KS(8, 1, 1, t)
+// 16-bit at KS 32 (the HC down, K 10,240), 16 (router, lm_head, PLE) and 4 (the HC up, K 320)
+#define Q4_W16V_ALL(MT, KS, NC, J, WT) Q4_GEMM_W16V(MT, KS, NC, J, WT, bf16, intel_sub_group_bf16_bf16_matrix_mad_k16) Q4_GEMM_W16V(MT, KS, NC, J, WT, f16, intel_sub_group_f16_f16_matrix_mad_k16)
+#define Q4_W16V_KS(MT, NC, J, WT) Q4_W16V_ALL(MT, 32, NC, J, WT) Q4_W16V_ALL(MT, 16, NC, J, WT) Q4_W16V_ALL(MT, 4, NC, J, WT)
+Q4_W16V_KS(1, 1, 1, w)
+Q4_W16V_KS(1, 1, 1, t)
+Q4_W16V_KS(2, 1, 1, t)
+Q4_W16V_KS(4, 1, 1, t)
+Q4_W16V_KS(2, 2, 1, t)
+Q4_W16V_KS(2, 2, 2, t)
+
 // ---- v3 HC decode readout (rows <= 8): down and inject in one XMX GEMM (gemm_w16_x over the stacked 324-row plane),
 // hc_act324 for the activation and gates, then hc_upmix_x: the up projection on the XMX with the gate and the
 // 4-stream mean in its epilogue (hc_mix_dense's rounding), mixed and its fp16 copy written once.
