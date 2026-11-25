@@ -62,6 +62,11 @@ distribution exactly (checked against MTP off on 1,000-seed samples a case); a s
 | 30,815 tokens | 8.3 s | 3,697 tok/s | 0.11 s |
 | 126,386 tokens | 35.7 s | 3,544 tok/s | 0.24 s |
 
+Under a burst of long prompts the KV pool spills streams to a host tier: a spilled stream waits with its host copy
+until pages are free (no stream is dropped), spills are held to a pinned-RAM budget set at boot from MemAvailable, and
+the host prompt-cache tier frees the states it drops (a 30-minute soak of three 105K-125K prompts beside 12 decode
+streams: no errors, host RAM level).
+
 Long context: two 199,661-token prompts with a needle each, beside 14 short chats: both needles found and every short
 reply identical to its solo run; the short streams kept decoding at ~11 tok/s each while the long prompts filled.
 With the KV pool capped to force spills (1-2 GiB a card), spilled and resumed streams (8 short ones; three 30K ones,
