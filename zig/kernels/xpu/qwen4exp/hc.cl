@@ -2612,6 +2612,89 @@ KERNEL(256) void ag_push3_u4(global const uint4 *SRC, global uint4 *D0, global u
   D1[at] = v;
   D2[at] = v;
 }
+// ---- the reduce-scatter's push in other shapes (qwen4exp_tp4.zig rs_push / rs_w):
+// ar_rs_push3_u4: ar_rs_push3's bytes as 16-byte stores, each work-item writing its 4 floats of all three peers'
+// quarters (ar_rs_push3 writes 4-byte stores, its grid blocked by peer: with every card's peers in rank order, cards
+// 1-3 all push into card 0 first). The same bytes in the same places (Q4_RS_PUSH=u4).
+KERNEL(256) void ar_rs_push3_u4(global const uint4 *SRC, global uint4 *D0, global uint4 *D1, global uint4 *D2,
+                                int q0, int q1, int q2, int nq4) {
+  const int i = get_global_id(0);
+  if (i >= nq4) return;
+  const long a0 = (long)q0 * nq4 + i, a1 = (long)q1 * nq4 + i, a2 = (long)q2 * nq4 + i;
+  const uint4 v0 = SRC[a0], v1 = SRC[a1], v2 = SRC[a2];
+  D0[a0] = v0;
+  D1[a1] = v1;
+  D2[a2] = v2;
+}
+// ar_rs_push3_bf (Q4_RS_W=16, a rounding change): the peers' quarters as bf16 (each partial rounded to nearest even
+// once: half the bytes), 8 values a work-item in one 16-byte store a peer, the peers interleaved; the owner's own
+// quarter stays f32 in its slot. ar_sum4q_bf: ar_sum4q's rank-order sum over the three bf16 terms and the f32 own.
+static inline uint4 bf8(const float8 x) {
+  return (uint4)((uint)f2bf(x.s0) | ((uint)f2bf(x.s1) << 16), (uint)f2bf(x.s2) | ((uint)f2bf(x.s3) << 16),
+                 (uint)f2bf(x.s4) | ((uint)f2bf(x.s5) << 16), (uint)f2bf(x.s6) | ((uint)f2bf(x.s7) << 16));
+}
+KERNEL(256) void ar_rs_push3_bf(global const float *SRC, global ushort *D0, global ushort *D1, global ushort *D2,
+                                int q0, int q1, int q2, int nq) {
+  const int i = get_global_id(0) * 8;
+  if (i >= nq) return;
+  const long a0 = (long)q0 * nq + i, a1 = (long)q1 * nq + i, a2 = (long)q2 * nq + i;
+  const uint4 v0 = bf8(vload8(0, SRC + a0)), v1 = bf8(vload8(0, SRC + a1)), v2 = bf8(vload8(0, SRC + a2));
+  *(global uint4 *)(D0 + a0) = v0;
+  *(global uint4 *)(D1 + a1) = v1;
+  *(global uint4 *)(D2 + a2) = v2;
+}
+static inline float rs_term_bf(global const void *P, int k, int q, long at) {
+  return k == q ? ((global const float *)P)[at] : bf2f(((global const ushort *)P)[at]);
+}
+KERNEL(256) void ar_sum4q_bf(global const void *P0, global const void *P1, global const void *P2, global const void *P3,
+                             global float *OUT, int q, int nq) {
+  const int i = get_global_id(0);
+  if (i >= nq) return;
+  const long at = (long)q * nq + i;
+  OUT[at] = rbf(((rs_term_bf(P0, 0, q, at) + rs_term_bf(P1, 1, q, at)) + rs_term_bf(P2, 2, q, at)) + rs_term_bf(P3, 3, q, at));
+}
+// ar_rs_push3_f24 (Q4_RS_W=24, a rounding change): the peers' quarters as each float's top 24 bits (sign, exponent,
+// 15 mantissa bits; rounded to nearest even: 3/4 of the bytes, 2^-16 relative), 16 values a work-item in three
+// 16-byte stores a peer (4 values in 3 words: a | b << 24, b >> 8 | c << 16, c >> 16 | d << 8). Quarter q of a slot
+// starts at byte 3 q nq. ar_sum4q_f24: 4 values a work-item, the own term f32, ar_sum4q's order.
+static inline uint f24(float x) {
+  const uint u = as_uint(x);
+  return (u + 0x7fu + ((u >> 8) & 1u)) >> 8;
+}
+static inline uint3 f24x4(const float4 x) {
+  const uint a = f24(x.s0), b = f24(x.s1), c = f24(x.s2), d = f24(x.s3);
+  return (uint3)(a | (b << 24), (b >> 8) | (c << 16), (c >> 16) | (d << 8));
+}
+static inline float4 unf24x4(const uint3 w) {
+  return as_float4((uint4)(w.s0 << 8, ((w.s0 >> 24) | (w.s1 << 8)) << 8, ((w.s1 >> 16) | (w.s2 << 16)) << 8, w.s2 & 0xffffff00u));
+}
+static inline void rs_f24_one(global const float *SRC, global uint4 *D, long at) { // at: a multiple of 16
+  const float16 x = vload16(0, SRC + at);
+  const uint3 w0 = f24x4(x.s0123), w1 = f24x4(x.s4567), w2 = f24x4(x.s89ab), w3 = f24x4(x.scdef);
+  global uint4 *o = D + at / 16 * 3;
+  o[0] = (uint4)(w0, w1.s0);
+  o[1] = (uint4)(w1.s12, w2.s01);
+  o[2] = (uint4)(w2.s2, w3);
+}
+KERNEL(256) void ar_rs_push3_f24(global const float *SRC, global uint4 *D0, global uint4 *D1, global uint4 *D2,
+                                 int q0, int q1, int q2, int nq) {
+  const int i = get_global_id(0) * 16;
+  if (i >= nq) return;
+  rs_f24_one(SRC, D0, (long)q0 * nq + i);
+  rs_f24_one(SRC, D1, (long)q1 * nq + i);
+  rs_f24_one(SRC, D2, (long)q2 * nq + i);
+}
+static inline float4 rs_term_f24(global const void *P, int k, int q, long at) { // at: a multiple of 4
+  return k == q ? vload4(0, (global const float *)P + at) : unf24x4(vload3(0, (global const uint *)P + at / 4 * 3));
+}
+KERNEL(256) void ar_sum4q_f24(global const void *P0, global const void *P1, global const void *P2, global const void *P3,
+                              global float *OUT, int q, int nq) {
+  const int i = get_global_id(0) * 4;
+  if (i >= nq) return;
+  const long at = (long)q * nq + i;
+  const float4 s = ((rs_term_f24(P0, 0, q, at) + rs_term_f24(P1, 1, q, at)) + rs_term_f24(P2, 2, q, at)) + rs_term_f24(P3, 3, q, at);
+  vstore4((float4)(rbf(s.s0), rbf(s.s1), rbf(s.s2), rbf(s.s3)), 0, OUT + at);
+}
 KERNEL(16) void ar_fence_q(global const volatile float *D0, global const volatile float *D1, global const volatile float *D2,
                            int a0, int a1, int a2, global float *SINK) {
   if (get_global_id(0) == 0) SINK[0] = D0[a0] + D1[a1] + D2[a2];

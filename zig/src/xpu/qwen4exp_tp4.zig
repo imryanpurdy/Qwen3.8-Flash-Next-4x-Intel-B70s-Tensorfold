@@ -97,6 +97,11 @@ pub const Card = struct {
     kag: ze.H,
     kagbf: ze.H, // ar_ag_push3_bf + ar_expand_bf: the all-gather in bf16 bits into agbf (Q4_AG_F32=1: as f32)
     kagu4: ze.H, // ag_push3_u4: a plane's quarter to the other cards (the row-sharded prompt path)
+    krsu4: ze.H, // ar_rs_push3_u4 (Q4_RS_PUSH=u4), ar_rs_push3_bf + ar_sum4q_bf (Q4_RS_W=16), _f24 (Q4_RS_W=24)
+    krsbf: ze.H,
+    ksumqbf: ze.H,
+    krsf24: ze.H,
+    ksumqf24: ze.H,
     kexpbf: ze.H,
     agbf: *anyopaque = undefined, // [TMAX][D] bf16: the all-gather's landing plane, peer-written
     kfenceq: ze.H,
@@ -362,6 +367,13 @@ pub const Gen4 = struct {
         dv.tile_mx = dv.xmx_on and (std.mem.eql(u8, tv, "1") or std.mem.eql(u8, tv, "mx"));
         dv.tile2 = if (std.c.getenv("Q4_TILE2")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         seq_shard = if (std.c.getenv("Q4_SEQ_SHARD")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true; // bit-identical, 412 -> 363 ms a chunk
+        // the prompt reduce-scatter's push (exchangeRs / exchangeRsAg), off by default: Q4_RS_PUSH=u4 ar_rs_push3_u4
+        // (16-byte stores, the three peers interleaved), =rot ar_rs_push3 with card r's peers from r + 1 (each card
+        // receives from one peer at a time): the same bytes in the same places, bit-identical. Q4_RS_W=16 / 24: the peers'
+        // partials on the wire as bf16 / their top 24 bits (half / 3/4 of the bytes: a rounding change, CPU-gated)
+        rs_push = if (std.c.getenv("Q4_RS_PUSH")) |v| std.meta.stringToEnum(RsPush, std.mem.span(v)) orelse .plain else .plain;
+        rs_w = if (std.c.getenv("Q4_RS_W")) |v| std.fmt.parseInt(u8, std.mem.span(v), 10) catch 32 else 32;
+        if (rs_w != 16 and rs_w != 24) rs_w = 32;
         dv.tile3 = if (std.c.getenv("Q4_TILE3")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false; // 432 vs 412 ms a chunk: off
         // the flat-grid tile GEMMs (gemm_*_tf: tile2's bits), split-K (CPU-gated) and the MXFP8 unpack-once path: all
         // off (qwen4exp_dev.zig tfInitEnv: Q4_TF_SMALL / Q4_TF_BIG / Q4_TF_SG / Q4_TF_MXT / Q4_TF_ST2D / Q4_SPLITK /
@@ -900,6 +912,11 @@ fn initCard(g: *Gen4, r: usize) !void {
         .kag = try d.kernel(mh, "ar_ag_push3", 256),
         .kagbf = try d.kernel(mh, "ar_ag_push3_bf", 256),
         .kagu4 = try d.kernel(mh, "ag_push3_u4", 256),
+        .krsu4 = try d.kernel(mh, "ar_rs_push3_u4", 256),
+        .krsbf = try d.kernel(mh, "ar_rs_push3_bf", 256),
+        .ksumqbf = try d.kernel(mh, "ar_sum4q_bf", 256),
+        .krsf24 = try d.kernel(mh, "ar_rs_push3_f24", 256),
+        .ksumqf24 = try d.kernel(mh, "ar_sum4q_f24", 256),
         .kexpbf = try d.kernel(mh, "ar_expand_bf", 256),
         .kfenceq = try d.kernel(mh, "ar_fence_q", 16),
         .ksum = try d.kernel(mh, "ar_sum4", 256),
@@ -1286,20 +1303,7 @@ fn exchangeRsAg(g: *Gen4, rows: usize, out: [R]*anyopaque) !void {
     const b = i & 1;
     const nq = rows * D / 4;
     const nqi: i32 = @intCast(nq);
-    for (0..R) |r| {
-        const d = g.dev(r);
-        var dst: [3]*anyopaque = undefined;
-        var qs: [3]i32 = undefined;
-        var k: usize = 0;
-        for (0..R) |q| if (q != r) {
-            dst[k] = g.cd[q].slot[b][r];
-            qs[k] = @intCast(q);
-            k += 1;
-        };
-        try d.launch(g.cd[r].krs, .{ .x = @intCast((3 * nq + 255) / 256) }, .{ g.cd[r].slot[b][r], dst[0], dst[1], dst[2], qs[0], qs[1], qs[2], nqi });
-        try d.launch(g.cd[r].kfenceq, .{ .x = 1 }, .{ dst[0], dst[1], dst[2], qs[0] * nqi + nqi - 1, qs[1] * nqi + nqi - 1, qs[2] * nqi + nqi - 1, g.cd[r].sink });
-        try ze.check(d.g.api.zeCommandListAppendSignalEvent(d.list, g.evs[i * R + r]));
-    }
+    for (0..R) |r| try rsPush(g, r, i, nq);
     for (0..R) |r| {
         const d = g.dev(r);
         var w: [3]ze.H = undefined;
@@ -1309,8 +1313,7 @@ fn exchangeRsAg(g: *Gen4, rows: usize, out: [R]*anyopaque) !void {
             k += 1;
         };
         try ze.check(d.g.api.zeCommandListAppendWaitOnEvents(d.list, 3, &w));
-        const s = g.cd[r].slot[b];
-        try d.launch(g.cd[r].ksumq, .{ .x = @intCast((nq + 255) / 256) }, .{ s[0], s[1], s[2], s[3], out[r], @as(i32, @intCast(r)), nqi });
+        try rsSum(g, r, b, nq, out[r]);
         var dst: [3]*anyopaque = undefined;
         k = 0;
         for (0..R) |q| if (q != r) {
@@ -1350,21 +1353,7 @@ fn exchangeRs(g: *Gen4, rows: usize, out: [R]*anyopaque) !void {
     g.xr += 1;
     const b = i & 1;
     const nq = rows * D / 4;
-    const nqi: i32 = @intCast(nq);
-    for (0..R) |r| {
-        const d = g.dev(r);
-        var dst: [3]*anyopaque = undefined;
-        var qs: [3]i32 = undefined;
-        var k: usize = 0;
-        for (0..R) |q| if (q != r) {
-            dst[k] = g.cd[q].slot[b][r];
-            qs[k] = @intCast(q);
-            k += 1;
-        };
-        try d.launch(g.cd[r].krs, .{ .x = @intCast((3 * nq + 255) / 256) }, .{ g.cd[r].slot[b][r], dst[0], dst[1], dst[2], qs[0], qs[1], qs[2], nqi });
-        try d.launch(g.cd[r].kfenceq, .{ .x = 1 }, .{ dst[0], dst[1], dst[2], qs[0] * nqi + nqi - 1, qs[1] * nqi + nqi - 1, qs[2] * nqi + nqi - 1, g.cd[r].sink });
-        try ze.check(d.g.api.zeCommandListAppendSignalEvent(d.list, g.evs[i * R + r]));
-    }
+    for (0..R) |r| try rsPush(g, r, i, nq);
     for (0..R) |r| {
         const d = g.dev(r);
         var w: [3]ze.H = undefined;
@@ -1374,9 +1363,66 @@ fn exchangeRs(g: *Gen4, rows: usize, out: [R]*anyopaque) !void {
             k += 1;
         };
         try ze.check(d.g.api.zeCommandListAppendWaitOnEvents(d.list, 3, &w));
-        const s = g.cd[r].slot[b];
-        try d.launch(g.cd[r].ksumq, .{ .x = @intCast((nq + 255) / 256) }, .{ s[0], s[1], s[2], s[3], out[r], @as(i32, @intCast(r)), nqi });
+        try rsSum(g, r, b, nq, out[r]);
     }
+}
+
+pub const RsPush = enum { plain, u4, rot };
+pub var rs_push: RsPush = .plain;
+pub var rs_w: u8 = 32;
+
+/// Round i's reduce-scatter push from card r: quarter q of its send plane into its slot on peer q, for the three
+/// peers (rs_push / rs_w pick the kernel and the peers' order), the read-back of the last word each peer got, then
+/// the round's event. nq: floats a quarter (rows * D / 4, a multiple of 16 at any row count).
+fn rsPush(g: *Gen4, r: usize, i: usize, nq: usize) !void {
+    const d = g.dev(r);
+    const b = i & 1;
+    var dst: [3]*anyopaque = undefined;
+    var qs: [3]i32 = undefined;
+    for (0..3) |k| {
+        const q = if (rs_push == .rot) (r + 1 + k) % R else k + @intFromBool(k >= r);
+        dst[k] = g.cd[q].slot[b][r];
+        qs[k] = @intCast(q);
+    }
+    const nqi: i32 = @intCast(nq);
+    var last: [3]i32 = undefined; // the float (the 4-byte word) holding the last value each peer gets
+    switch (rs_w) {
+        16 => {
+            dv.ran("rs_bf16");
+            try d.launch(g.cd[r].krsbf, .{ .x = @intCast((nq / 8 + 255) / 256) }, .{ g.cd[r].slot[b][r], dst[0], dst[1], dst[2], qs[0], qs[1], qs[2], nqi });
+            for (&last, qs) |*l, q| l.* = @divTrunc(q * nqi + nqi - 1, 2);
+        },
+        24 => {
+            dv.ran("rs_f24");
+            try d.launch(g.cd[r].krsf24, .{ .x = @intCast((nq / 16 + 255) / 256) }, .{ g.cd[r].slot[b][r], dst[0], dst[1], dst[2], qs[0], qs[1], qs[2], nqi });
+            for (&last, qs) |*l, q| l.* = @divTrunc(3 * (q + 1) * nqi, 4) - 1;
+        },
+        else => {
+            if (rs_push == .u4) {
+                dv.ran("rs_u4");
+                try d.launch(g.cd[r].krsu4, .{ .x = @intCast((nq / 4 + 255) / 256) }, .{ g.cd[r].slot[b][r], dst[0], dst[1], dst[2], qs[0], qs[1], qs[2], @as(i32, @intCast(nq / 4)) });
+            } else {
+                if (rs_push == .rot) dv.ran("rs_rot");
+                try d.launch(g.cd[r].krs, .{ .x = @intCast((3 * nq + 255) / 256) }, .{ g.cd[r].slot[b][r], dst[0], dst[1], dst[2], qs[0], qs[1], qs[2], nqi });
+            }
+            for (&last, qs) |*l, q| l.* = q * nqi + nqi - 1;
+        },
+    }
+    try d.launch(g.cd[r].kfenceq, .{ .x = 1 }, .{ dst[0], dst[1], dst[2], last[0], last[1], last[2], g.cd[r].sink });
+    try ze.check(d.g.api.zeCommandListAppendSignalEvent(d.list, g.evs[i * R + r]));
+}
+
+/// Card r's quarter of the four partials in rank order, rounded once to bf16, into out (the push's wire form).
+fn rsSum(g: *Gen4, r: usize, b: usize, nq: usize, out: *anyopaque) !void {
+    const d = g.dev(r);
+    const s = g.cd[r].slot[b];
+    const k: ze.H = switch (rs_w) {
+        16 => g.cd[r].ksumqbf,
+        24 => g.cd[r].ksumqf24,
+        else => g.cd[r].ksumq,
+    };
+    const n = if (rs_w == 24) nq / 4 else nq; // ar_sum4q_f24: 4 values a work-item
+    try d.launch(k, .{ .x = @intCast((n + 255) / 256) }, .{ s[0], s[1], s[2], s[3], out, @as(i32, @intCast(r)), @as(i32, @intCast(nq)) });
 }
 
 /// Each card's quarter of the rows of `planes` (rowbytes a row) to the other cards: every card whole again.
