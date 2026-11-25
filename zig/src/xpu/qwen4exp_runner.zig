@@ -24,6 +24,7 @@ pub const MTP_DRAFTS: u32 = 3;
 
 
 pub const MAX_SLOTS = tp4.MAXS; // streams held at once (TP4; --parallel picks up to this many)
+pub const MAX_ROWS = tp4.MAXR; // rows of one shared forward (verifyMulti's windows together, the head's absorb rows)
 pub const VOCAB: usize = l1.VOCAB;
 pub const D: usize = l1.D;
 pub const MASK_WORDS = (VOCAB + 31) / 32;
@@ -121,11 +122,11 @@ pub const Runner = struct {
     slot: u32 = 0,
     context: u32,
     seqs: [MAX_SLOTS]struct { pos: u32 = 0, last: u32 = 0 } = @splat(.{}),
-    block: [16]u32 = @splat(0),
+    block: [MAX_ROWS]u32 = @splat(0), // the last forward's greedy pick a row
     taps_on: bool = false,
     on_taps: ?struct { ctx: *anyopaque, f: *const fn (*anyopaque, *anyopaque, u32) anyerror!void } = null,
     acts: struct { taps: *anyopaque },
-    logit_rows: []f32, // [16][VOCAB]: the last forward's wanted rows
+    logit_rows: []f32, // [MAX_ROWS][VOCAB]: the last forward's wanted rows
     nlog: usize = 0,
     ids32: [l1.TMAX]i32 = @splat(0),
     // MTP: each slot's held drafts, and whether its last trunk row waits (the head's hlast) for its next token
@@ -133,7 +134,7 @@ pub const Runner = struct {
     held_rec: [MAX_SLOTS][8]tp4.Rec = undefined, // each held draft's record (n 0: an argmax draft)
     nheld: [MAX_SLOTS]u32 = @splat(0),
     hpend: [MAX_SLOTS]bool = @splat(false),
-    vwins: [16]struct { slot: u32, first: u32, width: u32 } = undefined, // the last verify's windows
+    vwins: [MAX_SLOTS]struct { slot: u32, first: u32, width: u32 } = undefined, // the last verify's windows (a stream each)
     nvwins: usize = 0,
     vwide: bool = false, // the last verify had a window wider than one row: keepPaths moves the positions
     want_logits: bool = true, // the next verify's rows' logits to the host (a sampled or structured stream wants them)
@@ -197,7 +198,7 @@ pub const Runner = struct {
                 .d = .{ .dev = g4.dev(0) },
                 .context = context,
                 .acts = .{ .taps = g4.cd[0].logq },
-                .logit_rows = try gpa.alloc(f32, 16 * VOCAB),
+                .logit_rows = try gpa.alloc(f32, MAX_ROWS * VOCAB),
             };
             try g4.resetStates();
             r.timing = std.c.getenv("TF_FLASH_TIMING") != null;
@@ -214,7 +215,7 @@ pub const Runner = struct {
             .d = .{ .dev = &g.tp.devs[0] },
             .context = context,
             .acts = .{ .taps = g.log_dev },
-            .logit_rows = try gpa.alloc(f32, 16 * VOCAB),
+            .logit_rows = try gpa.alloc(f32, MAX_ROWS * VOCAB),
         };
         try l1.resetStates(g);
         for (0..4) |k| std.debug.print("flash: card {d} allocated {d:.2} GiB after load (context {d})\n", .{ k, @as(f64, @floatFromInt(g.tp.devs[k].g.deviceBytes())) / (1 << 30), context });
@@ -434,7 +435,7 @@ pub const Runner = struct {
             total += w.ids.len;
             wide = wide or w.ids.len > 1;
         }
-        if (wins.len == 0 or wins.len > MAX_SLOTS or total > MAX_SLOTS) return error.WindowTooWide;
+        if (wins.len == 0 or wins.len > MAX_SLOTS or total > MAX_ROWS) return error.WindowTooWide;
         r.nvwins = 0;
         r.vwide = false;
         if (!wide and wins.len == 1) {
@@ -448,7 +449,7 @@ pub const Runner = struct {
         }
         const g4 = r.gen4 orelse return error.FlashOneRowWindows;
         r.store();
-        var rows: [MAX_SLOTS]tp4.Row = undefined;
+        var rows: [MAX_ROWS]tp4.Row = undefined;
         var t: usize = 0;
         for (wins, 0..) |w, i| {
             if (w.slot >= r.nslots) return error.BadSlot;
@@ -485,7 +486,7 @@ pub const Runner = struct {
         }
         if (paths.len != r.nvwins) return error.BadKeep;
         const g4 = r.gen4 orelse return error.BadKeep;
-        var keep: [16]usize = undefined;
+        var keep: [MAX_SLOTS]usize = undefined;
         for (paths, 0..) |p, i| {
             if (p.len == 0 or p.len > r.vwins[i].width) return error.BadKeep;
             for (p, 0..) |row, j| if (row != j) return error.TreesNotBuilt;
@@ -528,7 +529,7 @@ pub const Runner = struct {
             return;
         }
         r.store();
-        var hr: [MAX_SLOTS]tp4.Row = undefined;
+        var hr: [MAX_ROWS]tp4.Row = undefined; // the kept rows the head absorbs, window after window
         var slots: [MAX_SLOTS]usize = undefined;
         var n: usize = 0;
         var depth: u32 = 1;
@@ -542,14 +543,14 @@ pub const Runner = struct {
                     vw = i;
                 };
                 const w = r.vwins[vw orelse return error.NoVerifyRows];
-                if (j == 0 or j > w.width or q.follow.len < j or n + j > MAX_SLOTS) return error.BadDraft;
+                if (j == 0 or j > w.width or q.follow.len < j or n + j > MAX_ROWS) return error.BadDraft;
                 var src: [4]*anyopaque = undefined;
                 for (0..4) |k| src[k] = dv.off(h.vh[k], @as(usize, w.first) * l1.WIDE * 2);
                 try tp4.headIn(g4, n, src, j);
                 for (0..j) |i| hr[n + i] = .{ .slot = q.slot, .id = @intCast(q.follow[i]), .pos = @intCast(q.start + i) };
                 n += j;
             } else {
-                if (n + 1 > MAX_SLOTS) return error.BadDraft;
+                if (n + 1 > MAX_ROWS) return error.BadDraft;
                 const at = r.posOf(q.slot);
                 if (at == 0) return error.NoPrompt;
                 var src: [4]*anyopaque = undefined;
