@@ -598,7 +598,10 @@ pub const Runner = struct {
     pub fn rowLogits(r: *Runner, row: u32) ![]f32 {
         if (row >= r.nlog) return error.NoLogits;
         // a masked verify left the other rows stale: a read of one fails closed
-        if (r.logit_have) |m| if (row >= 64 or (m >> @intCast(row)) & 1 == 0) return error.NoLogits;
+        if (r.logit_have) |m| if (row >= 64 or (m >> @intCast(row)) & 1 == 0) {
+            dv.ran("srv_logit_rows_refused");
+            return error.NoLogits;
+        };
         return r.logit_rows[@as(usize, row) * VOCAB ..][0..VOCAB];
     }
 

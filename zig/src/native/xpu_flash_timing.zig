@@ -54,6 +54,7 @@ pub const Clock = struct {
 
     pub fn init(c: *Clock, sync: bool) void {
         c.* = .{ .sync = sync };
+        xq.pathRan("srv_laps");
         c.last = xq.now();
         c.since = c.last;
         xq.Runner.srvTiming(true);

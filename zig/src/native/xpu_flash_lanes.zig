@@ -1081,7 +1081,10 @@ pub const Lanes = struct {
             var t: u64 = 0;
             for (paths) |p| t += p.len;
             c.kept(t);
-            if (c.sync) try b.runner.syncAll();
+            if (c.sync) {
+                xq.pathRan("srv_laps_sync");
+                try b.runner.syncAll();
+            }
         }
     }
 
@@ -1117,7 +1120,10 @@ pub const Lanes = struct {
             reqs[i] = .{ .slot = slot, .kept = kept, .follow = q.follow, .first = first, .start = q.start, .depth = q.depth, .samp = samp };
         }
         try b.runner.drafts(reqs[0..requests.len]);
-        if (b.clock) |c| if (c.sync) try b.runner.syncAll();
+        if (b.clock) |c| if (c.sync) {
+            xq.pathRan("srv_laps_sync");
+            try b.runner.syncAll();
+        };
     }
 
     fn releaseFn(ptr: *anyopaque, s: *lanes.Stream) void {
