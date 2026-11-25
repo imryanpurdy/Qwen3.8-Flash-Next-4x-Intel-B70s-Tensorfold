@@ -318,6 +318,10 @@ pub const Gen4 = struct {
         dv.tile2 = if (std.c.getenv("Q4_TILE2")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         seq_shard = if (std.c.getenv("Q4_SEQ_SHARD")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true; // bit-identical, 412 -> 363 ms a chunk
         dv.tile3 = if (std.c.getenv("Q4_TILE3")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false; // 432 vs 412 ms a chunk: off
+        // the flat-grid tile GEMMs (gemm_*_tf: tile2's bits), split-K (CPU-gated) and the MXFP8 unpack-once path: all
+        // off (qwen4exp_dev.zig tfInitEnv: Q4_TF_SMALL / Q4_TF_BIG / Q4_TF_SG / Q4_TF_MXT / Q4_TF_ST2D / Q4_SPLITK /
+        // Q4_MX_PREDEC)
+        dv.tfInitEnv();
         // prompt chunks' indexer scores on the XMX (qsa_scores_x2) by default: the 64K 1,024-step gate SHIP (Nov 24),
         // 64K prefill 1,756 -> 2,588 tok/s; Q4_QSA_X=0 the scalar scores
         l1.qsa_x = if (std.c.getenv("Q4_QSA_X")) |v| (std.fmt.parseInt(u8, std.mem.span(v), 10) catch 0) else if (dv.xmx_on) 2 else 0;
