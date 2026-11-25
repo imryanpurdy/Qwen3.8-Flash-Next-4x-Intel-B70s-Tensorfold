@@ -380,9 +380,9 @@ pub var launch_count: usize = 0;
 /// the bw probe's column-width override for gemmMx's one-row GEMVs ("c8" / "c4" / "c1"; "" = by shape)
 pub var gemv_force: []const u8 = "";
 
-// kernel names by handle (for the timestamp profile)
-var kname_k: [2048]ze.H = undefined;
-var kname_s: [2048][*:0]const u8 = undefined;
+// kernel names by handle (for the timestamp profile; 4,096: the gemm_*_v families add 72 a card)
+var kname_k: [4096]ze.H = undefined;
+var kname_s: [4096][*:0]const u8 = undefined;
 var kname_n: usize = 0;
 fn kernelName(k: ze.H) []const u8 {
     for (kname_k[0..kname_n], 0..) |h, i| if (h == k) return std.mem.span(kname_s[i]);
