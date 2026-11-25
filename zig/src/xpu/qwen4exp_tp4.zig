@@ -1774,9 +1774,10 @@ const gxb_vars = [_]struct { name: []const u8, img: []const u8, mark: []const u8
     .{ .name = "tr4", .img = kb.expert_gxbtr4[0..], .mark = "gx_b_tr4" }, // tiers, the table 4x
 };
 
-/// Q4_GX_B: unset or "0" off; else one of gxb_vars (an unknown value: off, with a message)
+/// Q4_GX_B: unset, t (B from the byte table, passes tiered: 1,024-step byte-identical, 64K chunk 25 271.7 -> 260.3 ms,
+/// Nov 25 window 8b); "0" off; else one of gxb_vars (an unknown value: off, with a message)
 fn gxbSel() u8 {
-    const v = std.mem.span(std.c.getenv("Q4_GX_B") orelse return 0);
+    const v = std.mem.span(std.c.getenv("Q4_GX_B") orelse return 2);
     if (std.mem.eql(u8, v, "0")) return 0;
     for (gxb_vars, 0..) |gv, i| if (std.mem.eql(u8, v, gv.name)) return @intCast(i + 1);
     std.debug.print("Q4_GX_B={s}: no such variant (1, t, t0, tr4); off\n", .{v});
