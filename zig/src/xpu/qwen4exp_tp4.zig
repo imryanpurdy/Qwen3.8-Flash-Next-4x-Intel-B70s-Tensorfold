@@ -398,6 +398,7 @@ pub const Gen4 = struct {
             .gu = envDef("Q4_GX_GU", true),
             .pre32 = envOn("Q4_GX_PRE32"),
             .pf = envDef("Q4_GX_PF", true) and !envOn("Q4_GX_PRE32"),
+            .btab = gxbSel(),
             .gather_p = envDef("Q4_XGATHER_P", true),
             .pfold4 = envDef("Q4_PFOLD4", true),
             .topk_sg = envDef("Q4_TOPK_SG", true),
@@ -961,7 +962,7 @@ fn initCard(g: *Gen4, r: usize) !void {
         .kgx = if (gxOn()) try d.kernel(try d.module(if (gx64()) kb.expert_gx64[0..] else kb.expert_gx[0..]), "fn_expert_gx", 128) else null,
         .kxgather = if (gxOn()) try d.kernel(try d.module(kb.expert_gx[0..]), "exp_gather", 256) else null,
         // the prompt-chunk MoE A/Bs (pexp, initOpts): every one but Q4_GX_PRE32 the default's bits by construction
-        .kgx2 = if (gxOn() and (pexp.gx2 or pexp.pre32 or pexp.pf)) try d.kernel(try d.module(pexp.image()), "fn_expert_gx2", 128) else null,
+        .kgx2 = if (gxOn() and (pexp.gx2 or pexp.pre32 or pexp.pf or pexp.btab != 0)) try d.kernel(try d.module(pexp.image()), "fn_expert_gx2", 128) else null,
         .kgxgu = if (gxOn() and pexp.gu) try d.kernel(try d.module(pexp.image()), "fn_expert_gxgu", 128) else null,
         .kxgatherp = if (gxOn() and pexp.gather_p) try d.kernel(try d.module(kb.expert_gx[0..]), "exp_gather_p", 256) else null,
         .kpfold4 = if (pexp.pfold4) try d.kernel(mr, "fn_moe_partial_fold4", 128) else null,
@@ -1646,6 +1647,12 @@ pub var pf_check: ?usize = null;
 ///   chained, the fp32 fold once a k32 group. A different rounding: the CPU-reference gate. Implies the gx2 kernel.
 /// - Q4_GX_PF=1 (gx_pf): gx2 / gxgu from fn_expert_gxpf: the next slice's weights and a k32 group's two A tiles loaded
 ///   ahead of their math; the same bits. Ignored with Q4_GX_PRE32 (that build's gxgu would spill). Implies gx2.
+/// - Q4_GX_B=<variant> (gx_b_<variant>): gx2 / gxgu from an image built on fn_expert_gxpf (its loads ahead), each the
+///   same bits: =1 (fn_expert_gxb) the B operand from a 256-entry byte -> half2 table in SLM, each entry fp4pair() of
+///   its byte (fn_expert_kxv's b1); =t (fn_expert_gxbt) that and the pass tiered by its live m8 tiles (a constant
+///   count: no jump between a k16's DPAS, so they issue back to back under the folds) with the slice's scales looked
+///   up first; =t0 (fn_expert_gxt) the tiers with the ALU decode; =tr4 (fn_expert_gxbtr4) =t with the table held 4x
+///   (fewer bank conflicts). Ignored with Q4_GX_PRE32.
 /// - Q4_XGATHER_P=1 (xgather_p): exp_gather_p, the routed rows gathered by pairs (a sub-group a pair): the same bytes.
 /// - Q4_PFOLD4=1 (pfold4): fn_moe_partial_fold4 on prompt chunks, 4 columns a work-item: the same bits.
 /// - Q4_TOPK_SG=1 (topk_sg): fn_route_topk_sg on prompt chunks, a sub-group a row, no barriers: the same picks/weights.
@@ -1654,16 +1661,42 @@ pub const Pexp = struct {
     gu: bool = false,
     pre32: bool = false,
     pf: bool = false,
+    btab: u8 = 0, // Q4_GX_B: 0 off, else 1 + its index in gxb_vars
     gather_p: bool = false,
     pfold4: bool = false,
     topk_sg: bool = false,
 
     /// the image fn_expert_gx2 / fn_expert_gxgu come from
     fn image(p: Pexp) []const u8 {
-        return if (p.pre32) kb.expert_gxp32[0..] else if (p.pf) kb.expert_gxpf[0..] else kb.expert_gx[0..];
+        if (p.pre32) return kb.expert_gxp32[0..];
+        if (p.btab != 0) return gxb_vars[p.btab - 1].img;
+        return if (p.pf) kb.expert_gxpf[0..] else kb.expert_gx[0..];
     }
 };
 pub var pexp: Pexp = .{};
+
+/// Q4_GX_B's variants (Pexp.btab): the env value, the image, its PATH-RAN marker
+const gxb_vars = [_]struct { name: []const u8, img: []const u8, mark: []const u8 }{
+    .{ .name = "1", .img = kb.expert_gxb[0..], .mark = "gx_b_1" }, // B from the byte table
+    .{ .name = "t", .img = kb.expert_gxbt[0..], .mark = "gx_b_t" }, // + tiers by live m8 tiles
+    .{ .name = "t0", .img = kb.expert_gxt[0..], .mark = "gx_b_t0" }, // tiers, B by ALU (dec16)
+    .{ .name = "tr4", .img = kb.expert_gxbtr4[0..], .mark = "gx_b_tr4" }, // tiers, the table 4x
+};
+
+/// Q4_GX_B: unset or "0" off; else one of gxb_vars (an unknown value: off, with a message)
+fn gxbSel() u8 {
+    const v = std.mem.span(std.c.getenv("Q4_GX_B") orelse return 0);
+    if (std.mem.eql(u8, v, "0")) return 0;
+    for (gxb_vars, 0..) |gv, i| if (std.mem.eql(u8, v, gv.name)) return @intCast(i + 1);
+    std.debug.print("Q4_GX_B={s}: no such variant (1, t, t0, tr4); off\n", .{v});
+    return 0;
+}
+
+/// PATH-RAN gx_b_<variant> when gx2 / gxgu come from a Q4_GX_B image (never with Q4_GX_PRE32, whose image wins)
+fn gxbRan() void {
+    if (pexp.btab == 0 or pexp.pre32) return;
+    inline for (gxb_vars, 0..) |gv, i| if (pexp.btab == i + 1) dv.ran(gv.mark);
+}
 
 fn envOn(name: [*:0]const u8) bool {
     return envDef(name, false);
@@ -1850,6 +1883,7 @@ fn moeCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
             }
             if (pexp.pre32) dv.ran("gx_pre32");
             if (pexp.pf) dv.ran("gx_pf");
+            gxbRan();
             if (cd.kgxgu) |kgu| {
                 // gate and up of a block in one sub-group, act = fp16(silu(g) * u) straight into actd
                 dv.ran("gx_gu");
