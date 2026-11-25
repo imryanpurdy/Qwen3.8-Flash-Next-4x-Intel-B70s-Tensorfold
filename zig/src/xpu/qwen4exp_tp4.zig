@@ -374,8 +374,11 @@ pub const Gen4 = struct {
         // 1,024-step gate SHIP (Nov 25), 64K prefill 2,585 -> 2,876 tok/s; Q4_PF_ATTN=0 attn_decode, =2 / =1 P in
         // fewer bf16 pieces (not gated). Q4_PF_ATTN_CHECK=pos: both paths compared
         pf_attn = if (std.c.getenv("Q4_PF_ATTN")) |v| @min(3, std.fmt.parseInt(u8, std.mem.span(v), 10) catch 0) else if (dv.xmx_on) 3 else 0;
-        // the prompt chunk's GDN A/Bs (fn-pgdn), off by default: Q4_GDN_ROWS=1 gdn_pre_rows, Q4_GDN_STATE=<variant>
+        // the prompt chunk's GDN A/Bs (fn-pgdn), off by default: Q4_GDN_ROWS=1 gdn_pre_rows, Q4_GDN_STATE=<variant>,
+        // Q4_GDN_OUT=u gdn_out_u, Q4_GDN_PREP=u gdn_prep_u
         gdn_rows = envOn("Q4_GDN_ROWS");
+        gdn_out_u = if (std.c.getenv("Q4_GDN_OUT")) |v| std.mem.eql(u8, std.mem.span(v), "u") else false;
+        gdn_prep_u = if (std.c.getenv("Q4_GDN_PREP")) |v| std.mem.eql(u8, std.mem.span(v), "u") else false;
         gdn_state_x = null;
         if (std.c.getenv("Q4_GDN_STATE")) |v| if (!std.mem.eql(u8, std.mem.span(v), "0")) {
             for (dv.GDN_STATE_X, 0..) |x, i| if (std.mem.eql(u8, std.mem.span(v), x.name)) {
@@ -1532,7 +1535,12 @@ fn gdnCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
     });
     if (rows % CK == 0 and rows >= CK) {
         const ncu: i32 = @intCast(rows / CK);
-        try d.launch(d.k.gdn_prep, .{ .x = @intCast(rows / CK), .y = GV_L }, .{
+        var kprep = d.k.gdn_prep;
+        if (gdn_prep_u) {
+            dv.ran("gdn_prep_u");
+            kprep = d.k.gdn_prep_u;
+        }
+        try d.launch(kprep, .{ .x = @intCast(rows / CK), .y = GV_L }, .{
             a.k, a.v, a.g, a.beta, a.la, a.wb, a.u0, @as(i32, GK_L), @as(i32, GV_L), ncu, @as(i32, 0),
         });
         var kst = d.k.gdn_state;
@@ -1545,7 +1553,12 @@ fn gdnCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
         try d.launch(kst, .{ .x = nst }, .{
             a.k, a.wb, a.u0, a.la, a.s0, a.s0, a.hs, a.vn, @as(i32, GK_L), @as(i32, GV_L), ncu,
         });
-        try d.launch(d.k.gdn_out, .{ .x = @intCast(rows / CK), .y = GV_L }, .{
+        var kout = d.k.gdn_out;
+        if (gdn_out_u) {
+            dv.ran("gdn_out_u");
+            kout = d.k.gdn_out_u;
+        }
+        try d.launch(kout, .{ .x = @intCast(rows / CK), .y = GV_L }, .{
             a.q, a.k, a.la, a.hs, a.vn, a.y, @as(i32, GK_L), @as(i32, GV_L), ncu,
         });
     } else {
@@ -1612,6 +1625,14 @@ pub var gdn_rows = false;
 /// Q4_GDN_STATE=name (dv.GDN_STATE_X: s4 / s1 / p / s4p / s1p): a prompt chunk's gdn_state as gdn_state_<name>
 /// (gdn_state_x.cl): its sub-groups over more work-groups and / or its tiles loaded ahead; gdn_state's bits. Off.
 pub var gdn_state_x: ?usize = null;
+/// Q4_GDN_OUT=u (gdn_out_u, gdn_out_x.cl): gdn_out with its second half's loops unrolled in full, so its DPAS
+/// accumulators (acc, pu) stay in registers instead of private memory (the ISA: 59 scratch accesses -> 0); the same
+/// statements in the same order: gdn_out's bits. Off by default.
+pub var gdn_out_u = false;
+/// Q4_GDN_PREP=u (gdn_prep_u, gdn_prep_x.cl): gdn_prep with its loops run to constant bounds (the same condition
+/// inside) and its column block spelled out per sub-group, so acc / a / tcol are indexed by constants (the ISA: 6
+/// private accesses -> 0, 2.3x the code); the same statements in the same order: gdn_prep's bits. Off by default.
+pub var gdn_prep_u = false;
 
 /// Q4_PF_ATTN=n (3 the default with the XMX; 0 off): a prompt chunk's attention slices through attn_pf (decode.cl) instead of
 /// attn_decode, P in n bf16 pieces (3: P exactly, 2: ~16 bits, 1: bf16). The same slices, PM / PL / PO and merge;

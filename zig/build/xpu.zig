@@ -54,7 +54,7 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         c.addArgs(&.{ "-device", device, "-options", b.fmt("{s}{s} -I zig/kernels/xpu/qwen27", .{ if (std.mem.startsWith(u8, k[0], "rows_")) opts_rows else opts, k[2] }), "-output_no_suffix", "-output", k[0], "-out_dir" });
         c.setCwd(b.path("."));
         c.addFileInput(b.path("zig/kernels/xpu/gemma4/attn_rows_g4.cl"));
-        for ([_][]const u8{ "glue.cl", "glue_attn.cl", "glue_quant.cl", "shape.h", "gdn_state_x.cl" }) |part| c.addFileInput(b.path(b.fmt("zig/kernels/xpu/qwen27/{s}", .{part})));
+        for ([_][]const u8{ "glue.cl", "glue_attn.cl", "glue_quant.cl", "shape.h", "gdn_state_x.cl", "gdn_out_x.cl", "gdn_prep_x.cl" }) |part| c.addFileInput(b.path(b.fmt("zig/kernels/xpu/qwen27/{s}", .{part})));
         c.addFileInput(b.path("zig/kernels/xpu/qwen4exp/shape.h"));
         c.addFileInput(b.path("zig/kernels/xpu/qwen4exp/hc.cl"));
         const dir = c.addOutputDirectoryArg(b.fmt("ocloc-{s}", .{k[0]}));

@@ -117,6 +117,8 @@ pub const Kernels = struct {
     gdn_step: ze.H = null,
     gdn_pre_rows: ze.H = null, // a prompt chunk's gdn_pre, 8 rows a sub-group (glue.cl; Q4_GDN_ROWS)
     gdn_state_x: [GDN_STATE_X.len]ze.H = @splat(null), // gdn_state's A/B variants (gdn_state_x.cl; Q4_GDN_STATE)
+    gdn_out_u: ze.H = null, // gdn_out, its accumulators in registers (gdn_out_x.cl; Q4_GDN_OUT=u)
+    gdn_prep_u: ze.H = null, // gdn_prep, its arrays indexed by constants (gdn_prep_x.cl; Q4_GDN_PREP=u)
 };
 
 /// gdn_state's variants (gdn_chunk.cl includes gdn_state_x.cl once each), every one gdn_state's bits: `ns` sub-groups a
@@ -352,6 +354,8 @@ pub const Dev = struct {
             .attn_prep27 = try d.kern(m27, "attn_prep", 256),
             .gdn_step = try d.kern(mdec, "gdn_step", 16),
             .gdn_pre_rows = try d.kern(mglue, "gdn_pre_rows", 256),
+            .gdn_out_u = try d.kern(mgdn, "gdn_out_u", 128),
+            .gdn_prep_u = try d.kern(mgdn, "gdn_prep_u", 64),
             .gdn_state_x = blk: {
                 var t: [GDN_STATE_X.len]ze.H = undefined;
                 inline for (GDN_STATE_X, 0..) |v, i| t[i] = try d.kern(mgdn, "gdn_state_" ++ v.name, 16 * v.ns);

@@ -425,3 +425,5 @@ KERNEL_WG(128) void gdn_out(global const ushort *Q, global const ushort *K, glob
 #define GSX_NS 1
 #define GSX_LA 1
 #include "gdn_state_x.cl"
+#include "gdn_out_x.cl"
+#include "gdn_prep_x.cl"
