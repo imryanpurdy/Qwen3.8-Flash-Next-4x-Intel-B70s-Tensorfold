@@ -2319,6 +2319,240 @@ Q4_GEMM_W16_TILE3(f16, intel_sub_group_f16_f16_matrix_mad_k16)
 Q4_GEMM_MX_TILE3(bf16, intel_sub_group_bf16_bf16_matrix_mad_k16, mx_b_bf16)
 Q4_GEMM_MX_TILE3(f16, intel_sub_group_f16_f16_matrix_mad_k16, mx_b_f16)
 
+// ---- gemm_w16_tf{MT}{NC} / gemm_mx_tf{MT}{NC}{w|t}: the tile GEMMs' arithmetic (tile2's bits) on a flat grid of
+// sub-group tiles of MT 8-row A tiles x NC 16-column B tiles, for the prompt shapes tile2's fixed 64 x 128 work-group
+// fits badly. Per output element exactly tile2's chain: k ascending in 16-k steps, one DPAS a step into the running
+// total from zero (an element's DPAS result depends only on its row and column, so the tile shape never moves a bit).
+//  - flat grid: sub-group t of the launch takes tile (t / ntn, t % ntn) of ceil(M / 8MT) x ceil(N / 16NC), the
+//    tiles past the end exit (no barriers here). Small tiles give an occupancy-starved shape (the HC pre-mix: M 256,
+//    N 324, K 10240 is 12 tile2 work-groups, 96 sub-groups on a 1,024-thread card) up to 7x the threads, and N 324
+//    wastes 12 columns at NC 1 instead of 60;
+//  - MT 8 (64 rows x 32 columns): an MXFP8 B tile decoded once for 8 DPAS, not 4 (tile2's decode is ALU-bound);
+//  - mx WT t: the weights by one transposed 2D read a column block and 32-k block (each lane its column's 32 bytes,
+//    the bytes tile2's vload16 pair hands it), the scale once a block, then the two 16-k steps in order; w: tile2's
+//    per-lane vload16;
+//  - flags bit 0: the outputs by 2D block writes (8 rows x 16 columns a message, clipped at M and N), the values
+//    TILE_STORE writes; the dispatch checks Y's alignment and pitch; bit 1: 2D cache prefetches ahead (TF_PF_*);
+//  - grid y > 1 (split-K, Q4_SPLITK, a different sum order: CPU-gated): slice z of y takes k [z kz, (z+1) kz), kz a
+//    multiple of 32, and writes its f32 total to plane z of Y ([y][M][yld]); tile_ksum adds the planes in z order.
+#define TF_A(MT, a, k0)                                                                             \
+  {                                                                                                 \
+    ushort au[8 * (MT)];                                                                            \
+    if ((MT) == 1) intel_sub_group_2d_block_read_16b_8r16x1c((global void *)X, K * 2, M, ald * 2, (int2)(k0, m0), au); \
+    else if ((MT) == 2) intel_sub_group_2d_block_read_16b_16r16x1c((global void *)X, K * 2, M, ald * 2, (int2)(k0, m0), au); \
+    else _Pragma("unroll") for (int sl = 0; sl < (MT) / 4; ++sl)                                    \
+      intel_sub_group_2d_block_read_16b_32r16x1c((global void *)X, K * 2, M, ald * 2, (int2)(k0, m0 + 32 * sl), au + 32 * sl); \
+    _Pragma("unroll") for (int t = 0; t < (MT); ++t)                                                \
+      _Pragma("unroll") for (int r = 0; r < 8; ++r) a[t][r] = as_short(au[t * 8 + r]);              \
+  }
+#define TF_HEAD(MT, NC)                                                                             \
+  const int lane = get_sub_group_local_id();                                                        \
+  const int ntn = (N + 16 * (NC) - 1) / (16 * (NC)), ntm = (M + 8 * (MT) - 1) / (8 * (MT));         \
+  const int tt = get_group_id(0) * 8 + get_sub_group_id();                                          \
+  if (tt >= ntn * ntm) return;                                                                      \
+  const int n0 = (tt % ntn) * 16 * (NC), m0 = (tt / ntn) * 8 * (MT);                                \
+  const int nz = get_num_groups(1), z = get_group_id(1);                                            \
+  const int kz = nz > 1 ? ((K / 32 + nz - 1) / nz) * 32 : K;                                        \
+  const int ka = z * kz, kb = min(K, ka + kz);                                                      \
+  if (nz > 1) Y = (global void *)((global float *)Y + (long)z * M * yld);                           \
+  float8 acc[MT][NC];                                                                               \
+  _Pragma("unroll") for (int t = 0; t < (MT); ++t)                                                  \
+    _Pragma("unroll") for (int c = 0; c < (NC); ++c) acc[t][c] = (float8)(0.0f);
+#define TF_MATH(MT, NC, MAD, a, b)                                                                  \
+  _Pragma("unroll") for (int t = 0; t < (MT); ++t)                                                  \
+    _Pragma("unroll") for (int c = 0; c < (NC); ++c) acc[t][c] = MAD(a[t], b[c], acc[t][c]);
+// the stores: TILE_STORE's values, element by element or (flags bit 0) as 2D block writes
+#define TF_STORE(MT, NC)                                                                            \
+  if (flags & 1) {                                                                                  \
+    _Pragma("unroll") for (int t = 0; t < (MT); ++t)                                                \
+      _Pragma("unroll") for (int c = 0; c < (NC); ++c) {                                            \
+        const int2 at = (int2)(n0 + c * 16, m0 + t * 8);                                            \
+        if (at.x >= N || at.y >= M) continue;                                                       \
+        const float8 s = acc[t][c];                                                                 \
+        if (out_mode == 0) {                                                                        \
+          uint8 h = as_uint8(s);                                                                    \
+          intel_sub_group_2d_block_write_32b_8r16x1c(Y, N * 4, M, yld * 4, at, (private uint *)&h); \
+        } else if (out_mode == 1) {                                                                 \
+          ushort8 h = (ushort8)(f2bf(s[0]), f2bf(s[1]), f2bf(s[2]), f2bf(s[3]), f2bf(s[4]), f2bf(s[5]), f2bf(s[6]), f2bf(s[7])); \
+          intel_sub_group_2d_block_write_16b_8r16x1c(Y, N * 2, M, yld * 2, at, (private ushort *)&h); \
+        } else if (out_mode == 2) {                                                                 \
+          ushort8 h = as_ushort8(convert_half8_rte(s));                                             \
+          intel_sub_group_2d_block_write_16b_8r16x1c(Y, N * 2, M, yld * 2, at, (private ushort *)&h); \
+        } else {                                                                                    \
+          uint8 h;                                                                                  \
+          _Pragma("unroll") for (int r = 0; r < 8; ++r) h[r] = (uint)f2bf(s[r]) << 16;              \
+          intel_sub_group_2d_block_write_32b_8r16x1c(Y, N * 4, M, yld * 4, at, (private uint *)&h); \
+        }                                                                                           \
+      }                                                                                             \
+  } else                                                                                            \
+    _Pragma("unroll") for (int t = 0; t < (MT); ++t)                                                \
+      _Pragma("unroll") for (int c = 0; c < (NC); ++c)                                              \
+        _Pragma("unroll") for (int r = 0; r < 8; ++r) {                                             \
+          const int m = m0 + t * 8 + r, n = n0 + c * 16 + lane;                                     \
+          if (m >= M || n >= N) continue;                                                           \
+          const float s = acc[t][c][r];                                                             \
+          const long at = (long)m * yld + n;                                                        \
+          if (out_mode == 0) ((global float *)Y)[at] = s;                                           \
+          else if (out_mode == 1) ((global ushort *)Y)[at] = f2bf(s);                               \
+          else if (out_mode == 2) ((global half *)Y)[at] = convert_half_rte(s);                     \
+          else ((global float *)Y)[at] = rbf(s);                                                    \
+        }
+// flags bit 1 (the dispatch sets it for occupancy-starved shapes): the operands pd = flags >> 8 16-k steps ahead into the
+// cache by 2D prefetches, a 32-k slab of A and of 16-bit B, a 64-k slab of MXFP8 B a message: at 96 threads a card (the
+// pre-mix's tile2 grid) a thread's loads wait out their whole latency every step (640 steps, ~550 clocks each), and
+// neither smaller tiles (as many steps a thread) nor its few neighbours hide it. No register or arithmetic change.
+#define TF_PF_A(MT, kp)                                                                             \
+  if ((MT) == 1) intel_sub_group_2d_block_prefetch_16b_8r16x2c((global void *)X, K * 2, M, ald * 2, (int2)(kp, m0)); \
+  else if ((MT) == 2) intel_sub_group_2d_block_prefetch_16b_16r16x2c((global void *)X, K * 2, M, ald * 2, (int2)(kp, m0)); \
+  else _Pragma("unroll") for (int sl = 0; sl < (MT) / 4; ++sl)                                      \
+    intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void *)X, K * 2, M, ald * 2, (int2)(kp, m0 + 32 * sl));
+#define TF_PF_W16(NC, kp)                                                                           \
+  _Pragma("unroll") for (int c = 0; c < (NC); ++c)                                                  \
+    intel_sub_group_2d_block_prefetch_16b_16r16x2c((global void *)W, K * 2, N, K * 2, (int2)(kp, n0 + 16 * c));
+#define TF_PF_W8(NC, kp)                                                                            \
+  _Pragma("unroll") for (int c = 0; c < (NC); ++c)                                                  \
+    intel_sub_group_2d_block_prefetch_8b_16r32x2c((global void *)W, K, N, K, (int2)(kp, n0 + 16 * c));
+#define Q4_GEMM_W16_TF(MT, NC, SFX, MAD)                                                            \
+  __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(128, 1, 1)))   \
+  kernel void gemm_w16_tf##MT##NC##_##SFX(global const ushort *X, int ald, global const ushort *W, global void *Y, \
+                                         int M, int N, int K, int out_mode, int yld, int flags) {   \
+    TF_HEAD(MT, NC)                                                                                 \
+    for (int k0 = ka; k0 < kb; k0 += 16) {                                                          \
+      if ((flags & 2) && (k0 & 31) == 0) {                                                          \
+        const int kp = k0 + 16 * (flags >> 8);                                                      \
+        TF_PF_A(MT, kp)                                                                             \
+        TF_PF_W16(NC, kp)                                                                           \
+      }                                                                                             \
+      int8 b[NC];                                                                                   \
+      _Pragma("unroll") for (int c = 0; c < (NC); ++c) {                                            \
+        uint u[8];                                                                                  \
+        intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void *)W, K * 2, N, K * 2, (int2)(k0 / 2, n0 + 16 * c), u); \
+        b[c] = (int8)(u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7]);                              \
+      }                                                                                             \
+      short8 a[MT];                                                                                 \
+      TF_A(MT, a, k0)                                                                               \
+      TF_MATH(MT, NC, MAD, a, b)                                                                    \
+    }                                                                                               \
+    TF_STORE(MT, NC)                                                                                \
+  }
+// mx_bv_*: mx_b_*'s expression on bytes already in registers (the same values, the same operations)
+static inline int8 mx_bv_bf16(uchar16 w, float sc) {
+  const float16 f = mx16(0, w, 1.0f) * sc;
+  ushort16 u;
+  u.s0 = f2bf(f.s0); u.s1 = f2bf(f.s1); u.s2 = f2bf(f.s2); u.s3 = f2bf(f.s3);
+  u.s4 = f2bf(f.s4); u.s5 = f2bf(f.s5); u.s6 = f2bf(f.s6); u.s7 = f2bf(f.s7);
+  u.s8 = f2bf(f.s8); u.s9 = f2bf(f.s9); u.sa = f2bf(f.sa); u.sb = f2bf(f.sb);
+  u.sc = f2bf(f.sc); u.sd = f2bf(f.sd); u.se = f2bf(f.se); u.sf = f2bf(f.sf);
+  return as_int8(u);
+}
+static inline int8 mx_bv_f16(uchar16 w, float sc) { return as_int8(convert_half16_rte(mx16(0, w, 1.0f) * sc)); }
+// WT w: a lane's 16 bytes a step by one 16-byte load (tile2: vload16 of bytes); t: one transposed 2D read a 32-k block
+#define Q4_GEMM_MX_TFW(MT, NC, SFX, MAD, BV)                                                        \
+  __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(128, 1, 1)))   \
+  kernel void gemm_mx_tf##MT##NC##w_##SFX(global const ushort *X, int ald, global const uchar *W, global const uchar *S, \
+                                               global void *Y, int M, int N, int K, int out_mode, int yld, int flags) { \
+    TF_HEAD(MT, NC)                                                                                 \
+    global const uchar *wr[NC], *sr[NC];                                                            \
+    _Pragma("unroll") for (int c = 0; c < (NC); ++c) {                                              \
+      const int nc = min(n0 + 16 * c + lane, N - 1);                                                \
+      wr[c] = W + (long)nc * K;                                                                     \
+      sr[c] = S + (long)nc * (K / 32);                                                              \
+    }                                                                                               \
+    for (int k0 = ka; k0 < kb; k0 += 16) {                                                          \
+      if (flags & 2) {                                                                              \
+        const int kp = k0 + 16 * (flags >> 8);                                                      \
+        if ((k0 & 31) == 0) TF_PF_A(MT, kp)                                                         \
+        if ((k0 & 63) == 0) TF_PF_W8(NC, kp)                                                        \
+      }                                                                                             \
+      uint4 wq[NC];                                                                                 \
+      uchar se[NC];                                                                                 \
+      _Pragma("unroll") for (int c = 0; c < (NC); ++c) {                                            \
+        wq[c] = vload4(0, (global const uint *)(wr[c] + k0));                                       \
+        se[c] = sr[c][k0 >> 5];                                                                     \
+      }                                                                                             \
+      int8 b[NC];                                                                                   \
+      _Pragma("unroll") for (int c = 0; c < (NC); ++c) b[c] = BV(as_uchar16(wq[c]), mx_scale(se[c])); \
+      short8 a[MT];                                                                                 \
+      TF_A(MT, a, k0)                                                                               \
+      TF_MATH(MT, NC, MAD, a, b)                                                                    \
+    }                                                                                               \
+    TF_STORE(MT, NC)                                                                                \
+  }
+#define Q4_GEMM_MX_TFT(MT, NC, SFX, MAD, BV)                                                        \
+  __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(128, 1, 1)))   \
+  kernel void gemm_mx_tf##MT##NC##t_##SFX(global const ushort *X, int ald, global const uchar *W, global const uchar *S, \
+                                               global void *Y, int M, int N, int K, int out_mode, int yld, int flags) { \
+    TF_HEAD(MT, NC)                                                                                 \
+    global const uchar *sr[NC];                                                                     \
+    _Pragma("unroll") for (int c = 0; c < (NC); ++c) sr[c] = S + (long)min(n0 + 16 * c + lane, N - 1) * (K / 32); \
+    for (int k0 = ka; k0 < kb; k0 += 32) {                                                          \
+      if (flags & 2) {                                                                              \
+        const int kp = k0 + 16 * (flags >> 8);                                                      \
+        TF_PF_A(MT, kp)                                                                             \
+        if ((k0 & 63) == 0) TF_PF_W8(NC, kp)                                                        \
+      }                                                                                             \
+      uint8 wv[NC];                                                                                 \
+      uchar se[NC];                                                                                 \
+      _Pragma("unroll") for (int c = 0; c < (NC); ++c) {                                            \
+        intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void *)W, K, N, K, (int2)(k0 / 4, n0 + 16 * c), (private uint *)&wv[c]); \
+        se[c] = sr[c][k0 >> 5];                                                                     \
+      }                                                                                             \
+      _Pragma("unroll") for (int h = 0; h < 2; ++h) {                                               \
+        uint4 wq[NC];                                                                               \
+        _Pragma("unroll") for (int c = 0; c < (NC); ++c) wq[c] = h ? wv[c].hi : wv[c].lo;           \
+        int8 b[NC];                                                                                 \
+        _Pragma("unroll") for (int c = 0; c < (NC); ++c) b[c] = BV(as_uchar16(wq[c]), mx_scale(se[c])); \
+        short8 a[MT];                                                                               \
+        TF_A(MT, a, k0 + 16 * h)                                                                    \
+        TF_MATH(MT, NC, MAD, a, b)                                                                  \
+      }                                                                                             \
+    }                                                                                               \
+    TF_STORE(MT, NC)                                                                                \
+  }
+#define Q4_TF_ALL(MT, NC)                                                                           \
+  Q4_GEMM_W16_TF(MT, NC, bf16, intel_sub_group_bf16_bf16_matrix_mad_k16)                            \
+  Q4_GEMM_W16_TF(MT, NC, f16, intel_sub_group_f16_f16_matrix_mad_k16)                               \
+  Q4_GEMM_MX_TFW(MT, NC, bf16, intel_sub_group_bf16_bf16_matrix_mad_k16, mx_bv_bf16)                \
+  Q4_GEMM_MX_TFW(MT, NC, f16, intel_sub_group_f16_f16_matrix_mad_k16, mx_bv_f16)                    \
+  Q4_GEMM_MX_TFT(MT, NC, bf16, intel_sub_group_bf16_bf16_matrix_mad_k16, mx_bv_bf16)                \
+  Q4_GEMM_MX_TFT(MT, NC, f16, intel_sub_group_f16_f16_matrix_mad_k16, mx_bv_f16)
+// the configs the dispatch names (qwen4exp_dev.zig TF_CFGS, same order)
+Q4_TF_ALL(1, 1)
+Q4_TF_ALL(2, 1)
+Q4_TF_ALL(2, 2)
+Q4_TF_ALL(4, 1)
+Q4_TF_ALL(4, 2)
+Q4_TF_ALL(8, 2)
+
+// tile_ksum: split-K's planes P [nz][M][N] (f32) added in z order from plane 0, then TILE_STORE's out_mode into Y.
+KERNEL(256) void tile_ksum(global const float *P, int nz, global void *Y, int M, int N, int out_mode, int yld) {
+  const int i = get_global_id(0);
+  if (i >= M * N) return;
+  float s = P[i];
+  for (int q = 1; q < nz; ++q) s += P[(long)q * M * N + i];
+  const int m = i / N, n = i - m * N;
+  const long at = (long)m * yld + n;
+  if (out_mode == 0) ((global float *)Y)[at] = s;
+  else if (out_mode == 1) ((global ushort *)Y)[at] = f2bf(s);
+  else if (out_mode == 2) ((global half *)Y)[at] = convert_half_rte(s);
+  else ((global float *)Y)[at] = rbf(s);
+}
+
+// mx_unpack_*: an MXFP8 plane decoded once into 16-bit weights [N][K] by mx_b_* itself (the B operand every MXFP8 tile
+// GEMM builds for each of its 16-k steps), so a 16-bit tile GEMM over it forms the MXFP8 tile's products in the same
+// order (Q4_MX_PREDEC: the decode once a chunk instead of once a 32-row tile). One work-item a 16-k group.
+#define Q4_MX_UNPACK(SFX, BCVT)                                                                     \
+  KERNEL(256) void mx_unpack_##SFX(global const uchar *W, global const uchar *S, global ushort *OUT, int N, int K) { \
+    local float lut[1];                                                                             \
+    const int i = get_global_id(0), g = K / 16;                                                     \
+    if (i >= N * g) return;                                                                         \
+    const int n = i / g, k0 = (i - n * g) * 16;                                                     \
+    const int8 b = BCVT(lut, W + (long)n * K + k0, mx_scale(S[(long)n * (K / 32) + (k0 >> 5)]));    \
+    vstore8(as_uint8(b), 0, (global uint *)(OUT + (long)n * K + k0));                               \
+  }
+Q4_MX_UNPACK(bf16, mx_b_bf16)
+Q4_MX_UNPACK(f16, mx_b_f16)
+
 // ---- the prompt-chunk exchange as reduce-scatter + all-gather (half the bytes of the 3-way push, the same sums):
 // ar_rs_push3: quarter Q[t] of this rank's partial into its slot on peer t (each peer sums its own quarter);
 // ar_sum4q: this rank's quarter, ((p0 + p1) + p2) + p3 in rank order, rounded once to bf16 (ar_sum4r's sum);

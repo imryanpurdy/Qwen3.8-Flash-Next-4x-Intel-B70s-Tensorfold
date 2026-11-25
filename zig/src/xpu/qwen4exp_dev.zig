@@ -43,6 +43,12 @@ pub const Kernels = struct {
     tile2_mx: [2]ze.H = @splat(null),
     tile3_w16: [2]ze.H = @splat(null), // 32 x 64 sub-group tiles for wide N (tile3: same bits)
     tile3_mx: [2]ze.H = @splat(null),
+    // gemm_*_tf{MT}{NC}: tile2's bits on a flat grid of MT x 8-row by NC x 16-column sub-group tiles (TF_CFGS):
+    // [config][fp16 weights] / [config][weights by 2D reads][fp16 activations]
+    tf_w16: [TF_CFGS.len][2]ze.H = @splat(@splat(null)),
+    tf_mx: [TF_CFGS.len][2][2]ze.H = @splat(@splat(@splat(null))),
+    tile_ksum: ze.H = null, // split-K's planes added in order (Q4_SPLITK)
+    mx_unpack: [2]ze.H = @splat(null), // an MXFP8 plane to 16-bit weights by mx_b_* (Q4_MX_PREDEC): [fp16]
     hc_upmix_x: ze.H = null,
     hc_upmix_x4: ze.H = null,
     hc_upmix_x4w: ze.H = null, // hc_upmix_x4 for 17..64 batched rows in one launch (dec_rows)
@@ -151,6 +157,12 @@ pub const Dev = struct {
     k: Kernels = .{},
     stage: ?*anyopaque = null, // pinned host staging for copyIn/read (see staging)
     stage_len: usize = 0,
+    // the prompt tile GEMMs' device scratch, allocated at first use and never moved (a recorded list may hold it):
+    // split-K's f32 planes (Q4_SPLITK) and an MXFP8 plane unpacked to 16 bits (Q4_MX_PREDEC)
+    tf_part: ?*anyopaque = null,
+    tf_part_len: usize = 0,
+    tf_w: ?*anyopaque = null,
+    tf_w_len: usize = 0,
 
     pub fn open() !Dev {
         var gpus: [1]ze.Gpu = undefined;
@@ -244,6 +256,24 @@ pub const Dev = struct {
             .tile2_mx = .{ try d.kern(mhc, "gemm_mx_tile2_bf16", 128), try d.kern(mhc, "gemm_mx_tile2_f16", 128) },
             .tile3_w16 = .{ try d.kern(mhc, "gemm_w16_tile3_bf16", 128), try d.kern(mhc, "gemm_w16_tile3_f16", 128) },
             .tile3_mx = .{ try d.kern(mhc, "gemm_mx_tile3_bf16", 128), try d.kern(mhc, "gemm_mx_tile3_f16", 128) },
+            .tf_w16 = blk: {
+                var t: [TF_CFGS.len][2]ze.H = undefined;
+                inline for (TF_CFGS, 0..) |c, a| {
+                    t[a][0] = try d.kern(mhc, comptime tfName("w16", c, "", "bf16"), 128);
+                    t[a][1] = try d.kern(mhc, comptime tfName("w16", c, "", "f16"), 128);
+                }
+                break :blk t;
+            },
+            .tf_mx = blk: {
+                var t: [TF_CFGS.len][2][2]ze.H = undefined;
+                inline for (TF_CFGS, 0..) |c, a| inline for (.{ "w", "t" }, 0..) |wt, b| {
+                    t[a][b][0] = try d.kern(mhc, comptime tfName("mx", c, wt, "bf16"), 128);
+                    t[a][b][1] = try d.kern(mhc, comptime tfName("mx", c, wt, "f16"), 128);
+                };
+                break :blk t;
+            },
+            .tile_ksum = try d.kern(mhc, "tile_ksum", 256),
+            .mx_unpack = .{ try d.kern(mhc, "mx_unpack_bf16", 256), try d.kern(mhc, "mx_unpack_f16", 256) },
             .hc_upmix_x = try d.kern(mhc, "hc_upmix_x", 32),
             .hc_upmix_x4 = try d.kern(mhc, "hc_upmix_x4", 128),
             .hc_upmix_x4w = try d.kern(mhc, "hc_upmix_x4w", 128),
@@ -814,6 +844,151 @@ fn tileArgs(x: *anyopaque, k: usize, rows: usize, n: usize, out_mode: i32, yld: 
     return .{ .g = .{ .x = @intCast((n + 127) / 128), .y = @intCast((rows + 63) / 64) } };
 }
 
+/// gemm_*_tf{MT}{NC} (hc.cl): tile2's tiles and arithmetic (its bits; split-K aside) on a flat grid of sub-group
+/// tiles of MT 8-row A tiles x NC 16-column B tiles, for prompt chunks (rows > 32). All off by default:
+///  - Q4_TF_SMALL=<MT><NC> (e.g. 21): the shapes whose tile2 grid holds fewer than Q4_TF_SG sub-groups (default 512,
+///    half a 256-GRF wave of 1,024): the HC pre-mix (M 256, N 324, K 10240: 96), 320 x 2560 (384), 256 x 2560 (256);
+///  - Q4_TF_BIG=<MT><NC> (e.g. 82: 64-row tiles, an MXFP8 B tile decoded once for 8 DPAS): every other tile shape;
+///  - Q4_TF_SMALL_MX / Q4_TF_BIG_MX: the same for the MXFP8 GEMMs alone (default: Q4_TF_SMALL / Q4_TF_BIG);
+///  - Q4_TF_PF=<steps> (e.g. 8): small shapes' tf launches prefetch their operands that many 16-k steps ahead (2D cache
+///    prefetches; Q4_TF_PF_BIG the same for the others);
+///  - Q4_TF_MXT=1: the MXFP8 weights by transposed 2D reads (gemm_mx_tf*t), else one 16-byte load a lane a step;
+///  - Q4_TF_ST2D=1: the outputs by 2D block writes where Y allows (64-byte base, 16-byte multiple pitch and width);
+///  - Q4_SPLITK=S (2..16; CPU-gated: S partial sums added in order, not one chain): small grids of >= 128 rows at
+///    K >= Q4_SPLITK_KMIN (default 4096: the HC pre-mix alone, its 256-row card quarter of a 1,024-row chunk; a short
+///    remainder chunk's pre-mix of >= 128 rows too), on Q4_TF_SMALL's config or 42;
+///  - Q4_MX_PREDEC=1: MXFP8 tile GEMMs of >= Q4_MX_PREDEC_ROWS rows (default 256) unpack the plane once (mx_unpack_*,
+///    mx_b_*'s values) into a 16-bit scratch and run the 16-bit tile path over it: the same B operands, the same bits.
+pub const TfCfg = struct { mt: usize, nc: usize };
+pub const TF_CFGS = [_]TfCfg{ .{ .mt = 1, .nc = 1 }, .{ .mt = 2, .nc = 1 }, .{ .mt = 2, .nc = 2 }, .{ .mt = 4, .nc = 1 }, .{ .mt = 4, .nc = 2 }, .{ .mt = 8, .nc = 2 } };
+pub fn tfName(comptime fam: []const u8, comptime c: TfCfg, comptime wt: []const u8, comptime sfx: []const u8) [:0]const u8 {
+    return std.fmt.comptimePrint("gemm_{s}_tf{d}{d}{s}_{s}", .{ fam, c.mt, c.nc, wt, sfx });
+}
+pub var tf_small: ?usize = null;
+pub var tf_big: ?usize = null;
+pub var tf_small_mx: ?usize = null;
+pub var tf_big_mx: ?usize = null;
+pub var tf_pf: usize = 0;
+pub var tf_pf_big: usize = 0;
+pub var tf_sg: usize = 512;
+pub var tf_mxt = false;
+pub var tf_st2d = false;
+pub var splitk: usize = 0;
+pub var splitk_kmin: usize = 4096;
+pub var mx_predec = false;
+pub var predec_rows: usize = 256;
+const TF_SPLIT_DEFAULT: usize = 4; // 42: tile2's tile on the flat grid, for Q4_SPLITK without Q4_TF_SMALL
+const TF_PART_CAP: usize = 8 << 20; // split-K planes: 8 x 256 x 324 x 4 = 2.7 MB for the pre-mix
+const TF_W_CAP: usize = 24 << 20; // the largest unpacked MXFP8 plane: 4120 x 2560 x 2 = 21.1 MB
+
+pub fn tfInitEnv() void {
+    const cfg = struct {
+        fn f(key: [*:0]const u8) ?usize {
+            const v = std.mem.span(std.c.getenv(key) orelse return null);
+            for (TF_CFGS, 0..) |c, i| {
+                var buf: [8]u8 = undefined;
+                const nm = std.fmt.bufPrint(&buf, "{d}{d}", .{ c.mt, c.nc }) catch continue;
+                if (std.mem.eql(u8, nm, v)) return i;
+            }
+            std.debug.print("{s}={s}: no such tf config (11 21 22 41 42 82); off\n", .{ key, v });
+            return null;
+        }
+    }.f;
+    const num = struct {
+        fn f(key: [*:0]const u8, def: usize) usize {
+            const v = std.c.getenv(key) orelse return def;
+            return std.fmt.parseInt(usize, std.mem.span(v), 10) catch def;
+        }
+    }.f;
+    tf_small = cfg("Q4_TF_SMALL");
+    tf_big = cfg("Q4_TF_BIG");
+    tf_small_mx = if (std.c.getenv("Q4_TF_SMALL_MX") != null) cfg("Q4_TF_SMALL_MX") else tf_small;
+    tf_big_mx = if (std.c.getenv("Q4_TF_BIG_MX") != null) cfg("Q4_TF_BIG_MX") else tf_big;
+    tf_pf = @min(1 << 20, num("Q4_TF_PF", 0));
+    tf_pf_big = @min(1 << 20, num("Q4_TF_PF_BIG", 0));
+    tf_sg = num("Q4_TF_SG", 512);
+    tf_mxt = num("Q4_TF_MXT", 0) == 1;
+    tf_st2d = num("Q4_TF_ST2D", 0) == 1;
+    splitk = @min(16, num("Q4_SPLITK", 0));
+    splitk_kmin = num("Q4_SPLITK_KMIN", 4096);
+    mx_predec = num("Q4_MX_PREDEC", 0) == 1;
+    predec_rows = num("Q4_MX_PREDEC_ROWS", 256);
+}
+
+/// One of the Dev's tile scratch buffers, at least `want` bytes: allocated once at `cap` (or `want` if larger) on first
+/// use and never freed or moved (a free here could race the in-flight list; no sync mid-chunk); null if a later call
+/// needs more than it holds, and the caller keeps today's path.
+fn tfScratch(d: *Dev, p: *?*anyopaque, len: *usize, want: usize, cap: usize) ?*anyopaque {
+    if (p.* == null) {
+        const sz = @max(want, cap);
+        p.* = d.alloc(sz) catch return null;
+        len.* = sz;
+    }
+    return if (want <= len.*) p.* else null;
+}
+
+/// The tf launch for a prompt tile GEMM (`s` null: 16-bit weights), or false for tile2/tile3. A pure function of
+/// (rows, n, k, alignments, switches), as a recorded list needs.
+fn tfTry(d: *Dev, wf16: bool, x: *anyopaque, w: *anyopaque, s: ?*anyopaque, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize) !bool {
+    const small = ((rows + 63) / 64) * ((n + 127) / 128) * 8 < tf_sg;
+    const nz: usize = if (small and splitk > 1 and rows >= 128 and k >= splitk_kmin and k % 32 == 0) splitk else 1;
+    const pick = if (s == null) (if (small) tf_small else tf_big) else (if (small) tf_small_mx else tf_big_mx);
+    const ci = pick orelse (if (nz > 1) TF_SPLIT_DEFAULT else return false);
+    const c = TF_CFGS[ci];
+    // the 2D reads: X as tile2 (64-byte base, pitch k * 2 a 16-byte multiple of >= 64); 16-bit or 't' weights the same
+    if (@intFromPtr(x) % 64 != 0 or (k * 2) % 16 != 0 or k * 2 < 64) return false;
+    const mxt = s != null and tf_mxt and @intFromPtr(w) % 64 == 0 and k >= 64; // the 2D read: width and pitch k bytes
+    if (s == null and @intFromPtr(w) % 64 != 0) return false;
+    const kern = if (s == null) d.k.tf_w16[ci][@intFromBool(wf16)] else d.k.tf_mx[ci][@intFromBool(mxt)][@intFromBool(wf16)];
+    const groups: ze.GroupCount = .{ .x = @intCast(((rows + 8 * c.mt - 1) / (8 * c.mt) * ((n + 16 * c.nc - 1) / (16 * c.nc)) + 7) / 8), .y = @intCast(nz) };
+    // the 2D-write epilogue: a 64-byte aligned Y, pitch and width 16-byte multiples (out_mode 1/2: 2-byte outputs)
+    const st2d = struct {
+        fn f(yp: *anyopaque, om: i32, ld: usize, nn: usize) bool {
+            const esz: usize = if (om == 1 or om == 2) 2 else 4;
+            return tf_st2d and @intFromPtr(yp) % 64 == 0 and (ld * esz) % 16 == 0 and (nn * esz) % 16 == 0 and nn * esz >= 64;
+        }
+    }.f;
+    var yy = y;
+    var om = out_mode;
+    var ld = yld;
+    if (nz > 1) {
+        yy = tfScratch(d, &d.tf_part, &d.tf_part_len, nz * rows * n * 4, TF_PART_CAP) orelse return false;
+        om = 0;
+        ld = n;
+        ran("splitk");
+    }
+    const pf = if (small) tf_pf else tf_pf_big;
+    // split-K's planes z > 1 start z x rows x n x 4 bytes in: 64-byte aligned only if that is
+    const st = st2d(yy, om, ld, n) and (nz == 1 or (rows * n * 4) % 64 == 0);
+    const flags: i32 = @as(i32, @intFromBool(st)) | (if (pf > 0) @as(i32, @intCast(2 | (pf << 8))) else 0);
+    if (flags & 1 != 0) ran("tf_st2d");
+    if (flags & 2 != 0) ran("tf_pf");
+    if (s == null) ran("tf_w16") else if (mxt) ran("tf_mxt") else ran("tf_mx");
+    const ki: i32 = @intCast(k);
+    const ri: i32 = @intCast(rows);
+    const ni: i32 = @intCast(n);
+    const li: i32 = @intCast(ld);
+    if (s) |sp| try d.launch(kern, groups, .{ x, ki, w, sp, yy, ri, ni, ki, om, li, flags }) else try d.launch(kern, groups, .{ x, ki, w, yy, ri, ni, ki, om, li, flags });
+    if (nz > 1) try d.launch(d.k.tile_ksum, .{ .x = @intCast((rows * n + 255) / 256) }, .{ yy, @as(i32, @intCast(nz)), y, ri, ni, out_mode, @as(i32, @intCast(yld)) });
+    return true;
+}
+
+/// The 16-bit prompt tile GEMM (rows > 32, k % 16 == 0): tf if a switch picks it, else tile3 / tile2 / the row-read
+/// tile (gemmBf16's and gemmF16's tile branch; also Q4_MX_PREDEC's GEMM over the unpacked plane).
+fn tile16(d: *Dev, wf16: bool, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize) !void {
+    if (try tfTry(d, wf16, x, w, null, y, rows, n, k, out_mode, yld)) return;
+    const fi = @intFromBool(wf16);
+    const args = .{ x, @as(i32, @intCast(k)), w, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)) };
+    if (tile3Ok(x, w, k, n)) {
+        ran("tile3_w16");
+        return d.launch(d.k.tile3_w16[fi], .{ .x = @intCast((n + 255) / 256), .y = @intCast((rows + 63) / 64) }, args);
+    }
+    return d.launch(if (tile2Ok(x, w, k)) blk: {
+        ran("tile2_w16");
+        break :blk d.k.tile2_w16[fi];
+    } else d.k.tile_w16[fi], tileArgs(x, k, rows, n, out_mode, yld).g, args);
+}
+
 fn w16x(d: *Dev, f16w: bool, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize) !bool {
     if (vPick(&W16V_CFGS, &W16V_KS, w16v_wide, w16v_narrow, x, w, rows, n, k, 2)) |p| {
         ran("w16v");
@@ -831,15 +1006,7 @@ fn w16x(d: *Dev, f16w: bool, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: 
 pub fn gemmBf16(d: *Dev, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize) !void {
     kp_shape = .{ @intCast(rows), @intCast(n), @intCast(k) };
     if (try w16x(d, false, x, w, y, rows, n, k, out_mode, yld)) return;
-    if (tile_on and rows > 32 and k % 16 == 0 and tile3Ok(x, w, k, n)) {
-        ran("tile3_w16");
-        return d.launch(d.k.tile3_w16[0], .{ .x = @intCast((n + 255) / 256), .y = @intCast((rows + 63) / 64) }, .{ x, @as(i32, @intCast(k)), w, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)) });
-    }
-    if (tile_on and rows > 32 and k % 16 == 0)
-        return d.launch(if (tile2Ok(x, w, k)) blk: {
-            ran("tile2_w16");
-            break :blk d.k.tile2_w16[0];
-        } else d.k.tile_w16[0], tileArgs(x, k, rows, n, out_mode, yld).g, .{ x, @as(i32, @intCast(k)), w, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)) });
+    if (tile_on and rows > 32 and k % 16 == 0) return tile16(d, false, x, w, y, rows, n, k, out_mode, yld);
     if (rows == 1 and n >= 16384 and k % 16 == 0 and std.c.getenv("Q4_GEMV_C1") == null) // narrow outputs keep one column a sub-group (occupancy)
         return d.launch(d.k.gemv_c8_bf16, .{ .x = @intCast((n + 127) / 128) }, .{
             x, @as(i32, @intCast(k)), w, y, @as(i32, 1), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)),
@@ -873,6 +1040,18 @@ pub fn gemmMx(d: *Dev, x: *anyopaque, w: MxW, y: *anyopaque, rows: usize, n: usi
         });
     }
     if (xmxPick(rows, k)) |v| return xmxLaunch(d, d.k.mxx[v][@intFromBool(x_f16)], v, x, k, w, y, rows, n, out_mode, yld);
+    if (tile_mx and rows > 32 and k % 32 == 0 and mx_predec and rows >= predec_rows and tile2Ok(x, null, k)) {
+        if (tfScratch(d, &d.tf_w, &d.tf_w_len, n * k * 2, TF_W_CAP)) |wp| {
+            // the plane's B operands once (mx_b_*), then the 16-bit tile path over them: the MXFP8 tile's bits
+            ran("mx_predec");
+            const shape = kp_shape;
+            kp_shape = .{ 0, 0, 0 };
+            try d.launch(d.k.mx_unpack[@intFromBool(x_f16)], .{ .x = @intCast((n * (k / 16) + 255) / 256) }, .{ w.v, w.s, wp, @as(i32, @intCast(n)), @as(i32, @intCast(k)) });
+            kp_shape = shape;
+            return tile16(d, x_f16, x, wp, y, rows, n, k, out_mode, yld);
+        }
+    }
+    if (tile_mx and rows > 32 and k % 32 == 0 and try tfTry(d, x_f16, x, w.v, w.s, y, rows, n, k, out_mode, yld)) return;
     if (tile_mx and rows > 32 and k % 32 == 0 and tile3Ok(x, null, k, n)) {
         ran("tile3_mx");
         return d.launch(d.k.tile3_mx[@intFromBool(x_f16)], .{ .x = @intCast((n + 255) / 256), .y = @intCast((rows + 63) / 64) }, args);
@@ -1078,15 +1257,7 @@ fn gemmTiled(d: *Dev, kern: ze.H, x: *anyopaque, w: *anyopaque, y: *anyopaque, r
 pub fn gemmF16(d: *Dev, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize) !void {
     kp_shape = .{ @intCast(rows), @intCast(n), @intCast(k) };
     if (try w16x(d, true, x, w, y, rows, n, k, out_mode, yld)) return;
-    if (tile_on and rows > 32 and k % 16 == 0 and tile3Ok(x, w, k, n)) {
-        ran("tile3_w16");
-        return d.launch(d.k.tile3_w16[1], .{ .x = @intCast((n + 255) / 256), .y = @intCast((rows + 63) / 64) }, .{ x, @as(i32, @intCast(k)), w, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)) });
-    }
-    if (tile_on and rows > 32 and k % 16 == 0)
-        return d.launch(if (tile2Ok(x, w, k)) blk: {
-            ran("tile2_w16");
-            break :blk d.k.tile2_w16[1];
-        } else d.k.tile_w16[1], tileArgs(x, k, rows, n, out_mode, yld).g, .{ x, @as(i32, @intCast(k)), w, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)) });
+    if (tile_on and rows > 32 and k % 16 == 0) return tile16(d, true, x, w, y, rows, n, k, out_mode, yld);
     if (rows == 1 and n >= 16384 and k % 16 == 0 and std.c.getenv("Q4_GEMV_C1") == null) // narrow outputs keep one column a sub-group (occupancy)
         return d.launch(d.k.gemv_c8_f16, .{ .x = @intCast((n + 127) / 128) }, .{
             x, @as(i32, @intCast(k)), w, y, @as(i32, 1), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)),
