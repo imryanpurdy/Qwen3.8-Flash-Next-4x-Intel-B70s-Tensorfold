@@ -561,7 +561,118 @@ pub fn kprofBegin(d: *Dev) !void {
     }
     for (kp.ev[0..kp.n]) |e| try ze.check(d.g.api.zeEventHostReset(e));
     kp.n = 0;
+    if (kcp.dev == d) for (kcp.ev[0..kcp.n]) |e| try ze.check(d.g.api.zeEventHostReset(e));
+    kcp.n = 0;
     kp.dev = d;
+}
+
+/// The profiled device's copy-engine copies (Q4_POVL's exchange): their timestamps beside the kernels', so kprofEnd
+/// shows how much of the copies ran under kernels (the overlap) and Q4_KPROF_TL=path writes the timeline.
+pub const KCopy = struct {
+    dev: ?*Dev = null, // the device the events belong to (a timestamp pool of that card)
+    ev: [2048]ze.H = undefined,
+    tag: [2048][2]u8 = undefined, // 'A' / 'R' (all-gather / reduce-scatter piece) and the peer
+    n: usize = 0,
+};
+pub var kcp: KCopy = .{};
+
+/// A timestamp event for a copy appended on d's copy engine while d is profiled (null otherwise, when full, or when
+/// the pool cannot be made: the copies run untimed).
+pub fn kprofCopy(d: *Dev, kind: u8, peer: usize) !ze.H {
+    if (kp.dev != d) return null;
+    if (kcp.dev == null) {
+        kcp.ev = d.g.events(2048) catch return null;
+        kcp.dev = d;
+    }
+    if (kcp.dev != d or kcp.n >= kcp.ev.len) return null;
+    kcp.tag[kcp.n] = .{ kind, @intCast('0' + peer) };
+    kcp.n += 1;
+    return kcp.ev[kcp.n - 1];
+}
+
+/// Measure of the union of intervals (sorted by start in place), in timer ticks.
+fn unionTicks(iv: [][2]u64) u64 {
+    std.mem.sort([2]u64, iv, {}, struct {
+        fn lt(_: void, a: [2]u64, b: [2]u64) bool {
+            return a[0] < b[0];
+        }
+    }.lt);
+    var tot: u64 = 0;
+    var s: u64 = 0;
+    var e: u64 = 0;
+    for (iv, 0..) |x, i| {
+        if (i == 0 or x[0] > e) {
+            tot += e - s;
+            s = x[0];
+            e = x[1];
+        } else e = @max(e, x[1]);
+    }
+    return tot + (e - s);
+}
+
+/// The copies against the kernels: copy busy (their union), the part of it under a kernel (the overlap), kernel
+/// busy and the span of both; Q4_KPROF_TL=path: every kernel and copy as `lane name start_us end_us` (from the first).
+fn kprofCopies(d: *Dev, nk: usize) !void {
+    // (a default-path profile with Q4_KPROF_TL prints "0 copies": the kernels' timeline alone)
+    const n = if (kcp.dev == d) kcp.n else 0;
+    if (n == 0 and std.c.getenv("Q4_KPROF_TL") == null) return; // the default path's timeline: kernels alone
+    const res: f64 = @floatFromInt(d.g.props.timerResolution);
+    const ck_ = try std.heap.page_allocator.alloc([2]u64, n);
+    defer std.heap.page_allocator.free(ck_);
+    const kk = try std.heap.page_allocator.alloc([2]u64, nk);
+    defer std.heap.page_allocator.free(kk);
+    const both = try std.heap.page_allocator.alloc([2]u64, n + nk);
+    defer std.heap.page_allocator.free(both);
+    var first: u64 = std.math.maxInt(u64);
+    var last: u64 = 0;
+    var sum_c: u64 = 0;
+    for (0..n) |i| {
+        var r: ze.KernelTimestampResult = .{};
+        // a driver without copy timestamps: say so, the kernel profile above stands
+        ze.check(d.g.api.zeEventQueryKernelTimestamp(kcp.ev[i], &r)) catch {
+            std.debug.print("kprof copies: {d} copies, their timestamps unavailable\n", .{n});
+            return;
+        };
+        ck_[i] = .{ r.global_start, @max(r.global_start, r.global_end) };
+        sum_c += ck_[i][1] - ck_[i][0];
+    }
+    for (0..nk) |i| {
+        var r: ze.KernelTimestampResult = .{};
+        try ze.check(d.g.api.zeEventQueryKernelTimestamp(kp.ev[i], &r));
+        kk[i] = .{ r.global_start, @max(r.global_start, r.global_end) };
+    }
+    @memcpy(both[0..n], ck_);
+    @memcpy(both[n..], kk);
+    for (both) |x| {
+        first = @min(first, x[0]);
+        last = @max(last, x[1]);
+    }
+    if (std.c.getenv("Q4_KPROF_TL")) |path| tl: {
+        const fd = std.c.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+        if (fd < 0) break :tl;
+        defer _ = std.c.close(fd);
+        var buf: [256]u8 = undefined;
+        for (0..n + nk) |i| {
+            const line = (if (i < nk)
+                std.fmt.bufPrint(&buf, "ccs\t{s}\t{d:.3}\t{d:.3}\n", .{ kernelName(kp.k[i]), @as(f64, @floatFromInt(kk[i][0] - first)) / res * 1e6, @as(f64, @floatFromInt(kk[i][1] - first)) / res * 1e6 })
+            else
+                std.fmt.bufPrint(&buf, "bcs\t{c}>{c}\t{d:.3}\t{d:.3}\n", .{ kcp.tag[i - nk][0], kcp.tag[i - nk][1], @as(f64, @floatFromInt(ck_[i - nk][0] - first)) / res * 1e6, @as(f64, @floatFromInt(ck_[i - nk][1] - first)) / res * 1e6 })) catch continue;
+            if (std.c.write(fd, line.ptr, line.len) != @as(isize, @intCast(line.len))) break :tl;
+        }
+        std.debug.print("kprof timeline: {d} kernels + {d} copies in {s}\n", .{ nk, n, std.mem.span(path) });
+    }
+    const uc = unionTicks(ck_);
+    const uk = unionTicks(kk);
+    const ub = unionTicks(both);
+    const under = uc + uk - ub; // |copies ∩ kernels|
+    const ms = struct {
+        fn f(t: u64, r: f64) f64 {
+            return @as(f64, @floatFromInt(t)) / r * 1e3;
+        }
+    }.f;
+    std.debug.print("kprof copies: {d} on the copy engine, {d:.3} ms (union {d:.3}), {d:.3} ms of it under kernels ({d:.1} %); kernels' union {d:.3} ms; span {d:.3} ms, idle {d:.3} ms\n", .{
+        n, ms(sum_c, res), ms(uc, res), ms(under, res), if (uc > 0) 100.0 * @as(f64, @floatFromInt(under)) / @as(f64, @floatFromInt(uc)) else 0.0, ms(uk, res), ms(last - first, res), ms((last - first) - ub, res),
+    });
 }
 
 /// Stop attaching events to new launches, keeping the ones already attached (a recorded graph's) for kprofEnd.
@@ -689,6 +800,7 @@ pub fn kprofEnd(d: *Dev) !void {
     for (sh[0..@min(ns, 24)]) |x| std.debug.print("  {s:<24} n {d:>6} k {d:>6} {d:>5} x {d:>8.3} ms  {d:.1} TFLOP/s\n", .{ kernelName(x.k), x.n, x.kk, x.c, x.t * 1e3, x.flop / x.t / 1e12 });
     std.debug.print("kprof gaps: {d:.3} ms idle between kernels; by size <2us {d}, <5us {d}, <20us {d}, <100us {d}, >=100us {d}\n", .{ total_gap * 1e3, hist[0], hist[1], hist[2], hist[3], hist[4] });
     for (gaps[0..@min(ng, 16)]) |g_| std.debug.print("  after {s:<24} {d:>5} gaps {d:>7.3} ms (largest {d:.1} us)\n", .{ kernelName(g_.k), g_.c, g_.t * 1e3, g_.big * 1e6 });
+    kprofCopies(d, n) catch |e| std.debug.print("kprof copies: {s}\n", .{@errorName(e)});
 }
 
 pub fn off(p: *anyopaque, bytes: usize) *anyopaque {
@@ -958,6 +1070,17 @@ const gemv_rows = 8;
 pub var tile_on = false; // the 16-bit tile GEMMs (bf16 x bf16, fp16 x fp16) for prompt rows
 pub var tile_mx = false; // the MXFP8 tile GEMM (activations converted to fp16) for prompt rows
 
+/// Q4_POVL's slabs (qwen4exp_tp4.zig slabMx / slabF16): a GEMM launched over a row range of a prompt GEMM of `rows`
+/// rows takes the path, configuration and flags the whole GEMM takes (pathRows at every row-count choice: vPick,
+/// xmxPick, tfTry's small / split-K, the MXFP8 unpack), only its M and bases are the slab's: each row's sums as in the
+/// whole launch (the tile kernels' rows are independent). `unpack`: this slab unpacks the MXFP8 plane (the GEMM's
+/// first; the later slabs read the same d.tf_w, no other unpack in between). Null outside a slab.
+pub const Slab = struct { rows: usize, unpack: bool };
+pub var row_slab: ?Slab = null;
+fn pathRows(rows: usize) usize {
+    return if (row_slab) |s| s.rows else rows;
+}
+
 /// The 2D-block-read tiles (gemm_*_tile2, the tiles' bits) where their operands allow: 64-byte aligned bases, row
 /// pitches a multiple of 16 bytes. Q4_TILE2=0: the row-read tiles everywhere.
 pub var tile2 = true;
@@ -1069,8 +1192,9 @@ fn tfScratch(d: *Dev, p: *?*anyopaque, len: *usize, want: usize, cap: usize) ?*a
 /// The tf launch for a prompt tile GEMM (`s` null: 16-bit weights), or false for tile2/tile3. A pure function of
 /// (rows, n, k, alignments, switches), as a recorded list needs.
 fn tfTry(d: *Dev, wf16: bool, x: *anyopaque, w: *anyopaque, s: ?*anyopaque, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize) !bool {
-    const small = ((rows + 63) / 64) * ((n + 127) / 128) * 8 < tf_sg;
-    const nz: usize = if (small and splitk > 1 and rows >= 128 and k >= splitk_kmin and k % 32 == 0) splitk else 1;
+    const rp = pathRows(rows);
+    const small = ((rp + 63) / 64) * ((n + 127) / 128) * 8 < tf_sg;
+    const nz: usize = if (small and splitk > 1 and rp >= 128 and k >= splitk_kmin and k % 32 == 0) splitk else 1;
     const pick = if (s == null) (if (small) tf_small else tf_big) else (if (small) tf_small_mx else tf_big_mx);
     const ci = pick orelse (if (nz > 1) TF_SPLIT_DEFAULT else return false);
     const c = TF_CFGS[ci];
@@ -1179,13 +1303,14 @@ pub fn gemmMx(d: *Dev, x: *anyopaque, w: MxW, y: *anyopaque, rows: usize, n: usi
         });
     }
     if (xmxPick(rows, k)) |v| return xmxLaunch(d, d.k.mxx[v][@intFromBool(x_f16)], v, x, k, w, y, rows, n, out_mode, yld);
-    if (tile_mx and rows > 32 and k % 32 == 0 and mx_predec and rows >= predec_rows and tile2Ok(x, null, k)) {
+    if (tile_mx and rows > 32 and k % 32 == 0 and mx_predec and pathRows(rows) >= predec_rows and tile2Ok(x, null, k)) {
         if (tfScratch(d, &d.tf_w, &d.tf_w_len, n * k * 2, TF_W_CAP)) |wp| {
-            // the plane's B operands once (mx_b_*), then the 16-bit tile path over them: the MXFP8 tile's bits
+            // the plane's B operands once (mx_b_*), then the 16-bit tile path over them: the MXFP8 tile's bits (a
+            // slab's: once, by its GEMM's first slab)
             ran("mx_predec");
             const shape = kp_shape;
             kp_shape = .{ 0, 0, 0 };
-            try d.launch(d.k.mx_unpack[@intFromBool(x_f16)], .{ .x = @intCast((n * (k / 16) + 255) / 256) }, .{ w.v, w.s, wp, @as(i32, @intCast(n)), @as(i32, @intCast(k)) });
+            if (row_slab == null or row_slab.?.unpack) try d.launch(d.k.mx_unpack[@intFromBool(x_f16)], .{ .x = @intCast((n * (k / 16) + 255) / 256) }, .{ w.v, w.s, wp, @as(i32, @intCast(n)), @as(i32, @intCast(k)) });
             kp_shape = shape;
             return tile16(d, x_f16, x, wp, y, rows, n, k, out_mode, yld);
         }
@@ -1267,7 +1392,8 @@ const MXX_KS = [_]u32{ 4, 16, 8, 8, 32, 4, 16, 32, 4, 16, 32, 4, 16 };
 const MXX_MT = [_]usize{ 1, 1, 2, 4, 1, 2, 2, 2, 4, 4, 4, 8, 8 }; // 8-row A tiles: a launch holds 8 MT rows
 pub var xmx_on = false; // the TP4 engine turns it on (initOpts); the single-card control keeps the GEMVs
 
-fn xmxPick(rows: usize, k: usize) ?usize {
+fn xmxPick(rows_: usize, k: usize) ?usize {
+    const rows = pathRows(rows_);
     if (!xmx_on or k % 32 != 0) return null;
     // K split by depth: 4 ways under 1,024, 16 to 8,191, 32 past (the HC readout's 10,240)
     if (rows <= 8) return if (k < 1024) 0 else if (k < 8192) 1 else 4;
@@ -1368,7 +1494,7 @@ pub fn vInitEnv() void {
 /// (X2D_OK), and the 2D weight reads and prefetch a 64-byte aligned weight base with a 16-byte multiple pitch.
 /// `wb` bytes a weight.
 fn vPick(comptime cfgs: []const VCfg, comptime kss: []const usize, wide: ?usize, narrow: ?usize, x: *anyopaque, w: *anyopaque, rows: usize, n: usize, k: usize, wb: usize) ?struct { c: usize, s: usize } {
-    if (!xmx_on or k % 32 != 0 or rows == 0 or rows > v_max_rows) return null;
+    if (!xmx_on or k % 32 != 0 or rows == 0 or pathRows(rows) > v_max_rows) return null;
     const c = (if (n < 1024) narrow else wide) orelse return null;
     const ks: usize = if (k < 1024) 4 else if (k < 8192) 16 else 32;
     const s = for (kss, 0..) |v, i| {

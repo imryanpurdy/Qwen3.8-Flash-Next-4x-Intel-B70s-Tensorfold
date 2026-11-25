@@ -229,6 +229,15 @@ pub const Gen4 = struct {
     cd: [R]Card,
     evs: [NEX * R]ze.H,
     xr: usize = 0, // the next exchange round
+    // Q4_POVL (povlMode): each card's copy-engine list, its read-backs' landing words, and the rounds' events,
+    // [NEX][R][R]: pxev[i][r][q] card r's piece of round i landed on card q, plev[i][r][q] card r's compute produced
+    // it (q == r: its all-gather quarter, or its whole send plane without slabs); pused: rounds to reset
+    xl: [R]ze.H = @splat(null),
+    psink: [R]?*anyopaque = @splat(null),
+    pxev: []ze.H = &.{},
+    plev: []ze.H = &.{},
+    pused: [NEX]bool = @splat(false),
+    ovl: ?Ovl = null, // a row-sharded chunk's mixer or MoE with Q4_POVL=1 slabs (seqShard)
     ple: ?*plem.Ple = null,
     hist: [2]u32 = .{ pleref.eos, pleref.eos },
     pleIdsBuf: [TMAX][16]usize = undefined,
@@ -398,6 +407,10 @@ pub const Gen4 = struct {
         rs_push = if (std.c.getenv("Q4_RS_PUSH")) |v| std.meta.stringToEnum(RsPush, std.mem.span(v)) orelse .u4 else .u4;
         rs_w = if (std.c.getenv("Q4_RS_W")) |v| std.fmt.parseInt(u8, std.mem.span(v), 10) catch 32 else 32;
         if (rs_w != 16 and rs_w != 24) rs_w = 32;
+        // the row-sharded prompt chunk's mixed all-gathers and reduce-scatters on the copy engines (Q4_POVL=ce: the
+        // same bytes in the same places, no push kernels; =1: and the GEMMs next to each exchange in row-quarter slabs,
+        // each quarter's copy under the next quarter's GEMM); off by default
+        povl = if (std.c.getenv("Q4_POVL")) |v| (if (std.mem.eql(u8, std.mem.span(v), "ce")) .ce else if (std.mem.eql(u8, std.mem.span(v), "1")) .slab else .off) else .off;
         dv.tile3 = if (std.c.getenv("Q4_TILE3")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false; // 432 vs 412 ms a chunk: off
         // the flat-grid tile GEMMs (gemm_*_tf: tile2's bits), split-K (CPU-gated) and the MXFP8 unpack-once path: all
         // off (qwen4exp_dev.zig tfInitEnv: Q4_TF_SMALL / Q4_TF_BIG / Q4_TF_SG / Q4_TF_MXT / Q4_TF_ST2D / Q4_SPLITK /
@@ -509,6 +522,16 @@ pub const Gen4 = struct {
         var gs: [R]ze.Gpu = undefined;
         for (0..R) |r| gs[r] = g.dev(r).g;
         try ze.Gpu.sharedEventsScope(gs[0..], g.evs[0..], 4);
+        if (povl != .off) {
+            g.pxev = try gpa.alloc(ze.H, NEX * R * R);
+            g.plev = try gpa.alloc(ze.H, NEX * R * R);
+            try ze.Gpu.sharedEventsScope(gs[0..], g.pxev, 4);
+            try ze.Gpu.sharedEventsScope(gs[0..], g.plev, 4);
+            for (0..R) |r| {
+                g.xl[r] = try g.dev(r).g.immediate(1, 0);
+                g.psink[r] = try g.dev(r).alloc(64);
+            }
+        }
         {
             var one: [1]ze.H = undefined;
             try ze.Gpu.sharedEventsScope(gs[0..], one[0..], 4);
@@ -1506,6 +1529,160 @@ fn agRows(g: *Gen4, rows: usize, planes: [R]*anyopaque, rowbytes: usize) !void {
     }
 }
 
+// ---------------------------------------------------------------- Q4_POVL: the prompt chunk's exchanges under compute
+
+/// The copy engines move the row-sharded chunk's mixed all-gathers and reduce-scatters (.ce); with .slab the GEMMs
+/// next to each exchange also run a row quarter at a time, so a quarter's copy runs under the next quarter's GEMM
+/// (a card has one compute queue and one copy engine: a push kernel cannot overlap compute, a copy can,
+/// notes/flash-expert-gemm-v2.md's probe). The exchanges' bytes, slots and sums are exchangeRs' / agRows'; the
+/// slabs launch each GEMM's own path over a row range (dv.row_slab), every row's sums as in the whole launch.
+pub const Povl = enum { off, ce, slab };
+pub var povl: Povl = .off;
+
+/// A row-sharded chunk's mixer or MoE under .slab: the all-gather round its consumer slabs wait on (agSlabs), the
+/// reduce-scatter round its producer slabs signal (rsSlabs), and the rows a quarter.
+const Ovl = struct { ag: usize, rs: usize, rq: usize };
+
+/// The chunk's Q4_POVL mode: whole quarters of 64-row tiles (rows % 256 == 0) and the f32 wire (Q4_RS_W=32), else off.
+fn povlMode(g: *Gen4, rows: usize) Povl {
+    if (povl == .off or g.xl[0] == null or rows % 256 != 0 or rs_w != 32) return .off;
+    if (povl == .slab) dv.ran("povl_slab") else dv.ran("povl_ce");
+    return povl;
+}
+
+fn ev3(a: []ze.H, i: usize, r: usize, q: usize) ze.H {
+    return a[(i * R + r) * R + q];
+}
+
+/// Card r's piece of round i (`bytes` at src) into dst on card q by r's copy engine: the copy, a read-back of the
+/// last word it wrote (the push kernels' fence: the read does not pass the posted writes), then pxev[i][r][q].
+fn cePiece(g: *Gen4, r: usize, q: usize, i: usize, dst: *anyopaque, src: *anyopaque, bytes: usize, kind: u8) !void {
+    const d = g.dev(r);
+    const l = g.xl[r];
+    try ze.check(d.g.api.zeCommandListAppendMemoryCopy(l, dst, src, bytes, try dv.kprofCopy(d, kind, q), 0, null));
+    try ze.check(d.g.api.zeCommandListAppendMemoryCopy(l, dv.off(g.psink[r].?, q * 4), dv.off(dst, bytes - 4), 4, null, 0, null));
+    try ze.check(d.g.api.zeCommandListAppendSignalEvent(l, ev3(g.pxev, i, r, q)));
+}
+
+fn ceWait(g: *Gen4, l: ze.H, e: ze.H) !void {
+    var w = [1]ze.H{e};
+    try ze.check(g.dev(0).g.api.zeCommandListAppendWaitOnEvents(l, 1, &w));
+}
+
+/// Card r's compute list waits for the three peers' pieces of round i.
+fn ceWaitAll(g: *Gen4, r: usize, i: usize) !void {
+    var w: [3]ze.H = undefined;
+    var k: usize = 0;
+    for (0..R) |q| if (q != r) {
+        w[k] = ev3(g.pxev, i, q, r);
+        k += 1;
+    };
+    try ze.check(g.dev(r).g.api.zeCommandListAppendWaitOnEvents(g.dev(r).list, 3, &w));
+}
+
+/// agRows on the copy engines: card r's quarter of `planes` to r + 1, r + 2, r + 3 in turn (at each step every card
+/// receives from one peer: no incast), into the same place ag_push3_u4 writes. Without slabs every card then waits
+/// for its three quarters; with them the consumer's slabs wait each as they need it (agSlabs). The round's index.
+fn agCe(g: *Gen4, rows: usize, planes: [R]*anyopaque, rowbytes: usize, slabbed: bool) !usize {
+    const i = g.xr;
+    if (i + 1 > NEX) return error.TooManyExchanges;
+    g.xr += 1;
+    g.pused[i] = true;
+    const qb = rows / 4 * rowbytes;
+    for (0..R) |r| {
+        const d = g.dev(r);
+        try ze.check(d.g.api.zeCommandListAppendSignalEvent(d.list, ev3(g.plev, i, r, r)));
+        try ceWait(g, g.xl[r], ev3(g.plev, i, r, r));
+        for (1..R) |j| {
+            const q = (r + j) % R;
+            try cePiece(g, r, q, i, dv.off(planes[q], r * qb), dv.off(planes[r], r * qb), qb, 'A');
+        }
+    }
+    if (!slabbed) for (0..R) |r| try ceWaitAll(g, r, i);
+    return i;
+}
+
+/// exchangeRs on the copy engines: quarter q of card r's send plane into its slot on card q (peers r + 1 .. r + 3
+/// in turn), each copy after its quarter was produced (rsSlabs' events; without slabs the whole plane, signalled
+/// here), then every card waits for its three and sums them as exchangeRs does (rsSum: the same slots, the same order).
+fn rsCe(g: *Gen4, rows: usize, out: [R]*anyopaque, slabbed: bool) !void {
+    const i = g.xr;
+    if (i + 1 > NEX) return error.TooManyExchanges;
+    if (g.ovl) |o| if (o.rs != i) return error.PovlRound;
+    g.xr += 1;
+    g.pused[i] = true;
+    const b = i & 1;
+    const nq = rows * D / 4;
+    for (0..R) |r| {
+        const d = g.dev(r);
+        if (!slabbed) {
+            try ze.check(d.g.api.zeCommandListAppendSignalEvent(d.list, ev3(g.plev, i, r, r)));
+            try ceWait(g, g.xl[r], ev3(g.plev, i, r, r));
+        }
+        for (1..R) |j| {
+            const q = (r + j) % R;
+            if (slabbed) try ceWait(g, g.xl[r], ev3(g.plev, i, r, q));
+            try cePiece(g, r, q, i, dv.off(g.cd[q].slot[b][r], q * nq * 4), dv.off(g.cd[r].slot[b][r], q * nq * 4), nq * 4, 'R');
+        }
+    }
+    for (0..R) |r| {
+        try ceWaitAll(g, r, i);
+        try rsSum(g, r, b, nq, out[r]);
+    }
+}
+
+/// Card r's consumer slabs of an all-gathered plane: its own quarter first (there already), then r - 1's, r - 2's and
+/// r - 3's as they land (agCe's order); s.run(row0, rows, first) launches one quarter's slab.
+fn agSlabs(g: *Gen4, r: usize, s: anytype) !void {
+    const o = g.ovl.?;
+    for (0..R) |j| {
+        const q = (r + R - j) % R;
+        if (j > 0) try ceWait(g, g.dev(r).list, ev3(g.pxev, o.ag, q, r));
+        try s.run(q * o.rq, o.rq, j == 0);
+    }
+}
+
+/// Card r's producer slabs of its reduce-scatter send plane: r + 1's, r + 2's and r + 3's quarters first (rsCe's
+/// order), each one's event for the copy engine as it finishes, then its own.
+fn rsSlabs(g: *Gen4, r: usize, s: anytype) !void {
+    const o = g.ovl.?;
+    for (1..R + 1) |j| {
+        const q = (r + j) % R;
+        try s.run(q * o.rq, o.rq, j == 1);
+        if (j < R) try ze.check(g.dev(r).g.api.zeCommandListAppendSignalEvent(g.dev(r).list, ev3(g.plev, o.rs, r, q)));
+    }
+}
+
+/// A producer that ran whole under .slab: its three quarters at once.
+fn rsWhole(g: *Gen4, r: usize) !void {
+    const o = g.ovl.?;
+    for (1..R) |j| try ze.check(g.dev(r).g.api.zeCommandListAppendSignalEvent(g.dev(r).list, ev3(g.plev, o.rs, r, (r + j) % R)));
+}
+
+fn outBytes(out_mode: i32) usize {
+    return if (out_mode == 1 or out_mode == 2) 2 else 4;
+}
+
+/// gemmMx over rows [r0, r0 + nr) of a `rows`-row prompt GEMM by the whole GEMM's path (dv.row_slab), X rows of k
+/// 2-byte values, Y rows of yld outputs; `first` unpacks the MXFP8 plane (mx_predec) for the later slabs.
+const MxSlabs = struct {
+    d: *dv.Dev,
+    x: *anyopaque,
+    w: dv.MxW,
+    y: *anyopaque,
+    rows: usize,
+    n: usize,
+    k: usize,
+    om: i32,
+    yld: usize,
+    f16: bool,
+    fn run(s: MxSlabs, r0: usize, nr: usize, first: bool) !void {
+        dv.row_slab = .{ .rows = s.rows, .unpack = first };
+        defer dv.row_slab = null;
+        try dv.gemmMx(s.d, dv.off(s.x, r0 * s.k * 2), s.w, dv.off(s.y, r0 * s.yld * outBytes(s.om)), nr, s.n, s.k, s.om, s.yld, s.f16);
+    }
+};
+
 fn mixedPlanes(g: *Gen4) [R]*anyopaque {
     var o: [R]*anyopaque = undefined;
     for (0..R) |r| o[r] = g.cd[r].a.mixed;
@@ -1574,8 +1751,25 @@ fn exchange(g: *Gen4, rows: usize, round_bf: bool, out_: ?[R]*anyopaque) !void {
 fn endForward(g: *Gen4) !void {
     for (0..R) |r| try g.dev(r).sync();
     for (g.evs[0 .. g.xr * R]) |e| try ze.check(g.dev(0).g.api.zeEventHostReset(e));
+    if (g.xl[0] != null) {
+        // Q4_POVL: the copy engines drained too, the used rounds' events back (their cost printed once)
+        const t0 = l1.nowNs();
+        var nr: usize = 0;
+        for (0..R) |r| try ze.check(g.dev(r).g.api.zeCommandListHostSynchronize(g.xl[r], std.math.maxInt(u64)));
+        for (0..NEX) |i| if (g.pused[i]) {
+            for (g.pxev[i * R * R ..][0 .. R * R]) |e| try ze.check(g.dev(0).g.api.zeEventHostReset(e));
+            for (g.plev[i * R * R ..][0 .. R * R]) |e| try ze.check(g.dev(0).g.api.zeEventHostReset(e));
+            g.pused[i] = false;
+            nr += 2 * R * R;
+        };
+        if (nr > 0 and !povl_said) {
+            povl_said = true;
+            std.debug.print("tp4 povl: {d} event resets after the forward, {d:.0} us\n", .{ nr, @as(f64, @floatFromInt(l1.nowNs() - t0)) / 1e3 });
+        }
+    }
     g.xr = 0;
 }
+var povl_said = false;
 
 // ---------------------------------------------------------------- the mixers and the MoE, one card
 
@@ -1602,7 +1796,12 @@ fn gdnCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
     a.p = cd.pout;
     a.s0 = (cd.s0[li] orelse return error.NotLoaded);
     a.cin = (cd.cin[li] orelse return error.NotLoaded);
-    try dv.gemmMx(d, mi.x, (L.wq orelse return error.NotLoaded), cd.pout, rows, GDN_W_L, D, 2, GDN_IN_L, mi.f16);
+    const win = MxSlabs{ .d = d, .x = mi.x, .w = (L.wq orelse return error.NotLoaded), .y = cd.pout, .rows = rows, .n = GDN_W_L, .k = D, .om = 2, .yld = GDN_IN_L, .f16 = mi.f16 };
+    if (g.ovl != null) {
+        // Q4_POVL=1: the in-projection a quarter at a time as mixed's quarters land
+        dv.ran("povl_gdn_in");
+        try agSlabs(g, r, win);
+    } else try dv.gemmMx(d, win.x, win.w, win.y, rows, win.n, win.k, win.om, win.yld, win.f16);
     if (gdn_rows and rows % CK == 0 and rows >= CK) {
         // a prompt chunk: gdn_pre_rows (8 rows a sub-group, the conv window in registers), gdn_pre's bits
         dv.ran("gdn_pre_rows");
@@ -1652,7 +1851,12 @@ fn gdnCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
         @as(?*anyopaque, null), @as(?*anyopaque, null), @as(i32, 0),
     });
     // the partial: f32, unrounded; the exchange rounds the four-card sum once
-    try dv.gemmMx(d, a.h, (L.wout orelse return error.NotLoaded), sendBuf(g, r), rows, D, VD_L, 0, D, true);
+    const wo = MxSlabs{ .d = d, .x = a.h, .w = (L.wout orelse return error.NotLoaded), .y = sendBuf(g, r), .rows = rows, .n = D, .k = VD_L, .om = 0, .yld = D, .f16 = true };
+    if (g.ovl != null) {
+        // Q4_POVL=1: the peers' quarters first, each one's copy under the next quarter
+        dv.ran("povl_gdn_out");
+        try rsSlabs(g, r, wo);
+    } else try dv.gemmMx(d, wo.x, wo.w, wo.y, rows, wo.n, wo.k, wo.om, wo.yld, wo.f16);
     try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, a.cin, a.cout, 3 * NCONV_L * 2, null, 0, null));
 }
 
@@ -1661,15 +1865,23 @@ fn attnCard(g: *Gen4, r: usize, li: usize, rows: usize, pos0: usize) !void {
     const cd = &g.cd[r];
     const L = &g.layers[li][r];
     const mi = mixedIn(g, r, rows);
+    const fused_qkv = std.c.getenv("Q4_QKV_SPLIT") == null and rows <= 8;
+    if (g.ovl != null) {
+        // Q4_POVL=1: q|gate (the widest of the GEMMs on mixed) first, a quarter at a time as mixed's quarters land; its
+        // own buffer, read after the indexer as before
+        if (fused_qkv) return error.PovlRows;
+        dv.ran("povl_attn_in");
+        try agSlabs(g, r, MxSlabs{ .d = d, .x = mi.x, .w = (L.aq orelse return error.NotLoaded), .y = cd.aa.p, .rows = rows, .n = AQW_L, .k = D, .om = 2, .yld = ATT_IN_L, .f16 = mi.f16 });
+    }
     // the indexer, replicated: the same selections on every card
     const q = &cd.qsa;
     try dv.gemmMx(d, mi.x, (L.iqk orelse return error.NotLoaded), q.ip, rows, 640, D, 1, 640, mi.f16);
     const sparse = try q.runAfterProj(d, li, (L.gq orelse return error.NotLoaded), (L.gk orelse return error.NotLoaded), cd.aa.invf, rows, pos0, if (g.hostpos) null else cd.aa.pos, if (g.hostpos) null else cd.mt[li], if (g.boff_live) cd.boff else null);
     // q|gate, k, v in one launch (the same row layout; every one-row GEMV variant keeps a column's sum)
-    if (std.c.getenv("Q4_QKV_SPLIT") == null and rows <= 8) {
+    if (fused_qkv) {
         try dv.gemmMx(d, mi.x, L.aqkv orelse return error.NotLoaded, cd.aa.p, rows, ATT_IN_L, D, 2, ATT_IN_L, mi.f16);
     } else {
-        try dv.gemmMx(d, mi.x, (L.aq orelse return error.NotLoaded), cd.aa.p, rows, AQW_L, D, 2, ATT_IN_L, mi.f16);
+        if (g.ovl == null) try dv.gemmMx(d, mi.x, (L.aq orelse return error.NotLoaded), cd.aa.p, rows, AQW_L, D, 2, ATT_IN_L, mi.f16);
         try dv.gemmMx(d, mi.x, (L.ak orelse return error.NotLoaded), dv.off(cd.aa.p, AQW_L * 2), rows, 256, D, 2, ATT_IN_L, mi.f16);
         try dv.gemmMx(d, mi.x, (L.av orelse return error.NotLoaded), dv.off(cd.aa.p, (AQW_L + 256) * 2), rows, 256, D, 2, ATT_IN_L, mi.f16);
     }
@@ -1693,7 +1905,12 @@ fn attnCard(g: *Gen4, r: usize, li: usize, rows: usize, pos0: usize) !void {
         try pfCheck(d, a, q, mtl, li, rows, pos0, ns, sparse);
     } else try attnSlicesRun(d, a, q, mtl, rows, ns, sparse, pf);
     try dv.attnGate(d, a, rows);
-    try dv.gemmMx(d, a.h, (L.awo orelse return error.NotLoaded), sendBuf(g, r), rows, D, OD_L, 0, D, true);
+    const wo = MxSlabs{ .d = d, .x = a.h, .w = (L.awo orelse return error.NotLoaded), .y = sendBuf(g, r), .rows = rows, .n = D, .k = OD_L, .om = 0, .yld = D, .f16 = true };
+    if (g.ovl != null) {
+        // Q4_POVL=1: the peers' quarters first, each one's copy under the next quarter
+        dv.ran("povl_attn_out");
+        try rsSlabs(g, r, wo);
+    } else try dv.gemmMx(d, wo.x, wo.w, wo.y, rows, wo.n, wo.k, wo.om, wo.yld, wo.f16);
 }
 
 /// Q4_GDN_ROWS=1 (gdn_pre_rows): a prompt chunk's gdn_pre as gdn_pre_rows (glue.cl, the 27B runner's long-prompt form):
@@ -1912,9 +2129,18 @@ fn moeCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
     const plane = rows * TOPK;
     const maxitems: u32 = @intCast(@min(plane, NLOC512));
     const n32: u32 = @intCast(rows * HID);
-    // the router, replicated: the same picks and weights on every card
-    if (!dv.hcWritesX16(rows)) try d.launch(cd.kcvt, .{ .x = (n32 + 127) / 128 }, .{ cd.a.mixed, tp.x16[r], n32 });
-    try dv.gemmF16(d, tp.x16[r], L.gate, cd.logits, rows, NEP, HID, 0, NEP);
+    // Q4_POVL=1: the row-wise front (the fp16 copy, the router, the shared expert's gate|up and activation) a quarter
+    // at a time as mixed's quarters land; the shared expert's own buffers, read where they were
+    const sh_early = g.ovl != null and L.shgu != null and std.c.getenv("Q4_SH_SPLIT") == null;
+    if (g.ovl != null) {
+        if (dv.hcWritesX16(rows) or mi.f16) return error.PovlRows;
+        dv.ran("povl_moe_in");
+        try agSlabs(g, r, MoeFront{ .g = g, .r = r, .L = L, .rows = rows, .sh = sh_early });
+    } else {
+        // the router, replicated: the same picks and weights on every card
+        if (!dv.hcWritesX16(rows)) try d.launch(cd.kcvt, .{ .x = (n32 + 127) / 128 }, .{ cd.a.mixed, tp.x16[r], n32 });
+        try dv.gemmF16(d, tp.x16[r], L.gate, cd.logits, rows, NEP, HID, 0, NEP);
+    }
     if (rows == 1 and !g.unfused_moe) {
         // one decode row: top-k and this rank's plan in one kernel (the same picks, weights and slots)
         try d.launch(cd.kplan1, .{ .x = 1 }, .{
@@ -2034,7 +2260,7 @@ fn moeCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
     const part = sendBuf(g, r);
     // the shared expert's slice: 160 gate/up rows, the matching 160 columns of down
     const ns: u32 = @intCast(rows * SH_L);
-    if (L.shgu != null and std.c.getenv("Q4_SH_SPLIT") == null) {
+    if (sh_early) {} else if (L.shgu != null and std.c.getenv("Q4_SH_SPLIT") == null) {
         // gate and up as one stacked GEMM (each column's sum as alone), the activation from the two halves
         try dv.gemmMx(d, mi.x, L.shgu.?, cd.shgu_buf, rows, 2 * SH_L, HID, 0, 2 * SH_L, mi.f16);
         try d.launch(cd.kswigu, .{ .x = (ns + 255) / 256 }, .{ cd.shgu_buf, cd.shact, @as(i32, SH_L), @as(i32, @intCast(ns)) });
@@ -2053,13 +2279,66 @@ fn moeCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
     } else if (cd.kpfold4 != null and ek == cd.kgemm32) {
         // prompt chunks: 4 columns a work-item, each column's chain as fn_moe_partial_fold's
         dv.ran("pfold4");
-        try d.launch(cd.kpfold4, .{ .x = @intCast(rows), .y = HID / 512 }, .{
-            tp.ey[r], dr.rs[r], dr.rw[r], part, @as(u32, HID), @as(u32, TOPK), cd.shp, cd.wts, @as(u32, SLOTS),
-        });
+        const f = Fold4{ .d = d, .k = cd.kpfold4, .ey = tp.ey[r], .rs = dr.rs[r], .rw = dr.rw[r], .part = part, .sh = cd.shp, .wts = cd.wts };
+        if (g.ovl != null) {
+            // Q4_POVL=1: the peers' quarters first, each one's copy under the next quarter
+            dv.ran("povl_moe_out");
+            return rsSlabs(g, r, f);
+        }
+        try f.run(0, rows, true);
     } else try d.launch(cd.kpfold, .{ .x = @intCast(rows), .y = HID / 128 }, .{
         tp.ey[r], dr.rs[r], dr.rw[r], part, @as(u32, HID), @as(u32, TOPK), cd.shp, cd.wts, @as(u32, SLOTS),
     });
+    if (g.ovl != null) try rsWhole(g, r);
 }
+
+/// moeCard's row-wise front over rows [r0, r0 + nr) (Q4_POVL=1): mixed's fp16 copy, the router logits, and with `sh`
+/// the shared expert's stacked gate|up GEMM (its plane unpacked by the first slab; the router's 16-bit weights
+/// unpack nothing in between) and its activation; each launch the whole front's over a row range.
+const MoeFront = struct {
+    g: *Gen4,
+    r: usize,
+    L: *const TLayer,
+    rows: usize,
+    sh: bool,
+    fn run(s: MoeFront, r0: usize, nr: usize, first: bool) !void {
+        const d = s.g.dev(s.r);
+        const cd = &s.g.cd[s.r];
+        const x16 = s.g.tp.x16[s.r];
+        const n32: u32 = @intCast(nr * HID);
+        try d.launch(cd.kcvt, .{ .x = (n32 + 127) / 128 }, .{ dv.off(cd.a.mixed, r0 * HID * 2), dv.off(x16, r0 * HID * 2), n32 });
+        {
+            dv.row_slab = .{ .rows = s.rows, .unpack = first };
+            defer dv.row_slab = null;
+            try dv.gemmF16(d, dv.off(x16, r0 * HID * 2), s.L.gate, dv.off(cd.logits, r0 * NEP * 4), nr, NEP, HID, 0, NEP);
+        }
+        if (!s.sh) return;
+        const gu = MxSlabs{ .d = d, .x = cd.a.mixed, .w = s.L.shgu.?, .y = cd.shgu_buf, .rows = s.rows, .n = 2 * SH_L, .k = HID, .om = 0, .yld = 2 * SH_L, .f16 = false };
+        try gu.run(r0, nr, first);
+        const ns: u32 = @intCast(nr * SH_L);
+        try d.launch(cd.kswigu, .{ .x = (ns + 255) / 256 }, .{ dv.off(cd.shgu_buf, r0 * 2 * SH_L * 4), dv.off(cd.shact, r0 * SH_L * 2), @as(i32, SH_L), @as(i32, @intCast(ns)) });
+    }
+};
+
+/// fn_moe_partial_fold4 over rows [r0, r0 + nr): each row's slots, weights, shared row and partial row offset
+/// (ey is addressed through rs): the whole launch's work-groups for those rows.
+const Fold4 = struct {
+    d: *dv.Dev,
+    k: ze.H,
+    ey: *anyopaque,
+    rs: *anyopaque,
+    rw: *anyopaque,
+    part: *anyopaque,
+    sh: *anyopaque,
+    wts: *anyopaque,
+    fn run(f: Fold4, r0: usize, nr: usize, first: bool) !void {
+        _ = first;
+        try f.d.launch(f.k, .{ .x = @intCast(nr), .y = HID / 512 }, .{
+            f.ey, dv.off(f.rs, r0 * TOPK * 4), dv.off(f.rw, r0 * TOPK * 4), dv.off(f.part, r0 * HID * 4), @as(u32, HID), @as(u32, TOPK),
+            dv.off(f.sh, r0 * HID * 4), dv.off(f.wts, r0 * SLOTS * 4), @as(u32, SLOTS),
+        });
+    }
+};
 
 // ---------------------------------------------------------------- the forward
 
@@ -2352,25 +2631,29 @@ fn seqShard(g: *Gen4, rows: usize, pos0: usize, want: usize) !void {
     const rq = rows / 4;
     var views: [R]dv.HcA = undefined;
     for (0..R) |r| views[r] = dv.hcRows(g.cd[r].a, r * rq);
+    // Q4_POVL: mixed's all-gathers and the reduce-scatters on the copy engines, with .slab the mixer's and the MoE's
+    // GEMMs next to them a quarter at a time (g.ovl); the h all-gathers keep agRows
+    const ov = povlMode(g, rows);
+    defer g.ovl = null;
     for (0..NLY) |li| {
         if (li == 1) if (g.ple) |p| {
             try agRows(g, rows, hPlanes(g), WIDE * 2);
             try pleLayer1B(g, p, rows, null);
         };
         for (0..R) |r| try dv.hcReadout(g.dev(r), views[r], g.layers[li][r].dA, rq, true);
-        try agRows(g, rows, mixedPlanes(g), D * 2);
+        try agMixed(g, rows, ov);
         for (0..R) |r| {
             if (l1.isAttnLayer(li)) try attnCard(g, r, li, rows, pos0) else try gdnCard(g, r, li, rows);
         }
-        try exchangeRs(g, rows, allCards(g));
+        try rsBranch(g, rows, ov);
         for (0..R) |r| {
             const d = g.dev(r);
             try dv.hcWriteback(d, views[r], g.layers[li][r].dM, rq);
             try dv.hcReadoutX(d, views[r], g.layers[li][r].dM, rq, true, g.tp.x16[r]);
         }
-        try agRows(g, rows, mixedPlanes(g), D * 2);
+        try agMixed(g, rows, ov);
         for (0..R) |r| try moeCard(g, r, li, rows);
-        try exchangeRs(g, rows, allCards(g));
+        try rsBranch(g, rows, ov);
         for (0..R) |r| {
             const nx = if (li + 1 < NLY) g.layers[li + 1][r].dA else g.mixW[r];
             try dv.hcWriteback(g.dev(r), views[r], nx, rq);
@@ -2383,6 +2666,20 @@ fn seqShard(g: *Gen4, rows: usize, pos0: usize, want: usize) !void {
         const d = g.dev(r);
         if (want > 0) try dv.gemmBf16(d, dv.off(g.cd[r].a.mixed, (rows - want) * D * 2), g.vs.lm[r], g.cd[r].logq, want, VOCAB_PER, D, 0, VOCAB_PER);
     }
+}
+
+/// seqShard's all-gather of mixed: agRows, or under Q4_POVL agCe (with .slab the consumers' slabs wait, g.ovl).
+fn agMixed(g: *Gen4, rows: usize, ov: Povl) !void {
+    if (ov == .off) return agRows(g, rows, mixedPlanes(g), D * 2);
+    const i = try agCe(g, rows, mixedPlanes(g), D * 2, ov == .slab);
+    if (ov == .slab) g.ovl = .{ .ag = i, .rs = g.xr, .rq = rows / 4 };
+}
+
+/// seqShard's reduce-scatter into the branch planes: exchangeRs, or under Q4_POVL rsCe.
+fn rsBranch(g: *Gen4, rows: usize, ov: Povl) !void {
+    if (ov == .off) return exchangeRs(g, rows, allCards(g));
+    try rsCe(g, rows, allCards(g), ov == .slab);
+    g.ovl = null;
 }
 
 /// Q4_TP_REPLAY=n (probe): one decode step at pos recorded into a regular list a card, then replayed n
