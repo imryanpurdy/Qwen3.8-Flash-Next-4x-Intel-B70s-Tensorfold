@@ -300,6 +300,10 @@ pub const Gen4 = struct {
         // prompt chunks' indexer scores on the XMX (qsa_scores_x2) by default: the 64K 1,024-step gate SHIP (Nov 24),
         // 64K prefill 1,756 -> 2,588 tok/s; Q4_QSA_X=0 the scalar scores
         l1.qsa_x = if (std.c.getenv("Q4_QSA_X")) |v| (std.fmt.parseInt(u8, std.mem.span(v), 10) catch 0) else if (dv.xmx_on) 2 else 0;
+        // prompt chunks' attention slices on the XMX (attn_pf): off by default, a different summation order (CPU-gated);
+        // Q4_PF_ATTN=3 / 2 / 1: P in that many bf16 pieces (3 is P exactly). Q4_PF_ATTN_CHECK=pos: both paths compared
+        pf_attn = if (std.c.getenv("Q4_PF_ATTN")) |v| @min(3, std.fmt.parseInt(u8, std.mem.span(v), 10) catch 0) else 0;
+        pf_check = if (std.c.getenv("Q4_PF_ATTN_CHECK")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch null else null;
         dv.mxr_wide = if (std.c.getenv("Q4_MXR_WIDE") != null) 1 else 0;
         dv.mx_dpas = if (std.c.getenv("Q4_MX_DPAS")) |v| std.fmt.parseInt(u8, std.mem.span(v), 10) catch 1 else 0;
         if (std.c.getenv("Q4_GEN_HDUMP")) |e| g.hdump = std.mem.span(e);
@@ -1453,17 +1457,46 @@ fn attnCard(g: *Gen4, r: usize, li: usize, rows: usize, pos0: usize) !void {
         @as(?*anyopaque, null), (cd.mt[li] orelse return error.NotLoaded), a.pos, @as(i32, 0), @as(i32, 0),
     });
     const ns = attnSlices(q);
+    const mtl = cd.mt[li] orelse return error.NotLoaded;
+    // a prompt chunk (more than T rows: never a decode step, a verify window or a recorded graph) on the XMX
+    const pf = pf_attn > 0 and rows > T and d.k.attn_pf != null;
+    if (pf and r == 0 and pf_check != null and pf_check.? == pos0) {
+        try pfCheck(d, a, q, mtl, li, rows, pos0, ns, sparse);
+    } else try attnSlicesRun(d, a, q, mtl, rows, ns, sparse, pf);
+    try dv.attnGate(d, a, rows);
+    try dv.gemmMx(d, a.h, (L.awo orelse return error.NotLoaded), sendBuf(g, r), rows, D, OD_L, 0, D, true);
+}
+
+/// Q4_PF_ATTN=n (0, off, the default): a prompt chunk's attention slices through attn_pf (decode.cl) instead of
+/// attn_decode, P in n bf16 pieces (3: P exactly, 2: ~16 bits, 1: bf16). The same slices, PM / PL / PO and merge;
+/// each key's K/V read once a row instead of once a query part, DPAS for S and P V. A different summation order
+/// than attn_decode's key-serial chain, so it is gated on the CPU reference, not on bits.
+pub var pf_attn: u8 = 0;
+/// Q4_PF_ATTN_CHECK=pos (with Q4_PF_ATTN): card 0 runs the prompt chunk that starts at row `pos` through both
+/// paths, every attention layer, and prints how far attn_pf's merged output is from attn_decode's (a debug run:
+/// it drains card 0 mid-forward; not with Q4_KPROF*).
+pub var pf_check: ?usize = null;
+
+/// A chunk's attention, T rows a pass: the slices (attn_decode, or attn_pf when `pf`), then attn_merge.
+fn attnSlicesRun(d: *dv.Dev, a: dv.AttnA, q: *const l1.Qsa, mtl: *anyopaque, rows: usize, ns: usize, sparse: bool, pf: bool) !void {
+    if (pf) dv.ran("pf_attn");
     var r0: usize = 0;
     while (r0 < rows) : (r0 += T) {
         const n = @min(T, rows - r0);
         const qo = dv.off(a.q, r0 * AQ_L * 256 * 2);
         const yo = dv.off(a.y, r0 * AQ_L * 256 * 2);
         const po = dv.off(a.pos, r0 * 4);
-        const mt = dv.off((cd.mt[li] orelse return error.NotLoaded), r0 * 8 * 8);
+        const mt = dv.off(mtl, r0 * 8 * 8);
         const ids: ?*anyopaque = if (sparse) dv.off(q.ids, r0 * l1.QSA_IDW * 4) else null;
         const nkr: ?*anyopaque = if (sparse) dv.off(q.nkr, r0 * 4) else null;
         const spr: ?*anyopaque = if (sparse) dv.off(q.spr, r0 * 4) else null;
-        try d.launch(d.k.attn_decode, .{ .x = @intCast(ns), .y = ATT_QPARTS, .z = @intCast(n) }, .{
+        if (pf) {
+            // one work-group of 2 sub-groups a (slice, K/V head, row): all 6 heads, half the dims each
+            try d.launch(d.k.attn_pf, .{ .x = @intCast(ns), .y = 1, .z = @intCast(n) }, .{
+                qo, a.pm, a.pl, a.po, @as(i32, @intCast(ns)), @as(f32, 1.0 / 16.0),
+                mt, po, ids, nkr, spr, @as(i32, pf_attn),
+            });
+        } else try d.launch(d.k.attn_decode, .{ .x = @intCast(ns), .y = ATT_QPARTS, .z = @intCast(n) }, .{
             qo, a.kc, a.vc, a.pm, a.pl, a.po, @as(i32, 0), @as(i32, @intCast(ns)), @as(f32, 1.0 / 16.0),
             @as(?*anyopaque, null), mt, po, @as(i32, 0), ids, nkr, spr,
         });
@@ -1472,8 +1505,49 @@ fn attnCard(g: *Gen4, r: usize, li: usize, rows: usize, pos0: usize) !void {
             @as(?*anyopaque, null), po, ids, nkr, spr,
         });
     }
-    try dv.attnGate(d, a, rows);
-    try dv.gemmMx(d, a.h, (L.awo orelse return error.NotLoaded), sendBuf(g, r), rows, D, OD_L, 0, D, true);
+}
+
+/// Q4_PF_ATTN_CHECK: the chunk's attention through attn_decode, then through attn_pf (whose output stays), and
+/// the merged bf16 outputs compared: values that differ, max |d| and its row, relative L2, cosine, non-finite.
+fn pfCheck(d: *dv.Dev, a: dv.AttnA, q: *const l1.Qsa, mtl: *anyopaque, li: usize, rows: usize, pos0: usize, ns: usize, sparse: bool) !void {
+    const n = rows * AQ_L * 256;
+    const ref = try gpa.alloc(u16, n);
+    defer gpa.free(ref);
+    const got = try gpa.alloc(u16, n);
+    defer gpa.free(got);
+    try attnSlicesRun(d, a, q, mtl, rows, ns, sparse, false);
+    try d.read(a.y, std.mem.sliceAsBytes(ref));
+    try attnSlicesRun(d, a, q, mtl, rows, ns, sparse, true);
+    try d.read(a.y, std.mem.sliceAsBytes(got));
+    var ndiff: usize = 0;
+    var nonfin: usize = 0;
+    var dmax: f64 = 0;
+    var dmax_row: usize = 0;
+    var se: f64 = 0;
+    var sr: f64 = 0;
+    var sg: f64 = 0;
+    var dot: f64 = 0;
+    for (ref, got, 0..) |rb, gb, i| {
+        const x: f64 = @as(f32, @bitCast(@as(u32, rb) << 16));
+        const y: f64 = @as(f32, @bitCast(@as(u32, gb) << 16));
+        if (!std.math.isFinite(y)) {
+            nonfin += 1;
+            continue;
+        }
+        if (rb != gb) ndiff += 1;
+        const e = @abs(y - x);
+        if (e > dmax) {
+            dmax = e;
+            dmax_row = i / (AQ_L * 256);
+        }
+        se += e * e;
+        sr += x * x;
+        sg += y * y;
+        dot += x * y;
+    }
+    std.debug.print("pf_attn check: layer {d}, {d} rows at {d}, sparse {}: {d} of {d} values differ, max |d| {e:.3} (row {d}), rel L2 {e:.3}, cos {d:.8}, non-finite {d}\n", .{
+        li, rows, pos0, sparse, ndiff, n, dmax, pos0 + dmax_row, @sqrt(se / @max(sr, 1e-30)), dot / @max(@sqrt(sr * sg), 1e-30), nonfin,
+    });
 }
 
 fn moeCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
