@@ -7,6 +7,7 @@ const xq = @import("xpu_flash");
 const snap_host = @import("xpu_qwen27").snap_host; // the host tier's bookkeeping, shared with the 27B
 const be = lanes.backend;
 const spec = @import("xpu_flash_spec.zig");
+const timing = @import("xpu_flash_timing.zig");
 const Drafter = xq.drafter.Drafter;
 const Allocator = std.mem.Allocator;
 
@@ -47,6 +48,23 @@ fn batchRows(slots: u32) u32 {
     const n = std.fmt.parseInt(u32, std.mem.span(v), 10) catch return dflt;
     return @max(1, @min(n, xq.MAX_ROWS));
 }
+
+/// TF_FLASH_PICK_THREADS's pool and a verify's draws (preDraw): each row's result where the loop reads it.
+const Picker = struct {
+    const MAX = 16;
+    threaded: std.Io.Threaded,
+    list: [xq.MAX_ROWS]Item = undefined,
+    have: [xq.MAX_ROWS]bool = @splat(false),
+    got: [xq.MAX_ROWS]anyerror!u32 = undefined,
+    const Item = struct { row: u32, position: u64, sp: api.Sampling };
+
+    fn run(p: *Picker, b: *Lanes, items: []const Item) void {
+        for (items) |it| {
+            p.got[it.row] = if (b.runner.rowLogits(it.row)) |logits| b.pick(b.pick_ctx_mt.?, logits, it.position, it.sp) else |e| e;
+            p.have[it.row] = true;
+        }
+    }
+};
 
 pub const Lanes = struct {
     gpa: Allocator,
@@ -109,6 +127,15 @@ pub const Lanes = struct {
     spill_budget: u64 = 40 << 30,
     /// Prompts in steps between decode rounds (prefillStepFn); TF_FLASH_STEPS=0: whole prompts, as before.
     steps: bool = true,
+    /// TF_FLASH_TIMING=2: the round breakdown's clock (xpu_flash_timing.zig); null: no laps.
+    clock: ?*timing.Clock = null,
+    /// TF_FLASH_LOGIT_ROWS=1: a verify copies only the logits rows a host draw reads (sampled or structured windows).
+    logit_sel: bool = false,
+    /// TF_FLASH_PICK_THREADS=n (2..16): a verify's host draws on n threads (`pick` with `pick_ctx_mt`, a thread-safe
+    /// allocator's); 0: in row order on the engine thread, as before.
+    pick_threads: u32 = 0,
+    pick_ctx_mt: ?*anyopaque = null,
+    picker: ?*Picker = null,
 
     pub const max_slots = xq.MAX_SLOTS;
     pub const tap_row = TAP_ROW;
@@ -198,6 +225,32 @@ pub const Lanes = struct {
         try r.reset();
     }
 
+    /// The env switches above, read once before the lane host starts (all off by default).
+    pub fn initOptions(b: *Lanes) !void {
+        if (std.c.getenv("TF_FLASH_TIMING")) |v| {
+            const level = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 1;
+            if (level >= 2) {
+                const c = try b.gpa.create(timing.Clock);
+                c.init(level >= 3);
+                b.clock = c;
+                std.log.info("flash: TF_FLASH_TIMING={d}: the round breakdown every 256 rounds{s}", .{ level, if (level >= 3) " (the cards drained after draft and keep)" else "" });
+            }
+        }
+        if (std.c.getenv("TF_FLASH_LOGIT_ROWS")) |v| b.logit_sel = !std.mem.eql(u8, std.mem.span(v), "0");
+        if (std.c.getenv("TF_FLASH_PICK_THREADS")) |v| {
+            const n = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0;
+            b.pick_threads = if (n >= 2 and b.pick_ctx_mt != null) @min(n, Picker.MAX) else 0;
+        }
+        if (b.logit_sel or b.pick_threads > 0) std.log.info("flash: logits rows only as read {}, host draws on {d} threads", .{ b.logit_sel, b.pick_threads });
+    }
+
+    fn lapIn(b: *Lanes, l: lanes.laps.Lap) lanes.laps.Lap {
+        return if (b.clock) |c| c.enter(l) else .other;
+    }
+    fn lapOut(b: *Lanes, p: lanes.laps.Lap) void {
+        if (b.clock) |c| c.leave(p);
+    }
+
     /// Every forward's taps reach the drafter context of the slot it ran (with a drafter attached).
     pub fn initDrafts(b: *Lanes) void {
         b.runner.on_taps = .{ .ctx = b, .f = onTaps };
@@ -252,6 +305,13 @@ pub const Lanes = struct {
         if (b.count == 0) return;
         const n = b.count;
         b.count = 0;
+        const lap = b.lapIn(.keep);
+        defer b.lapOut(lap);
+        if (b.clock) |c| {
+            var t: u64 = 0;
+            for (b.widths[0..n]) |w| t += w;
+            c.kept(t);
+        }
         const all = comptime blk: {
             var a: [xq.MAX_ROWS]u32 = undefined;
             for (&a, 0..) |*x, i| x.* = i;
@@ -300,6 +360,9 @@ pub const Lanes = struct {
     fn prefillStepFn(ptr: *anyopaque, s: *lanes.Stream, max_rows: u32) anyerror!bool {
         _ = max_rows;
         const b = self(ptr);
+        const lap = b.lapIn(.fill);
+        defer b.lapOut(lap);
+        if (b.clock) |c| c.chunk();
         try b.settle();
         const slot = if (b.slotOf(s)) |sl| sl else blk: {
             // not yet begun: a prompt the pool cannot hold now, even by spilling decoding streams, waits (the lane
@@ -424,6 +487,8 @@ pub const Lanes = struct {
 
     /// `s`'s slot standing at `at` prompt tokens, copied (its DFlash2 context too).
     pub fn keepSave(b: *Lanes, s: *const lanes.Stream, at: u32) !*Kept {
+        const lap = b.lapIn(.cache);
+        defer b.lapOut(lap);
         const slot = b.slotOf(s) orelse return error.UnknownStream;
         if (b.spilled[slot]) return error.StreamSpilled; // its pages are on the host tier: no state to copy (fail closed)
         const k = try b.gpa.create(Kept);
@@ -547,6 +612,9 @@ pub const Lanes = struct {
 
     fn prefillFn(ptr: *anyopaque, s: *lanes.Stream) anyerror!void {
         const b = self(ptr);
+        const lap = b.lapIn(.fill);
+        defer b.lapOut(lap);
+        if (b.clock) |c| c.chunk();
         try b.settle();
         const slot = b.slotOf(s) orelse (b.freeSlot() orelse return error.NoFreeSlot);
         b.owners[slot] = s;
@@ -575,6 +643,8 @@ pub const Lanes = struct {
 
     fn firstFn(ptr: *anyopaque, s: *lanes.Stream, position: u64) anyerror!u64 {
         const b = self(ptr);
+        const lap = b.lapIn(.first);
+        defer b.lapOut(lap);
         const slot = b.slotOf(s) orelse return error.UnknownStream;
         return b.push(try b.draw(s, slot, b.first_logits[slot], position));
     }
@@ -620,6 +690,8 @@ pub const Lanes = struct {
 
     fn queueFn(ptr: *anyopaque, s: *lanes.Stream, feed: be.Feed, position: u64) anyerror!u64 {
         const b = self(ptr);
+        const lap = b.lapIn(.queue);
+        defer b.lapOut(lap);
         const slot = b.slotOf(s) orelse return error.UnknownStream;
         try b.settle();
         const r = b.runner;
@@ -640,6 +712,8 @@ pub const Lanes = struct {
     fn verifyFn(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
         const b = self(ptr);
         if (windows.len == 0 or windows.len > xq.MAX_SLOTS or windows.len != out.len) return error.BadWindows;
+        const lap = b.lapIn(.pre);
+        defer b.lapOut(lap);
         try b.settle();
         try b.poolBetween();
         var wins: [xq.MAX_SLOTS]xq.Runner.Win = undefined;
@@ -669,9 +743,29 @@ pub const Lanes = struct {
         r.want_logits = false;
         for (windows) |w| r.want_logits = r.want_logits or w.stream.sampling != null or w.masks.len > 0;
         defer r.want_logits = true;
+        // TF_FLASH_LOGIT_ROWS: the rows of the windows that read logits on the host (every other row's stays on the
+        // cards; rowLogits refuses one)
+        r.logit_mask = null;
+        defer r.logit_mask = null;
+        if (b.logit_sel and r.want_logits and total <= 64) {
+            var m: u64 = 0;
+            for (windows, 0..) |w, i| if (w.stream.sampling != null or w.masks.len > 0) {
+                for (0..b.widths[i]) |j| m |= @as(u64, 1) << @intCast(b.wfirst[i] + j);
+            };
+            r.logit_mask = m;
+        }
+        if (b.clock) |c| {
+            var running: usize = 0;
+            for (0..b.slots) |i| running += @intFromBool(b.owners[i] != null and !b.spilled[i] and b.fill_at[i] == null);
+            c.roundStart(@intCast(total), @intCast(windows.len), b.wslots[0..windows.len], &b.admitted, running, r.want_logits);
+        }
         const t0 = xq.now();
         const ple0 = if (r.timing) r.pleGatherNs() else 0;
         try r.verifyMulti(wins[0..windows.len]);
+        if (b.clock) |c| {
+            c.roundForward();
+            c.mark(.post);
+        }
         if (r.timing) {
             const t1 = xq.now();
             const k = @min(total, xq.MAX_ROWS);
@@ -715,6 +809,9 @@ pub const Lanes = struct {
         };
         var mtok: [xq.MAX_ROWS]u32 = undefined;
         if (nm > 0) try r.argmaxMasked(b.mask_rows[0..nm], b.mask_bits.?[0 .. nm * mwords], mwords, &mtok);
+        // TF_FLASH_PICK_THREADS: every row the loop below may draw with `pick` drawn first, on the pool's threads
+        // (rows the rejection rule takes are left to the loop, which draws any it then needs in order)
+        const pre = if (b.pick_threads > 0 and r.want_logits) try b.preDraw(windows) else 0;
         var mi: usize = 0;
         var row: u32 = 0;
         for (windows, out, 0..) |w, o, i| {
@@ -749,6 +846,11 @@ pub const Lanes = struct {
                     row += 1;
                     continue;
                 }
+                if (pre > 0 and b.picker.?.have[row]) {
+                    o.sampled[j] = try b.picker.?.got[row];
+                    row += 1;
+                    continue;
+                }
                 const logits = if (w.stream.sampling != null) try r.rowLogits(row) else null;
                 o.sampled[j] = if (w.stream.sampling) |sp| try b.pick(b.pick_ctx, logits.?, w.positions[j], sp) else r.block[row];
                 row += 1;
@@ -759,6 +861,46 @@ pub const Lanes = struct {
         b.count = windows.len;
         b.vrounds += 1;
         b.poolPressure(null);
+    }
+
+    /// TF_FLASH_PICK_THREADS: the host draws of a verify's sampled rows, each `pick` on its own row's logits at its
+    /// own position, split across the pool's threads; the rows taken are flagged in picker.have. The rows of a chain
+    /// window that the rejection rule decides (a held draft with a record) are skipped. Returns the rows drawn.
+    fn preDraw(b: *Lanes, windows: []const be.Window) !usize {
+        if (b.picker == null) {
+            const p = try b.gpa.create(Picker);
+            p.* = .{ .threaded = .init(std.heap.page_allocator, .{ .async_limit = .limited(b.pick_threads - 1) }) };
+            b.picker = p;
+        }
+        const p = b.picker.?;
+        @memset(&p.have, false);
+        var n: usize = 0;
+        var row: u32 = 0;
+        for (windows, 0..) |w, i| {
+            const words = if (w.masks.len > 0) w.masks.len / b.widths[i] else 0;
+            const sp = w.stream.sampling orelse {
+                row += b.widths[i];
+                continue;
+            };
+            const live = w.parents == null and words == 0 and spec.applies(sp);
+            for (0..b.widths[i]) |j| {
+                defer row += 1;
+                if (words > 0) continue;
+                if (live and j < w.held and b.runner.held_rec[b.wslots[i]][j].n > 0) continue;
+                p.list[n] = .{ .row = row, .position = w.positions[j], .sp = sp };
+                n += 1;
+            }
+        }
+        if (n < 2) return 0;
+        xq.pathRan("srv_pick_par");
+        const parts = @min(b.pick_threads, n);
+        var group: std.Io.Group = .init;
+        const io = p.threaded.io();
+        defer group.cancel(io);
+        for (1..parts) |k| group.async(io, Picker.run, .{ p, b, p.list[n * k / parts .. n * (k + 1) / parts] });
+        Picker.run(p, b, p.list[0 .. n / parts]);
+        try group.await(io);
+        return n;
     }
 
     // ------------------------------------------------------------------ the KV pool's spills
@@ -929,20 +1071,31 @@ pub const Lanes = struct {
     /// Each window keeps a root path (a prefix of its chain, or a path down its tree).
     fn keepFn(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) anyerror!void {
         const b = self(ptr);
+        const lap = b.lapIn(.keep);
+        defer b.lapOut(lap);
         if (windows.len != b.count or paths.len != b.count) return error.NothingToKeep;
         for (paths) |p| if (p.len == 0) return error.NothingToKeep;
         b.count = 0;
         try b.keepRows(paths);
+        if (b.clock) |c| {
+            var t: u64 = 0;
+            for (paths) |p| t += p.len;
+            c.kept(t);
+            if (c.sync) try b.runner.syncAll();
+        }
     }
 
     /// The MTP head: every request's kept rows (or its prompt's last row) absorbed in one pass, then each holds its
     /// drafts for the next round. Without the head: an attached drafter drafts through lanes.drafted.Drafted.
     fn draftFn(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
         const b = self(ptr);
+        const lap = b.lapIn(.draft);
+        defer b.lapOut(lap);
         if (!b.runner.hasHead()) {
             for (requests) |q| if (q.depth > 0) return error.DraftNotAttached;
             return;
         }
+        if (b.clock) |c| for (requests) |q| if (q.depth > 0) c.note(timing.Key.head);
         // no settle: the core may keep after drafting; the head reads the verify's rows and positions as they stand
         var reqs: [xq.MAX_SLOTS]xq.Runner.DraftReq = undefined;
         if (requests.len > reqs.len) return error.TooManyStreams;
@@ -964,10 +1117,13 @@ pub const Lanes = struct {
             reqs[i] = .{ .slot = slot, .kept = kept, .follow = q.follow, .first = first, .start = q.start, .depth = q.depth, .samp = samp };
         }
         try b.runner.drafts(reqs[0..requests.len]);
+        if (b.clock) |c| if (c.sync) try b.runner.syncAll();
     }
 
     fn releaseFn(ptr: *anyopaque, s: *lanes.Stream) void {
         const b = self(ptr);
+        const lap = b.lapIn(.release);
+        defer b.lapOut(lap);
         b.settle() catch {};
         const slot = b.slotOf(s) orelse return;
         b.fill_at[slot] = null;

@@ -16,6 +16,7 @@ const lone_costs = @import("lone_costs.zig");
 const open = @import("open.zig");
 const handover = @import("handover.zig");
 const trim = @import("trim.zig");
+const laps = @import("laps.zig");
 const Stream = sm.Stream;
 const Feed = be.Feed;
 const LogRow = @import("logprob.zig").Row;
@@ -117,6 +118,7 @@ pub const Engine = struct {
 
     /// One round for every live stream (Python `_family_step`).
     pub fn step(e: *Engine) !void {
+        laps.mark(.step);
         _ = e.arena.reset(.retain_capacity);
         const a = e.arena.allocator();
         try trail.event(e, &.{ f("ev", str("step")), f("index", int(e.steps)) });
@@ -143,6 +145,7 @@ pub const Engine = struct {
             s.shared_round = true;
         };
         if (live.items.len > 1 and e.cfg.family_streams) {
+            laps.mark(.turns);
             const chosen = try e.takeTurns(live.items);
             e.shared_rounds += 1;
             for (chosen) |s| s.served = e.shared_rounds;
@@ -155,6 +158,7 @@ pub const Engine = struct {
                 s.min_rows = if (s.min_rows == 0) r.rows else @min(s.min_rows, r.rows);
             }
         }
+        laps.mark(.sweep);
         try trail.resolve(e);
         try e.sweep();
         try trail.state(e);
@@ -202,6 +206,7 @@ pub const Engine = struct {
     fn familyRound(e: *Engine, s: *Stream, copied: ?win.Copy) !Result {
         e.clock.start();
         try e.late.flush(e, Engine.askDrafts);
+        laps.mark(.plan);
         const priced = s.priced;
         s.priced = null;
         const a = e.arena.allocator();
@@ -210,14 +215,18 @@ pub const Engine = struct {
         try win.constrain(e, &plans[0]);
         const plan = plans[0];
         const early = e.cfg.family_mtp and s.drafts and plan.kind != .forced and e.cfg.speculate_early and plan.parents == null and s.grammar == null;
+        laps.mark(.build);
         const windows = [_]be.Window{try win.build(e, plan, early)};
         const rows = windows[0].rows();
         var out = [_]be.Verified{.{ .sampled = try a.alloc(u32, rows), .drafts = try a.alloc(u32, rows - 1), .rows = if (s.logprobs != null) try a.alloc(LogRow, rows) else &.{} }};
         try e.backend.verify(&windows, &out);
+        laps.mark(.conclude);
         const tokens = try win.tokens(e, windows[0], out[0]);
         const parents = try win.rowParents(e, windows[0]);
         const o = try e.conclude(s, plan, out[0].sampled, out[0].rows, tokens, parents, windows[0].positions);
+        laps.mark(.keep_call);
         if (o.path.len < rows or plan.parents != null) try e.backend.keep(&windows, &.{o.path});
+        laps.mark(.observe);
         const held_levels = s.held_levels;
         if (e.cfg.family_mtp and s.drafts) {
             if (early and o.cut == null) {

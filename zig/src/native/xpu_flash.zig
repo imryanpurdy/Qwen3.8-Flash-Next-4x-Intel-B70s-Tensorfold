@@ -235,6 +235,11 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     h.io = io;
     h.vis_cfg = vis_cfg;
     h.back = .{ .gpa = gpa, .runner = runner, .drafter = null, .pick = pickCtx, .pick_ctx = gpa_box, .slots = slots };
+    // TF_FLASH_PICK_THREADS's draws allocate from a thread-safe allocator (the values drawn do not depend on it)
+    const mt_box = try gpa.create(Allocator);
+    errdefer gpa.destroy(mt_box);
+    mt_box.* = std.heap.smp_allocator;
+    h.back.pick_ctx_mt = mt_box;
     h.back.ledger = @import("xpu_qwen27").snap_host.Ledger.init(host_budget);
     h.back.steps = if (std.c.getenv("TF_FLASH_STEPS")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
     {
@@ -267,6 +272,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         try h.back.measure(); // the depth rule prices drafts against the windows' and the head's measured ms
         std.log.info("flash-next-xpu: MTP head, a pass {d:.2} ms; windows 1-{d} rows {d:.1}-{d:.1} ms", .{ h.back.head_ms, h.back.timed, h.back.costs[0].ms, h.back.costs[h.back.timed - 1].ms });
     }
+    try h.back.initOptions(); // TF_FLASH_TIMING=2, TF_FLASH_LOGIT_ROWS, TF_FLASH_PICK_THREADS (after measure: no laps)
     h.cfg = try lanes.Config.init(gpa, h.back.facts(), 16, 15);
     errdefer h.cfg.deinit(gpa);
     h.wall = .{ .io = io };

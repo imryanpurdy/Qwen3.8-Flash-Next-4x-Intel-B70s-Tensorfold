@@ -512,7 +512,9 @@ pub const LaneHost = struct {
         if (!@import("lane_thread.zig").start(h)) return;
         // a family planner: prompt pieces and decode rows in one pass; else whole or `prefill_step` chunked prompts
         if (h.rounds) |rd| return rounds.run(h, rd);
+        const laps = lanes.laps; // a timing backend's lap marks (no-ops unless it set the hook)
         while (true) {
+            laps.mark(.loop);
             var activity = @import("lane_activity.zig").Activity.enter(h.activity);
             defer activity.end();
             ends.takeCancels(h);
@@ -520,13 +522,18 @@ pub const LaneHost = struct {
             rows_host.answer(h);
             scoring.answer(h);
             learn.refuse(h);
+            laps.mark(.admit);
             while (h.admitOne()) {}
+            laps.mark(.fill_host);
             fill.run(h);
+            laps.mark(.sweep_host);
             h.core.sweep() catch |err| {
                 ends.failRound(h, err);
                 continue;
             };
+            laps.mark(.deliver);
             ends.deliverPending(h);
+            laps.mark(.status);
             status.noteLive(h);
             h.lock();
             if (h.closing) {
@@ -551,6 +558,7 @@ pub const LaneHost = struct {
                     continue;
                 }
                 activity.end();
+                laps.mark(.idle);
                 if (rows_host.idle(h)) continue;
                 if (h.cancels.items.len == 0 and (h.queued.items.len == 0 or h.admitted.items.len >= h.info_.lanes or admit.holds(h)))
                     h.wake.waitTimeout(h.io, &h.mutex, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch {};
@@ -569,12 +577,14 @@ pub const LaneHost = struct {
                 continue;
             };
             if (h.trace) |t| t.end(&round);
+            laps.mark(.deliver);
             if (timed) {
                 const ns: i64 = @intCast(r0.durationTo(std.Io.Clock.awake.now(h.io)).toNanoseconds());
                 if (owed) h.share.rounded(ns);
                 if (h.srpt.on) @import("lane_host_srpt.zig").round(&h.srpt, ns, h.core.live.items, before);
             }
             ends.deliverPending(h);
+            laps.mark(.reclaim);
             lone.reclaim(h);
         }
     }
