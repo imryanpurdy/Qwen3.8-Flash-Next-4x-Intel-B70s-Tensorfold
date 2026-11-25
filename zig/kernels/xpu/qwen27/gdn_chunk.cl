@@ -403,3 +403,27 @@ KERNEL_WG(128) void gdn_out(global const ushort *Q, global const ushort *K, glob
                                                (int2)(h * D + n * 16, c * CK + ti * 8), (private ushort *)&o);
   }
 }
+
+// gdn_state's A/B variants (gdn_state_x.cl; qwen4exp Q4_GDN_STATE): sN = N sub-groups a work-group, p = loads ahead.
+#define GSX_NAME gdn_state_s4
+#define GSX_NS 4
+#define GSX_LA 0
+#include "gdn_state_x.cl"
+#define GSX_NAME gdn_state_s1
+#define GSX_NS 1
+#define GSX_LA 0
+#include "gdn_state_x.cl"
+#define GSX_NAME gdn_state_p
+#define GSX_NS 16
+#define GSX_LA 1
+#include "gdn_state_x.cl"
+#define GSX_NAME gdn_state_s4p
+#define GSX_NS 4
+#define GSX_LA 1
+#include "gdn_state_x.cl"
+#define GSX_NAME gdn_state_s1p
+#define GSX_NS 1
+#define GSX_LA 1
+#include "gdn_state_x.cl"
+#include "gdn_out_x.cl"
+#include "gdn_prep_x.cl"

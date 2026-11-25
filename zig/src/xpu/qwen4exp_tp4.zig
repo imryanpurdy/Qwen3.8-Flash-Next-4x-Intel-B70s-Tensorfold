@@ -395,6 +395,21 @@ pub const Gen4 = struct {
         // 1,024-step gate SHIP (Nov 25), 64K prefill 2,585 -> 2,876 tok/s; Q4_PF_ATTN=0 attn_decode, =2 / =1 P in
         // fewer bf16 pieces (not gated). Q4_PF_ATTN_CHECK=pos: both paths compared
         pf_attn = if (std.c.getenv("Q4_PF_ATTN")) |v| @min(3, std.fmt.parseInt(u8, std.mem.span(v), 10) catch 0) else if (dv.xmx_on) 3 else 0;
+        // the prompt chunk's GDN A/Bs (fn-pgdn), off by default: Q4_GDN_ROWS=1 gdn_pre_rows, Q4_GDN_STATE=<variant>,
+        // Q4_GDN_OUT=u gdn_out_u, Q4_GDN_PREP=u gdn_prep_u
+        gdn_rows = envOn("Q4_GDN_ROWS");
+        gdn_out_u = if (std.c.getenv("Q4_GDN_OUT")) |v| std.mem.eql(u8, std.mem.span(v), "u") else false;
+        gdn_prep_u = if (std.c.getenv("Q4_GDN_PREP")) |v| std.mem.eql(u8, std.mem.span(v), "u") else false;
+        gdn_state_x = null;
+        if (std.c.getenv("Q4_GDN_STATE")) |v| if (!std.mem.eql(u8, std.mem.span(v), "0")) {
+            for (dv.GDN_STATE_X, 0..) |x, i| if (std.mem.eql(u8, std.mem.span(v), x.name)) {
+                gdn_state_x = i;
+            };
+            if (gdn_state_x == null) {
+                std.debug.print("Q4_GDN_STATE={s}: no such variant\n", .{std.mem.span(v)});
+                return error.BadGdnState;
+            }
+        };
         pf_check = if (std.c.getenv("Q4_PF_ATTN_CHECK")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch null else null;
         // the prompt-chunk MoE: the identical forms on by default (batch window 5: the combo's 1,024-step 4K logits
         // byte-identical, chunk 25 382.6 -> 370.7 ms); each =0 turns it off. pre32 (a rounding change) failed the 4K
@@ -1563,19 +1578,42 @@ fn gdnCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
     a.s0 = (cd.s0[li] orelse return error.NotLoaded);
     a.cin = (cd.cin[li] orelse return error.NotLoaded);
     try dv.gemmMx(d, mi.x, (L.wq orelse return error.NotLoaded), cd.pout, rows, GDN_W_L, D, 2, GDN_IN_L, mi.f16);
-    try d.launch(d.k.gdn_pre, .{ .x = @intCast(rows), .y = NCONV_L / 256 }, .{
+    if (gdn_rows and rows % CK == 0 and rows >= CK) {
+        // a prompt chunk: gdn_pre_rows (8 rows a sub-group, the conv window in registers), gdn_pre's bits
+        dv.ran("gdn_pre_rows");
+        try d.launch(d.k.gdn_pre_rows, .{ .x = @intCast((rows + 7) / 8), .y = (NCONV_L + 2047) / 2048 }, .{
+            a.p, a.cin, a.cout, w.conv, w.alog, w.dt, a.q, a.k, a.v, a.g, a.beta, @as(i32, @intCast(rows)),
+        });
+    } else try d.launch(d.k.gdn_pre, .{ .x = @intCast(rows), .y = NCONV_L / 256 }, .{
         a.p, a.cin, a.cout, w.conv, w.alog, w.dt, a.q, a.k, a.v, a.g, a.beta,
         @as(i32, @intCast(rows)), @as(?*anyopaque, null), @as(?*anyopaque, null),
     });
     if (rows % CK == 0 and rows >= CK) {
         const ncu: i32 = @intCast(rows / CK);
-        try d.launch(d.k.gdn_prep, .{ .x = @intCast(rows / CK), .y = GV_L }, .{
+        var kprep = d.k.gdn_prep;
+        if (gdn_prep_u) {
+            dv.ran("gdn_prep_u");
+            kprep = d.k.gdn_prep_u;
+        }
+        try d.launch(kprep, .{ .x = @intCast(rows / CK), .y = GV_L }, .{
             a.k, a.v, a.g, a.beta, a.la, a.wb, a.u0, @as(i32, GK_L), @as(i32, GV_L), ncu, @as(i32, 0),
         });
-        try d.launch(d.k.gdn_state, .{ .x = GV_L }, .{
+        var kst = d.k.gdn_state;
+        var nst: u32 = GV_L;
+        if (gdn_state_x) |x| inline for (dv.GDN_STATE_X, 0..) |v, i| if (x == i) {
+            dv.ran("gdn_state_" ++ v.name);
+            kst = d.k.gdn_state_x[i];
+            nst = GV_L * (16 / v.ns);
+        };
+        try d.launch(kst, .{ .x = nst }, .{
             a.k, a.wb, a.u0, a.la, a.s0, a.s0, a.hs, a.vn, @as(i32, GK_L), @as(i32, GV_L), ncu,
         });
-        try d.launch(d.k.gdn_out, .{ .x = @intCast(rows / CK), .y = GV_L }, .{
+        var kout = d.k.gdn_out;
+        if (gdn_out_u) {
+            dv.ran("gdn_out_u");
+            kout = d.k.gdn_out_u;
+        }
+        try d.launch(kout, .{ .x = @intCast(rows / CK), .y = GV_L }, .{
             a.q, a.k, a.la, a.hs, a.vn, a.y, @as(i32, GK_L), @as(i32, GV_L), ncu,
         });
     } else {
@@ -1632,6 +1670,24 @@ fn attnCard(g: *Gen4, r: usize, li: usize, rows: usize, pos0: usize) !void {
     try dv.attnGate(d, a, rows);
     try dv.gemmMx(d, a.h, (L.awo orelse return error.NotLoaded), sendBuf(g, r), rows, D, OD_L, 0, D, true);
 }
+
+/// Q4_GDN_ROWS=1 (gdn_pre_rows): a prompt chunk's gdn_pre as gdn_pre_rows (glue.cl, the 27B runner's long-prompt form):
+/// grid (rows / 8, 2), a sub-group 8 consecutive rows of one 128-channel head with the conv window sliding through
+/// registers. Per channel the same four products summed in the same order from the same inputs (CIN rows for t < 3,
+/// then P), the same rbf(silu), the same head norm (lane i holds channels 16 i + lane, the same sub-group sum) and
+/// g / beta expressions; the window rows (COUT) are the same P rows: gdn_pre's bits. Off by default.
+pub var gdn_rows = false;
+/// Q4_GDN_STATE=name (dv.GDN_STATE_X: s4 / s1 / p / s4p / s1p): a prompt chunk's gdn_state as gdn_state_<name>
+/// (gdn_state_x.cl): its sub-groups over more work-groups and / or its tiles loaded ahead; gdn_state's bits. Off.
+pub var gdn_state_x: ?usize = null;
+/// Q4_GDN_OUT=u (gdn_out_u, gdn_out_x.cl): gdn_out with its second half's loops unrolled in full, so its DPAS
+/// accumulators (acc, pu) stay in registers instead of private memory (the ISA: 59 scratch accesses -> 0); the same
+/// statements in the same order: gdn_out's bits. Off by default.
+pub var gdn_out_u = false;
+/// Q4_GDN_PREP=u (gdn_prep_u, gdn_prep_x.cl): gdn_prep with its loops run to constant bounds (the same condition
+/// inside) and its column block spelled out per sub-group, so acc / a / tcol are indexed by constants (the ISA: 6
+/// private accesses -> 0, 2.3x the code); the same statements in the same order: gdn_prep's bits. Off by default.
+pub var gdn_prep_u = false;
 
 /// Q4_PF_ATTN=n (3 the default with the XMX; 0 off): a prompt chunk's attention slices through attn_pf (decode.cl) instead of
 /// attn_decode, P in n bf16 pieces (3: P exactly, 2: ~16 bits, 1: bf16). The same slices, PM / PL / PO and merge;

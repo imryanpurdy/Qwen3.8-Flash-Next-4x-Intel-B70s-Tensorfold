@@ -115,6 +115,21 @@ pub const Kernels = struct {
     attn_pf: ze.H = null, // TP4 images only: a prompt chunk's attention slices on the XMX (decode.cl, Q4_PF_ATTN)
     attn_prep27: ze.H = null,
     gdn_step: ze.H = null,
+    gdn_pre_rows: ze.H = null, // a prompt chunk's gdn_pre, 8 rows a sub-group (glue.cl; Q4_GDN_ROWS)
+    gdn_state_x: [GDN_STATE_X.len]ze.H = @splat(null), // gdn_state's A/B variants (gdn_state_x.cl; Q4_GDN_STATE)
+    gdn_out_u: ze.H = null, // gdn_out, its accumulators in registers (gdn_out_x.cl; Q4_GDN_OUT=u)
+    gdn_prep_u: ze.H = null, // gdn_prep, its arrays indexed by constants (gdn_prep_x.cl; Q4_GDN_PREP=u)
+};
+
+/// gdn_state's variants (gdn_chunk.cl includes gdn_state_x.cl once each), every one gdn_state's bits: `ns` sub-groups a
+/// work-group (16 / ns work-groups a head instead of one), `p` W / K tiles loaded three steps ahead of their DPAS,
+/// U0 one kk ahead, the next chunk's W lo plane, U0 and every 64-byte line of W / K prefetched.
+pub const GDN_STATE_X = [_]struct { name: []const u8, ns: u32 }{
+    .{ .name = "s4", .ns = 4 },
+    .{ .name = "s1", .ns = 1 },
+    .{ .name = "p", .ns = 16 },
+    .{ .name = "s4p", .ns = 4 },
+    .{ .name = "s1p", .ns = 1 },
 };
 
 /// Set before Dev.openPeers: every card loads the TP4 glue/decode images (qwen4exp_tp4).
@@ -338,6 +353,14 @@ pub const Dev = struct {
             .attn_pf = if (tp4_images) try d.kern(mdec, "attn_pf", 32) else null,
             .attn_prep27 = try d.kern(m27, "attn_prep", 256),
             .gdn_step = try d.kern(mdec, "gdn_step", 16),
+            .gdn_pre_rows = try d.kern(mglue, "gdn_pre_rows", 256),
+            .gdn_out_u = try d.kern(mgdn, "gdn_out_u", 128),
+            .gdn_prep_u = try d.kern(mgdn, "gdn_prep_u", 64),
+            .gdn_state_x = blk: {
+                var t: [GDN_STATE_X.len]ze.H = undefined;
+                inline for (GDN_STATE_X, 0..) |v, i| t[i] = try d.kern(mgdn, "gdn_state_" ++ v.name, 16 * v.ns);
+                break :blk t;
+            },
         };
         for ([_]ze.H{ d.k.attn_prep, d.k.attn_decode, d.k.gdn_pre }) |k| try d.g.indirect(k);
         if (d.k.attn_pf != null) try d.g.indirect(d.k.attn_pf); // K / V through the stream table, as attn_decode
