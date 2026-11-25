@@ -314,9 +314,14 @@ pub const Gen4 = struct {
         // bits), read when the cards open: Q4_HC_G128=1
         dv.hc_g128 = envOn("Q4_HC_G128");
         // Q4_ATTN_PD=1|2|3|1h|2h|3h|4h: the decode attention slices with D keys' loads in flight (attn_decode_p<v>, the
-        // same bits; h: one head a sub-group); unset or 0: attn_decode
-        dv.attn_pd = 0;
-        if (std.c.getenv("Q4_ATTN_PD")) |v| if (!std.mem.eql(u8, std.mem.span(v), "0")) {
+        // same bits; h: one head a sub-group); 0: attn_decode. Unset: 4h, the fastest at every row count with the same
+        // bits (Nov 25 window 8b: 1-stream MTP round 26.4 -> 24.8 ms, 4 streams 48.8 -> 47.4, 16-row step 30.4 -> 29.1,
+        // 64K 1 stream 27.5 -> 26.2)
+        dv.attn_pd = 7;
+        if (std.c.getenv("Q4_ATTN_PD")) |v| if (std.mem.eql(u8, std.mem.span(v), "0")) {
+            dv.attn_pd = 0;
+        } else {
+            dv.attn_pd = 0;
             for (dv.attn_pd_vars, 0..) |name, i| if (std.mem.eql(u8, std.mem.span(v), name)) {
                 dv.attn_pd = @intCast(i + 1);
             };
