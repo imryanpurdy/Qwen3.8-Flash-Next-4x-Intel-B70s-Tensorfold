@@ -883,8 +883,9 @@ const TF_W_CAP: usize = 24 << 20; // the largest unpacked MXFP8 plane: 4120 x 25
 
 pub fn tfInitEnv() void {
     const cfg = struct {
-        fn f(key: [*:0]const u8) ?usize {
-            const v = std.mem.span(std.c.getenv(key) orelse return null);
+        fn f(key: [*:0]const u8, def: ?[]const u8) ?usize {
+            const v = if (std.c.getenv(key)) |e| std.mem.span(e) else def orelse return null;
+            if (std.mem.eql(u8, v, "0")) return null;
             for (TF_CFGS, 0..) |c, i| {
                 var buf: [8]u8 = undefined;
                 const nm = std.fmt.bufPrint(&buf, "{d}{d}", .{ c.mt, c.nc }) catch continue;
@@ -900,18 +901,21 @@ pub fn tfInitEnv() void {
             return std.fmt.parseInt(usize, std.mem.span(v), 10) catch def;
         }
     }.f;
-    tf_small = cfg("Q4_TF_SMALL");
-    tf_big = cfg("Q4_TF_BIG");
-    tf_small_mx = if (std.c.getenv("Q4_TF_SMALL_MX") != null) cfg("Q4_TF_SMALL_MX") else tf_small;
-    tf_big_mx = if (std.c.getenv("Q4_TF_BIG_MX") != null) cfg("Q4_TF_BIG_MX") else tf_big;
-    tf_pf = @min(1 << 20, num("Q4_TF_PF", 0));
+    // the prompt tiles' byte-identical combo by default (batch window 5: the 1,024-step 4K logits byte-identical, chunk 25
+    // 382.8 -> 360.7 ms): flat 42 tiles for small and big grids, 2D prefetch 8 steps ahead, 2D stores, MXFP8 planes
+    // decoded once (Q4_MX_PREDEC); each switch =0 (Q4_TF_*) or a config name overrides
+    tf_small = cfg("Q4_TF_SMALL", "42");
+    tf_big = cfg("Q4_TF_BIG", "42");
+    tf_small_mx = if (std.c.getenv("Q4_TF_SMALL_MX") != null) cfg("Q4_TF_SMALL_MX", null) else tf_small;
+    tf_big_mx = if (std.c.getenv("Q4_TF_BIG_MX") != null) cfg("Q4_TF_BIG_MX", null) else tf_big;
+    tf_pf = @min(1 << 20, num("Q4_TF_PF", 8));
     tf_pf_big = @min(1 << 20, num("Q4_TF_PF_BIG", 0));
     tf_sg = num("Q4_TF_SG", 512);
     tf_mxt = num("Q4_TF_MXT", 0) == 1;
-    tf_st2d = num("Q4_TF_ST2D", 0) == 1;
+    tf_st2d = num("Q4_TF_ST2D", 1) == 1;
     splitk = @min(16, num("Q4_SPLITK", 0));
     splitk_kmin = num("Q4_SPLITK_KMIN", 4096);
-    mx_predec = num("Q4_MX_PREDEC", 0) == 1;
+    mx_predec = num("Q4_MX_PREDEC", 1) == 1;
     predec_rows = num("Q4_MX_PREDEC_ROWS", 256);
 }
 
