@@ -428,8 +428,10 @@ pub const Gen4 = struct {
         if (rs_w != 16 and rs_w != 24) rs_w = 32;
         // the row-sharded prompt chunk's mixed all-gathers and reduce-scatters on the copy engines (Q4_POVL=ce: the
         // same bytes in the same places, no push kernels; =1: and the GEMMs next to each exchange in row-quarter slabs,
-        // each quarter's copy under the next quarter's GEMM); off by default
-        povl = if (std.c.getenv("Q4_POVL")) |v| (if (std.mem.eql(u8, std.mem.span(v), "ce")) .ce else if (std.mem.eql(u8, std.mem.span(v), "1")) .slab else .off) else .off;
+        // each quarter's copy under the next quarter's GEMM). =1 by default (Nov 25 window 9: 1,024-step, 64K-prompt,
+        // 16-row and MTP dumps byte-identical; 64K chunk 25 273.2 -> 259.1 ms, 44 % of the copies under kernels; no
+        // copy-engine reset over the window). Q4_POVL=0: the push kernels
+        povl = if (std.c.getenv("Q4_POVL")) |v| (if (std.mem.eql(u8, std.mem.span(v), "ce")) .ce else if (std.mem.eql(u8, std.mem.span(v), "1")) .slab else .off) else .slab;
         dv.tile3 = if (std.c.getenv("Q4_TILE3")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false; // 432 vs 412 ms a chunk: off
         // the flat-grid tile GEMMs (gemm_*_tf: tile2's bits), split-K (CPU-gated) and the MXFP8 unpack-once path: all
         // off (qwen4exp_dev.zig tfInitEnv: Q4_TF_SMALL / Q4_TF_BIG / Q4_TF_SG / Q4_TF_MXT / Q4_TF_ST2D / Q4_SPLITK /
