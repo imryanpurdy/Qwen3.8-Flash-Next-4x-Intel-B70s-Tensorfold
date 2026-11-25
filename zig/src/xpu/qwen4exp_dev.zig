@@ -127,10 +127,16 @@ pub var hc_fuse = true;
 pub var upmix1 = false;
 /// TP4: attention over 64-key slices (decode_q4tp4s64, the default), set before openPeers.
 pub var attn_split64 = false;
-/// TP4 (Q4_ATTN_PD=1..3): the decode attention slices through attn_decode_p<D> (decode.cl), D keys' K / V loads in
+/// TP4 (Q4_ATTN_PD=<v>): the decode attention slices through attn_decode_p<v> (decode.cl), D keys' K / V loads in
 /// flight a sub-group and the indexer's rows looked up ahead; attn_decode's arithmetic key for key (the same bits).
+/// 1-based index into attn_pd_vars (v = "2": D 2 at attn_decode's grid; "2h": D 2, one head a sub-group, grid y 6);
 /// 0: attn_decode. Set before openPeers.
 pub var attn_pd: u8 = 0;
+pub const attn_pd_vars = [_][]const u8{ "1", "2", "3", "1h", "2h", "3h", "4h" };
+/// attn_pd's variants with one query head a sub-group (grid y Q27_AKV x Q27_GQA)
+pub fn attnPdHead() bool {
+    return attn_pd > 3;
+}
 /// gemmMx at 3..8 rows: 4 columns a sub-group (Q4_MX_M2=1: 2).
 pub var mx_m4 = true;
 /// A batched decode forward past 16 rows (forwardMulti, the head's passes: tp4 raises dec_rows around them, when
@@ -461,7 +467,10 @@ fn kernelName(k: ze.H) []const u8 {
 /// "This path ran": the first use of a path in a process prints `PATH-RAN <name>` (stderr), and every use counts.
 /// Gate and promotion scripts require the line for each path they test: a gate that passed without exercising the
 /// change is a failure.
-const attn_pd_names = [_][*:0]const u8{ "attn_decode_p1", "attn_decode_p2", "attn_decode_p3" };
+const attn_pd_names = [_][*:0]const u8{ "attn_decode_p1", "attn_decode_p2", "attn_decode_p3", "attn_decode_p1h", "attn_decode_p2h", "attn_decode_p3h", "attn_decode_p4h" };
+comptime {
+    if (attn_pd_names.len != attn_pd_vars.len) @compileError("attn_pd_names / attn_pd_vars");
+}
 
 pub fn ran(comptime name: []const u8) void {
     const Once = struct {

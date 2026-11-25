@@ -310,12 +310,18 @@ pub const Gen4 = struct {
         // under the single-card control's); XMX decode with plain experts and 256-key slices passes. Q4_ATTN_S64=1 /
         // Q4_EXP_KS=1 bring the failed forms back for A/B work.
         dv.attn_split64 = std.c.getenv("Q4_ATTN_S64") != null;
-        // Q4_ATTN_PD=1..3: the decode attention slices with D keys' loads in flight (attn_decode_p<D>, the same bits); off
-        dv.attn_pd = if (std.c.getenv("Q4_ATTN_PD")) |v| std.fmt.parseInt(u8, std.mem.span(v), 10) catch 255 else 0;
-        if (dv.attn_pd > 3) {
-            std.debug.print("Q4_ATTN_PD: 0..3\n", .{});
-            return error.BadAttnPd;
-        }
+        // Q4_ATTN_PD=1|2|3|1h|2h|3h|4h: the decode attention slices with D keys' loads in flight (attn_decode_p<v>, the
+        // same bits; h: one head a sub-group); unset or 0: attn_decode
+        dv.attn_pd = 0;
+        if (std.c.getenv("Q4_ATTN_PD")) |v| if (!std.mem.eql(u8, std.mem.span(v), "0")) {
+            for (dv.attn_pd_vars, 0..) |name, i| if (std.mem.eql(u8, std.mem.span(v), name)) {
+                dv.attn_pd = @intCast(i + 1);
+            };
+            if (dv.attn_pd == 0) {
+                std.debug.print("Q4_ATTN_PD={s}: no such variant (1 2 3 1h 2h 3h 4h)\n", .{std.mem.span(v)});
+                return error.BadAttnPd;
+            }
+        };
         const g = try gpa.create(Gen4);
         g.* = .{ .c = c, .tp = undefined, .dr = undefined, .vs = undefined, .layers = undefined, .mixW = undefined, .cd = undefined, .evs = undefined };
         g.xcheck = std.c.getenv("Q4_TP_XCHECK") != null;
@@ -1679,14 +1685,23 @@ fn envDef(name: [*:0]const u8, def: bool) bool {
     return if (std.c.getenv(name)) |v| !std.mem.eql(u8, std.mem.span(v), "0") else def;
 }
 
-/// PATH-RAN attn_pd<D> when d.k.attn_decode is attn_decode_p<D> (Q4_ATTN_PD)
+/// PATH-RAN attn_pd<v> when d.k.attn_decode is attn_decode_p<v> (Q4_ATTN_PD)
 fn ranPd() void {
     switch (dv.attn_pd) {
         1 => dv.ran("attn_pd1"),
         2 => dv.ran("attn_pd2"),
         3 => dv.ran("attn_pd3"),
+        4 => dv.ran("attn_pd1h"),
+        5 => dv.ran("attn_pd2h"),
+        6 => dv.ran("attn_pd3h"),
+        7 => dv.ran("attn_pd4h"),
         else => {},
     }
+}
+
+/// d.k.attn_decode's grid y: ATT_QPARTS sub-groups a slice, or one a query head (Q4_ATTN_PD=<D>h)
+fn attnParts() u32 {
+    return if (dv.attnPdHead()) @as(u32, @intCast(AQ_L)) else ATT_QPARTS;
 }
 
 /// A chunk's attention, T rows a pass: the slices (attn_decode, or attn_pf when `pf`), then attn_merge.
@@ -1708,7 +1723,7 @@ fn attnSlicesRun(d: *dv.Dev, a: dv.AttnA, q: *const l1.Qsa, mtl: *anyopaque, row
                 qo, a.pm, a.pl, a.po, @as(i32, @intCast(ns)), @as(f32, 1.0 / 16.0),
                 mt, po, ids, nkr, spr, @as(i32, pf_attn),
             });
-        } else try d.launch(d.k.attn_decode, .{ .x = @intCast(ns), .y = ATT_QPARTS, .z = @intCast(n) }, .{
+        } else try d.launch(d.k.attn_decode, .{ .x = @intCast(ns), .y = attnParts(), .z = @intCast(n) }, .{
             qo, a.kc, a.vc, a.pm, a.pl, a.po, @as(i32, 0), @as(i32, @intCast(ns)), @as(f32, 1.0 / 16.0),
             @as(?*anyopaque, null), mt, po, @as(i32, 0), ids, nkr, spr,
         });
@@ -2796,7 +2811,7 @@ fn attnMulti(g: *Gen4, r: usize, li: usize, bt: []const Row) !void {
     const nkr: ?*anyopaque = if (q.on) q.nkr else null;
     const spr: ?*anyopaque = if (q.on) q.spr else null;
     ranPd();
-    try d.launch(d.k.attn_decode, .{ .x = @intCast(ns), .y = ATT_QPARTS, .z = @intCast(B) }, .{
+    try d.launch(d.k.attn_decode, .{ .x = @intCast(ns), .y = attnParts(), .z = @intCast(B) }, .{
         a.q, a.p, a.p, a.pm, a.pl, a.po, @as(i32, 0), @as(i32, @intCast(ns)), @as(f32, 1.0 / 16.0),
         @as(?*anyopaque, null), mt, a.pos, @as(i32, 0), ids, nkr, spr,
     });
