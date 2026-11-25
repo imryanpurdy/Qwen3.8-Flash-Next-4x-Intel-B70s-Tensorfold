@@ -225,6 +225,8 @@ pub const Gen4 = struct {
     plepush: bool = false, // Q4_PLE_PUSH: card 0 pushes the PLE'd h (the A/B for the pull)
     split_gu: bool = false, // Q4_EXP_SPLIT: gate and up as two launches (the A/B for fn_expert_gemv1_gu)
     unfused_moe: bool = false, // Q4_MOE_UNFUSED: partial and fold as two kernels (the A/B)
+    mx_x16: bool = false, // Q4_MX_X16: the dense GEMMs on mixed read the readout's fp16 copy (mixedIn)
+    x16_live: bool = false, // bodyB, between a readout that wrote tp.x16 and the GEMMs on its mixed (only there)
     exp_ks: bool = false, // decode experts with the K split (fn_expert_ks/kx): off since the 1,024-step gate (Q4_EXP_KS=1)
     batched: bool = false, // bodyB is running a forwardMulti batch (decode rows and verify windows)
     gstash: [R]?*anyopaque = @splat(null), // batched steps: each GDN layer's projection and q/k/v/g/beta rows (a window's keep replays them)
@@ -281,6 +283,7 @@ pub const Gen4 = struct {
         g.split_gu = std.c.getenv("Q4_EXP_SPLIT") != null;
         g.exp_ks = std.c.getenv("Q4_EXP_KS") != null;
         g.unfused_moe = std.c.getenv("Q4_MOE_UNFUSED") != null;
+        g.mx_x16 = std.c.getenv("Q4_MX_X16") != null;
         dv.hc_up2 = std.c.getenv("Q4_HC_UP1") == null;
         dv.hc_fuse = std.c.getenv("Q4_HC_UNFUSED") == null;
         dv.upmix1 = std.c.getenv("Q4_HC_UPMIX1") != null;
@@ -1389,16 +1392,30 @@ fn endForward(g: *Gen4) !void {
 
 // ---------------------------------------------------------------- the mixers and the MoE, one card
 
+/// The dense GEMMs' input `mixed`, or with Q4_MX_X16, where bodyB's readout just wrote mixed's fp16 copy
+/// (x16_live: hcWritesX16 rows, <= 16), that copy as fp16 activations: the readout stores mixed = f2bf(m) and
+/// x16 = convert_half(m) of one bf16-exact m (rbf), so gemm_mx_*_f16 on x16 multiplies the values gemm_mx_*_bf16's
+/// in-kernel conversion of mixed gives (the same bits), without that conversion in every work-group. bodyB's mixer
+/// readout writes the copy too then; the head and the sharded prompt path keep mixed (their readouts write no copy).
+fn mixedIn(g: *Gen4, r: usize, rows: usize) struct { x: *anyopaque, f16: bool } {
+    if (g.x16_live and dv.hcWritesX16(rows)) {
+        dv.ran("mx_x16");
+        return .{ .x = g.tp.x16[r], .f16 = true };
+    }
+    return .{ .x = g.cd[r].a.mixed, .f16 = false };
+}
+
 fn gdnCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
     const d = g.dev(r);
     const cd = &g.cd[r];
     const L = &g.layers[li][r];
+    const mi = mixedIn(g, r, rows);
     const w = (L.dw orelse return error.NotLoaded);
     var a = cd.ga;
     a.p = cd.pout;
     a.s0 = (cd.s0[li] orelse return error.NotLoaded);
     a.cin = (cd.cin[li] orelse return error.NotLoaded);
-    try dv.gemmMx(d, cd.a.mixed, (L.wq orelse return error.NotLoaded), cd.pout, rows, GDN_W_L, D, 2, GDN_IN_L, false);
+    try dv.gemmMx(d, mi.x, (L.wq orelse return error.NotLoaded), cd.pout, rows, GDN_W_L, D, 2, GDN_IN_L, mi.f16);
     try d.launch(d.k.gdn_pre, .{ .x = @intCast(rows), .y = NCONV_L / 256 }, .{
         a.p, a.cin, a.cout, w.conv, w.alog, w.dt, a.q, a.k, a.v, a.g, a.beta,
         @as(i32, @intCast(rows)), @as(?*anyopaque, null), @as(?*anyopaque, null),
@@ -1433,17 +1450,18 @@ fn attnCard(g: *Gen4, r: usize, li: usize, rows: usize, pos0: usize) !void {
     const d = g.dev(r);
     const cd = &g.cd[r];
     const L = &g.layers[li][r];
+    const mi = mixedIn(g, r, rows);
     // the indexer, replicated: the same selections on every card
     const q = &cd.qsa;
-    try dv.gemmMx(d, cd.a.mixed, (L.iqk orelse return error.NotLoaded), q.ip, rows, 640, D, 1, 640, false);
+    try dv.gemmMx(d, mi.x, (L.iqk orelse return error.NotLoaded), q.ip, rows, 640, D, 1, 640, mi.f16);
     const sparse = try q.runAfterProj(d, li, (L.gq orelse return error.NotLoaded), (L.gk orelse return error.NotLoaded), cd.aa.invf, rows, pos0, if (g.hostpos) null else cd.aa.pos, if (g.hostpos) null else cd.mt[li], if (g.boff_live) cd.boff else null);
     // q|gate, k, v in one launch (the same row layout; every one-row GEMV variant keeps a column's sum)
     if (std.c.getenv("Q4_QKV_SPLIT") == null and rows <= 8) {
-        try dv.gemmMx(d, cd.a.mixed, L.aqkv orelse return error.NotLoaded, cd.aa.p, rows, ATT_IN_L, D, 2, ATT_IN_L, false);
+        try dv.gemmMx(d, mi.x, L.aqkv orelse return error.NotLoaded, cd.aa.p, rows, ATT_IN_L, D, 2, ATT_IN_L, mi.f16);
     } else {
-        try dv.gemmMx(d, cd.a.mixed, (L.aq orelse return error.NotLoaded), cd.aa.p, rows, AQW_L, D, 2, ATT_IN_L, false);
-        try dv.gemmMx(d, cd.a.mixed, (L.ak orelse return error.NotLoaded), dv.off(cd.aa.p, AQW_L * 2), rows, 256, D, 2, ATT_IN_L, false);
-        try dv.gemmMx(d, cd.a.mixed, (L.av orelse return error.NotLoaded), dv.off(cd.aa.p, (AQW_L + 256) * 2), rows, 256, D, 2, ATT_IN_L, false);
+        try dv.gemmMx(d, mi.x, (L.aq orelse return error.NotLoaded), cd.aa.p, rows, AQW_L, D, 2, ATT_IN_L, mi.f16);
+        try dv.gemmMx(d, mi.x, (L.ak orelse return error.NotLoaded), dv.off(cd.aa.p, AQW_L * 2), rows, 256, D, 2, ATT_IN_L, mi.f16);
+        try dv.gemmMx(d, mi.x, (L.av orelse return error.NotLoaded), dv.off(cd.aa.p, (AQW_L + 256) * 2), rows, 256, D, 2, ATT_IN_L, mi.f16);
     }
     var a = cd.aa;
     a.qn = (L.qn orelse return error.NotLoaded);
@@ -1483,6 +1501,7 @@ fn moeCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
     const d = g.dev(r);
     const cd = &g.cd[r];
     const L = &g.layers[li][r];
+    const mi = mixedIn(g, r, rows);
     const tp = &g.tp;
     const dr = &g.dr;
     const plane = rows * TOPK;
@@ -1577,11 +1596,11 @@ fn moeCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
     const ns: u32 = @intCast(rows * SH_L);
     if (L.shgu != null and std.c.getenv("Q4_SH_SPLIT") == null) {
         // gate and up as one stacked GEMM (each column's sum as alone), the activation from the two halves
-        try dv.gemmMx(d, cd.a.mixed, L.shgu.?, cd.shgu_buf, rows, 2 * SH_L, HID, 0, 2 * SH_L, false);
+        try dv.gemmMx(d, mi.x, L.shgu.?, cd.shgu_buf, rows, 2 * SH_L, HID, 0, 2 * SH_L, mi.f16);
         try d.launch(cd.kswigu, .{ .x = (ns + 255) / 256 }, .{ cd.shgu_buf, cd.shact, @as(i32, SH_L), @as(i32, @intCast(ns)) });
     } else {
-        try dv.gemmMx(d, cd.a.mixed, L.shg, cd.shg, rows, SH_L, HID, 0, SH_L, false);
-        try dv.gemmMx(d, cd.a.mixed, L.shu, cd.shu, rows, SH_L, HID, 0, SH_L, false);
+        try dv.gemmMx(d, mi.x, L.shg, cd.shg, rows, SH_L, HID, 0, SH_L, mi.f16);
+        try dv.gemmMx(d, mi.x, L.shu, cd.shu, rows, SH_L, HID, 0, SH_L, mi.f16);
         try d.launch(cd.kswi, .{ .x = (ns + 127) / 128 }, .{ cd.shg, cd.shu, cd.shact, ns });
     }
     try dv.gemmMx(d, cd.shact, L.shd, cd.shp, rows, HID, SH_L, 0, HID, false);
@@ -1834,13 +1853,15 @@ fn bodyB(g: *Gen4, ids: []const i32, rows: usize, pos0: usize, want: usize, batc
         if (li == 1) if (g.ple) |p| try pleLayer1B(g, p, rows, batch);
         try dumpCard0(g, li, "hIn", g.cd[0].a.h, rows * WIDE, 2);
         try xcheck(g, li, "hIn", pickH, rows * WIDE * 2);
-        for (0..R) |r| try dv.hcReadout(g.dev(r), g.cd[r].a, g.layers[li][r].dA, rows, true);
+        for (0..R) |r| try dv.hcReadoutX(g.dev(r), g.cd[r].a, g.layers[li][r].dA, rows, true, if (g.mx_x16) g.tp.x16[r] else null);
         try dumpCard0(g, li, "mixedA", g.cd[0].a.mixed, rows * D, 2);
+        g.x16_live = g.mx_x16 and dv.hcWritesX16(rows); // the readout just wrote mixed's fp16 copy
         for (0..R) |r| {
             if (batch) |bt| {
                 if (l1.isAttnLayer(li)) try attnMulti(g, r, li, bt) else try gdnMulti(g, r, li, bt.len);
             } else if (l1.isAttnLayer(li)) try attnCard(g, r, li, rows, pos0) else try gdnCard(g, r, li, rows);
         }
+        g.x16_live = false;
         const fsum = sumInWriteback(g, rows);
         try exchange(g, rows, true, if (fsum) null else allCards(g));
         try dumpCard0(g, li, "br", g.cd[0].a.branch, rows * D, 4);
@@ -1851,7 +1872,9 @@ fn bodyB(g: *Gen4, ids: []const i32, rows: usize, pos0: usize, want: usize, batc
         }
         try dumpCard0(g, li, "mixedM", g.cd[0].a.mixed, rows * D, 2);
         try xcheck(g, li, "mixedM", pickMixed, rows * D * 2);
+        g.x16_live = g.mx_x16 and dv.hcWritesX16(rows);
         for (0..R) |r| try moeCard(g, r, li, rows);
+        g.x16_live = false;
         try xcheck(g, li, "pick", pickPick, rows * SLOTS * 2);
         try exchange(g, rows, true, if (fsum) null else allCards(g));
         try dumpCard0(g, li, "brMoe", g.cd[0].a.branch, rows * D, 4);
@@ -2337,6 +2360,7 @@ fn gdnMulti(g: *Gen4, r: usize, li: usize, B: usize) !void {
     const d = g.dev(r);
     const cd = &g.cd[r];
     const L = &g.layers[li][r];
+    const mi = mixedIn(g, r, B);
     const w = L.dw orelse return error.NotLoaded;
     var a = cd.ga;
     // the layer's own stash rows (a verify window's keep replays them), not the shared scratch
@@ -2347,7 +2371,7 @@ fn gdnMulti(g: *Gen4, r: usize, li: usize, B: usize) !void {
     a.g = stashAt(g, r, li, ST_G);
     a.beta = stashAt(g, r, li, ST_B);
     const mt = mtOf(g, r, li);
-    try dv.gemmMx(d, cd.a.mixed, L.wq orelse return error.NotLoaded, a.p, B, GDN_W_L, D, 2, GDN_IN_L, false);
+    try dv.gemmMx(d, mi.x, L.wq orelse return error.NotLoaded, a.p, B, GDN_W_L, D, 2, GDN_IN_L, mi.f16);
     try d.launch(d.k.gdn_pre, .{ .x = @intCast(B), .y = NCONV_L / 256 }, .{
         a.p, a.cin, a.cout, w.conv, w.alog, w.dt, a.q, a.k, a.v, a.g, a.beta,
         @as(i32, @intCast(B)), @as(?*anyopaque, null), mt,
@@ -2372,9 +2396,10 @@ fn attnMulti(g: *Gen4, r: usize, li: usize, bt: []const Row) !void {
     const cd = &g.cd[r];
     const L = &g.layers[li][r];
     const B = bt.len;
+    const mi = mixedIn(g, r, B);
     const q = &cd.qsa;
     const mt = mtOf(g, r, li);
-    try dv.gemmMx(d, cd.a.mixed, L.iqk orelse return error.NotLoaded, q.ip, B, 640, D, 1, 640, false);
+    try dv.gemmMx(d, mi.x, L.iqk orelse return error.NotLoaded, q.ip, B, 640, D, 1, 640, mi.f16);
     const gq = L.gq orelse return error.NotLoaded;
     const gk = L.gk orelse return error.NotLoaded;
     const ys: usize = @min(256, (q.maxblocks + 7) / 8);
@@ -2416,11 +2441,11 @@ fn attnMulti(g: *Gen4, r: usize, li: usize, bt: []const Row) !void {
     };
     // q|gate, k, v in one launch (the same row layout; every one-row GEMV variant keeps a column's sum)
     if (std.c.getenv("Q4_QKV_SPLIT") == null and B <= 8) {
-        try dv.gemmMx(d, cd.a.mixed, L.aqkv orelse return error.NotLoaded, cd.aa.p, B, ATT_IN_L, D, 2, ATT_IN_L, false);
+        try dv.gemmMx(d, mi.x, L.aqkv orelse return error.NotLoaded, cd.aa.p, B, ATT_IN_L, D, 2, ATT_IN_L, mi.f16);
     } else {
-        try dv.gemmMx(d, cd.a.mixed, L.aq orelse return error.NotLoaded, cd.aa.p, B, AQW_L, D, 2, ATT_IN_L, false);
-        try dv.gemmMx(d, cd.a.mixed, L.ak orelse return error.NotLoaded, dv.off(cd.aa.p, AQW_L * 2), B, 256, D, 2, ATT_IN_L, false);
-        try dv.gemmMx(d, cd.a.mixed, L.av orelse return error.NotLoaded, dv.off(cd.aa.p, (AQW_L + 256) * 2), B, 256, D, 2, ATT_IN_L, false);
+        try dv.gemmMx(d, mi.x, L.aq orelse return error.NotLoaded, cd.aa.p, B, AQW_L, D, 2, ATT_IN_L, mi.f16);
+        try dv.gemmMx(d, mi.x, L.ak orelse return error.NotLoaded, dv.off(cd.aa.p, AQW_L * 2), B, 256, D, 2, ATT_IN_L, mi.f16);
+        try dv.gemmMx(d, mi.x, L.av orelse return error.NotLoaded, dv.off(cd.aa.p, (AQW_L + 256) * 2), B, 256, D, 2, ATT_IN_L, mi.f16);
     }
     var a = cd.aa;
     a.qn = L.qn orelse return error.NotLoaded;
