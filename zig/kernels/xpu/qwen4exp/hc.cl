@@ -2178,7 +2178,7 @@ KERNEL(16) void ar_fence_q(global const volatile float *D0, global const volatil
 }
 
 // ---- the MTP chain on the cards: each card's draft rows' (max, column) pairs into every card's pair plane (a rank's
-// 16 slots), then pair_combine: the first maximum over the cards (rank order: the lowest column on ties) as the next
+// PW = tp4.MAXS slots), then pair_combine: the first maximum over the cards (rank order: the lowest column on ties) as the next
 // pass's token ids, without the host.
 // PW: a rank's slots in the planes (tp4.MAXS), the grid (nw + 15) / 16 work-groups.
 KERNEL(16) void pair_push4(global const float2 *SRC, global float2 *D0, global float2 *D1, global float2 *D2,

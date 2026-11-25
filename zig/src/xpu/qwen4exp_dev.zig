@@ -932,6 +932,7 @@ fn xmxLaunch(d: *Dev, kern: ze.H, v: usize, x: *anyopaque, k: usize, w: anytype,
         const xo = off(x, r0 * k * 2);
         const yo = off(y, r0 * yld * ysz);
         const g: ze.GroupCount = .{ .x = @intCast((n + 15) / 16) };
+        kp_shape = .{ @intCast(m), @intCast(n), @intCast(k) }; // the profile's shape a launch (each slab its own rows)
         if (@TypeOf(w) == MxW) {
             try d.launch(kern, g, .{ xo, @as(i32, @intCast(k)), w.v, w.s, yo, m, @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)) });
         } else try d.launch(kern, g, .{ xo, @as(i32, @intCast(k)), w, yo, m, @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)) });
