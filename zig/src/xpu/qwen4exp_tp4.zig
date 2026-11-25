@@ -182,6 +182,7 @@ const kxv_vars = [_]KxvVar{
     .{ .name = "b2r16", .img = kb.expert_kxv_b2r16[0..] }, // half the B bytes by ALU, half from the 16x table
 };
 var kxv_sel: ?usize = null;
+var topk_sg = false; // Q4_TOPK_SG=1: fn_route_topk_sg (a sub-group a row, no barriers; the same picks and weights)
 var kxv_g: u32 = 0;
 var kprof_done = false; // Q4_KPROF: the batched profile prints once
 var head_prof_set = false; // Q4_KPROF_HEAD: which head graph carries the events, and how often it has replayed
@@ -322,6 +323,7 @@ pub const Gen4 = struct {
             }
         }
         l1.plan_scan = std.c.getenv("Q4_PLAN_SCAN") != null;
+        topk_sg = std.c.getenv("Q4_TOPK_SG") != null;
         kxv_g = if (std.c.getenv("Q4_KXV_G")) |v| std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0 else 0;
         g.unfused_moe = std.c.getenv("Q4_MOE_UNFUSED") != null;
         g.mx_x16 = std.c.getenv("Q4_MX_X16") != null;
@@ -877,7 +879,7 @@ fn initCard(g: *Gen4, r: usize) !void {
         .kgather = try d.kernel(mh, "embed_gather4", 256),
         .kcvt = try d.kernel(mr, "fn_bf16_to_f16", 128),
         .kswi = try d.kernel(mr, "fn_swiglu", 128),
-        .ktop = try d.kernel(mr, "fn_route_topk", 128),
+        .ktop = try d.kernel(mr, if (topk_sg) "fn_route_topk_sg" else "fn_route_topk", 128),
         .kpart = try d.kernel(mr, "fn_moe_partial_w", 128),
         .kpfold = try d.kernel(mr, "fn_moe_partial_fold", 128),
         .kplan1 = try d.kernel(mr, "fn_route_plan1", 128),
@@ -1660,7 +1662,10 @@ fn moeCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
             @as(u32, @intCast(r * NLOC512)), @as(u32, NLOC512), maxitems, tp.items[r], tp.members[r], tp.obd[r], dr.rs[r], dr.rw[r],
         });
     } else {
-        try d.launch(cd.ktop, .{ .x = @intCast(rows) }, .{ cd.logits, @as(u32, NEP), @as(u32, NE), @as(u32, TOPK), @as(u32, SLOTS), cd.pick, cd.wts, @as(u32, 1) });
+        if (topk_sg) {
+            dv.ran("topk_sg");
+            try d.launch(cd.ktop, .{ .x = @intCast((rows + 7) / 8) }, .{ cd.logits, @as(u32, NEP), @as(u32, NE), @as(u32, TOPK), @as(u32, SLOTS), cd.pick, cd.wts, @as(u32, 1), @as(u32, @intCast(rows)) });
+        } else try d.launch(cd.ktop, .{ .x = @intCast(rows) }, .{ cd.logits, @as(u32, NEP), @as(u32, NE), @as(u32, TOPK), @as(u32, SLOTS), cd.pick, cd.wts, @as(u32, 1) });
         if (l1.plan_scan) dv.ran("plan_scan");
         try d.launch(dr.plan[r], .{ .x = 1 }, .{
             cd.pick, cd.wts, @as(u32, @intCast(rows)), @as(u32, TOPK), @as(u32, SLOTS), @as(u32, @intCast(r * NLOC512)), @as(u32, NLOC512), maxitems,

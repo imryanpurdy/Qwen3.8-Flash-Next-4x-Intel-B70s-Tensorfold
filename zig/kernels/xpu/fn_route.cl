@@ -170,6 +170,61 @@ kernel void fn_route_topk(__global const float *L, uint nl, uint ne, uint topk, 
   }
 }
 
+// fn_route_topk_sg (Q4_TOPK_SG=1): fn_route_topk with a sub-group a row (8 rows a work-group, no SLM, no barriers):
+// lane l holds experts l + 16 j (j < 32) as ordk() values and its best (value, j); an iteration is one sub-group max
+// of the lanes' best keys, and only the winner's lane drops its pick and rescans. The keys are fn_route_topk's (a
+// total order: larger value, then lower id; within a lane ids rise with j, so the strict > scan keeps the lowest),
+// so the same picks in the same order; ex, total and the weights the same expressions in the same order: the same
+// bits. `rows` bounds the last work-group.
+#define TKS 32
+__attribute__((intel_reqd_sub_group_size(SGL))) __attribute__((reqd_work_group_size(128, 1, 1)))
+kernel void fn_route_topk_sg(__global const float *L, uint nl, uint ne, uint topk, uint slots,
+                             __global ushort *pick, __global float *wts, uint shared, uint rows) {
+  const uint r = get_group_id(0) * 8u + get_sub_group_id();
+  if (r >= rows) return;
+  const uint lane = get_sub_group_local_id();
+  __global const float *row = L + (ulong)r * nl;
+  uint o[TKS];
+#pragma unroll
+  for (uint j = 0; j < TKS; j++) {
+    const uint i = lane + j * 16u;
+    o[j] = ordk((i < ne) ? row[i] : -INFINITY);
+  }
+  uint bo = o[0], bj = 0;
+#pragma unroll
+  for (uint j = 1; j < TKS; j++) if (o[j] > bo) { bo = o[j]; bj = j; }
+  float top = 0.0f, total = 0.0f, mine = 0.0f;
+  uint pk = 0;
+  for (uint kk = 0; kk < topk; kk++) {
+    const ulong my = ((ulong)bo << 32) | (ulong)(0xffffffffu - (lane + bj * 16u));
+    const ulong bk = sub_group_reduce_max(my);
+    const float bv = unordk((uint)(bk >> 32));
+    const uint bi = 0xffffffffu - (uint)(bk & 0xffffffffu);
+    if (kk == 0) top = bv;
+    if (my == bk) {
+      // the winner's lane: its pick becomes -inf (fn_route_topk's v[j] = -INFINITY: the same key) and it rescans
+      const uint dj = bj;
+      bo = 0;
+#pragma unroll
+      for (uint j = 0; j < TKS; j++) {
+        if (j == dj) o[j] = ordk(-INFINITY);
+        if (j == 0 || o[j] > bo) { bo = o[j]; bj = j; }
+      }
+    }
+    const float ex = exp(bv - top);
+    total += ex;
+    if (lane == kk) { mine = ex; pk = bi; }
+  }
+  if (lane < topk) {
+    pick[(ulong)r * slots + lane] = (ushort)pk;
+    wts[(ulong)r * slots + lane] = mine / total;
+  }
+  if (shared && lane == topk) {
+    pick[(ulong)r * slots + topk] = (ushort)ne;
+    wts[(ulong)r * slots + topk] = 1.0f / (1.0f + exp(-row[ne]));
+  }
+}
+
 // fn_route_plan1: one decode row's fn_route_topk and this rank's moe_plan_rank in one kernel. The top-k is
 // fn_route_topk's code; the plan is moe_plan_rank's for one row: a pick's global slot is the count of the row's
 // picks with a smaller expert id (the counting sort's base), an owned item's index the count of owned picks with
