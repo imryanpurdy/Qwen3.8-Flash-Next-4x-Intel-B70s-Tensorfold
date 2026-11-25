@@ -103,6 +103,7 @@ pub const Kernels = struct {
     gdn_out: ze.H = null,
     attn_decode: ze.H = null,
     attn_merge: ze.H = null,
+    attn_pf: ze.H = null, // TP4 images only: a prompt chunk's attention slices on the XMX (decode.cl, Q4_PF_ATTN)
     attn_prep27: ze.H = null,
     gdn_step: ze.H = null,
 };
@@ -285,10 +286,12 @@ pub const Dev = struct {
             .gdn_out = try d.kern(mgdn, "gdn_out", 128),
             .attn_decode = try d.kern(mdec, "attn_decode", 16),
             .attn_merge = try d.kern(mdec, "attn_merge", 16),
+            .attn_pf = if (tp4_images) try d.kern(mdec, "attn_pf", 32) else null,
             .attn_prep27 = try d.kern(m27, "attn_prep", 256),
             .gdn_step = try d.kern(mdec, "gdn_step", 16),
         };
         for ([_]ze.H{ d.k.attn_prep, d.k.attn_decode, d.k.gdn_pre }) |k| try d.g.indirect(k);
+        if (d.k.attn_pf != null) try d.g.indirect(d.k.attn_pf); // K / V through the stream table, as attn_decode
     }
 
     pub fn deinit(d: *Dev) void {

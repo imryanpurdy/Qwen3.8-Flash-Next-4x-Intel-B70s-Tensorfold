@@ -571,4 +571,104 @@ kernel void attn_prompt8(global const ushort *Q, global const char *KC, global c
 }
 #endif // Q27_GQA == 6
 
+#if defined(Q27_QSA) && Q27_GQA <= 8
+// attn_pf: attn_decode's slices for a prompt chunk's rows on the XMX (qwen4_exp TP4, Q4_PF_ATTN). The same work split
+// and outputs as attn_decode (a row's keys -- its indexer's IDS[t][0, NKR) when SPR[t], else 0..POS[t] -- in SPLIT-key
+// slices, PM / PL / PO a (row, head, slice), merged by attn_merge unchanged), but a slice is one work-group of two
+// sub-groups that hold all Q27_GQA heads of the K/V head at once, so each key's K and V rows are read once a row
+// instead of once a query part (attn_decode's QPARTS sub-groups each re-read them), and the products run as bf16
+// DPAS instead of a serial FMA chain a key:
+//   S = Q K^T: a tile of 16 keys; M = the heads (padded to 8, the pad rows zero), N = the keys, K = the dims. Sub-group
+//     hf holds dims [128 hf, 128 hf + 128) of Q (the A operand, lane = dim) and gathers each lane's own key's 32-byte
+//     dim pairs (the B operand: lane = key, so the indexer's scattered rows load as plain per-lane reads). Each 16-dim
+//     DPAS starts from zero and the eight partials add in fp32 (qsa_scores_x2's form), then the two halves' partials
+//     add through local memory (a + b == b + a, so both sub-groups hold the same bits) and scale.
+//   softmax: per head, the tile's max over the lanes (sub_group_reduce_max), max-subtracted exp() in fp32, the running
+//     max and a per-lane fp32 partial of l rescaled by exp(m_old - m_new) a tile (not a key); l = the lanes' sum.
+//   O += P V: P comes out of the scores in the A layout (lane = key), V is the B operand (lane = dim, key pairs packed
+//     from 16 uniform block reads of the gathered rows). P is split into NP bf16 pieces, a DPAS each (the high one
+//     from zero, the small ones chained), added in fp32: NP = 3 is P exactly (24 significand bits = 8 + 8 + 8, so
+//     every product p v is exact in fp32), NP = 2 P to ~16 bits, NP = 1 bf16 P (FlashAttention's form). O stays
+//     fp32 (lane = dim), rescaled a tile.
+// Every sum is fp32 and every exp max-subtracted, but the order differs from attn_decode's key-serial chain: CPU-gated.
+// Grid (NS, Q27_AKV, rows), 32 work-items; MT and POS required (the multi-stream form attnCard passes), cap 0 only.
+#pragma OPENCL EXTENSION cl_intel_subgroup_matrix_multiply_accumulate : enable
+#define PF_HALF 128
+__attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(32, 1, 1)))
+kernel void attn_pf(global const ushort *Q, global float *PM, global float *PL, global float *PO, int NS, float scale,
+                    global const ulong *MT, global const int *POS, global const int *IDS, global const int *NKR,
+                    global const int *SPR, int NP) {
+  local float XS[2][2][8][16]; // (tile parity, sub-group, head, lane): the halves' score partials
+  const int sp = get_group_id(0), hk = get_group_id(1), t = get_group_id(2);
+  const int lane = get_sub_group_local_id(), hf = get_sub_group_id(), d0 = hf * PF_HALF, qh0 = hk * Q27_GQA;
+  global const ushort *KC = (global const ushort *)MT[t * 8];
+  global const ushort *VC = (global const ushort *)MT[t * 8 + 1];
+  const bool sparse = SPR && SPR[t];
+  const int last = sparse ? NKR[t] - 1 : POS[t];
+  const int j0 = sp * SPLIT, j1 = min(j0 + SPLIT, last + 1);
+  short8 qa[8]; // A tiles of Q: chunk c = dims d0 + 16 c + lane, register m = head
+  __attribute__((opencl_unroll_hint)) for (int c = 0; c < 8; c++)
+    __attribute__((opencl_unroll_hint)) for (int m = 0; m < 8; m++)
+      qa[c][m] = m < Q27_GQA ? as_short(Q[((long)t * Q27_AQ + qh0 + m) * 256 + d0 + c * 16 + lane]) : (short)0;
+  float8 o[8]; // O: chunk c = dims d0 + 16 c + lane, register m = head
+  __attribute__((opencl_unroll_hint)) for (int c = 0; c < 8; c++) o[c] = (float8)(0.0f);
+  float8 mr = (float8)(-INFINITY), ls = (float8)(0.0f); // per head: the running max, this lane's part of l
+  int par = 0;
+  for (int jt = j0; jt < j1; jt += 16, par ^= 1) {
+    const int jl = min(jt + lane, j1 - 1); // a lane past the slice re-reads its last key (a written row), masked
+    const int kr = sparse ? IDS[(long)t * QSA_IDW + jl] : jl;
+    global const uint *kp = (global const uint *)(KC + ((long)kr * Q27_AKV + hk) * 256 + d0);
+    float8 s = (float8)(0.0f);
+    __attribute__((opencl_unroll_hint)) for (int c = 0; c < 8; c++)
+      s += intel_sub_group_bf16_bf16_matrix_mad_k16(qa[c], as_int8(vload8(c, kp)), (float8)(0.0f));
+    ushort8 vr[16]; // key k's V row at this half: lane = dim, element c = dims d0 + 16 c + lane
+    __attribute__((opencl_unroll_hint)) for (int k = 0; k < 16; k++)
+      vr[k] = intel_sub_group_block_read_us8(VC + ((long)sub_group_broadcast(kr, k) * Q27_AKV + hk) * 256 + d0);
+    __attribute__((opencl_unroll_hint)) for (int m = 0; m < 8; m++) XS[par][hf][m][lane] = s[m];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const bool live = jt + lane < j1;
+    float8 al = (float8)(1.0f), p = (float8)(0.0f);
+    __attribute__((opencl_unroll_hint)) for (int m = 0; m < Q27_GQA; m++) {
+      const float x = live ? (s[m] + XS[par][hf ^ 1][m][lane]) * scale : -INFINITY;
+      const float mn = fmax(mr[m], sub_group_reduce_max(x)); // finite: lane 0 is always live
+      al[m] = exp(mr[m] - mn);
+      p[m] = exp(x - mn);
+      ls[m] = ls[m] * al[m] + p[m];
+      mr[m] = mn;
+    }
+    // P in NP bf16 pieces (pad heads zero): ph + pm + pl == p exactly at NP = 3
+    short8 ph, pm, pl;
+    __attribute__((opencl_unroll_hint)) for (int m = 0; m < 8; m++) {
+      const ushort h = f2bf(p[m]);
+      const float r1 = p[m] - bf2f(h);
+      const ushort u = f2bf(r1);
+      ph[m] = as_short(h);
+      pm[m] = as_short(u);
+      pl[m] = as_short(f2bf(r1 - bf2f(u)));
+    }
+    __attribute__((opencl_unroll_hint)) for (int c = 0; c < 8; c++) {
+      int8 vb; // B: lane = dim, word i = keys (2i, 2i + 1)
+      __attribute__((opencl_unroll_hint)) for (int i = 0; i < 8; i++)
+        vb[i] = as_int((uint)vr[2 * i][c] | ((uint)vr[2 * i + 1][c] << 16));
+      // the high piece's DPAS from zero; the two small pieces (|pm v + pl v| <= 2^-8 |p v|) chained in one DPAS
+      // accumulator, then added in fp32
+      float8 d = intel_sub_group_bf16_bf16_matrix_mad_k16(ph, vb, (float8)(0.0f));
+      if (NP > 2) d += intel_sub_group_bf16_bf16_matrix_mad_k16(pm, vb, intel_sub_group_bf16_bf16_matrix_mad_k16(pl, vb, (float8)(0.0f)));
+      else if (NP > 1) d += intel_sub_group_bf16_bf16_matrix_mad_k16(pm, vb, (float8)(0.0f));
+      o[c] = o[c] * al + d;
+    }
+  }
+  __attribute__((opencl_unroll_hint)) for (int m = 0; m < Q27_GQA; m++) {
+    const long base = ((long)t * Q27_AQ + qh0 + m) * NS + sp;
+    const float l = sub_group_reduce_add(ls[m]);
+    if (hf == 0 && lane == 0) {
+      PM[base] = mr[m];
+      PL[base] = l;
+    }
+    __attribute__((opencl_unroll_hint)) for (int c = 0; c < 8; c++) PO[base * 256 + d0 + c * 16 + lane] = o[c][m];
+  }
+}
+#undef PF_HALF
+#endif // Q27_QSA && Q27_GQA <= 8
+
 #include "decode_prefix.cl"
