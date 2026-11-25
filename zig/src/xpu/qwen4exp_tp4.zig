@@ -124,6 +124,11 @@ pub const Card = struct {
     kgx: ze.H = null, // Q4_EXP_GX: fn_expert_gx over the gathered plane xg (exp_gather), the prompt experts' bits
     kxgather: ze.H = null,
     xg: ?*anyopaque = null, // [pairs][HID] f16: the routed rows in pair order
+    kgx2: ze.H = null, // Q4_GX2 / Q4_GX_PRE32: fn_expert_gx2 (no dead passes or m8 tiles; fn_expert_gxp32: pre-scaled B)
+    kgxgu: ze.H = null, // Q4_GX_GU: fn_expert_gxgu, gate and up in one launch with fn_swiglu16 in its epilogue
+    kxgatherp: ze.H = null, // Q4_XGATHER_P: exp_gather_p, the gather by pairs
+    kpfold4: ze.H = null, // Q4_PFOLD4: fn_moe_partial_fold4 for prompt chunks
+    ktopsg: ze.H = null, // Q4_TOPK_SG: fn_route_topk_sg for prompt chunks
     a: dv.HcA,
     ga: dv.GdnA,
     aa: dv.AttnA,
@@ -182,7 +187,6 @@ const kxv_vars = [_]KxvVar{
     .{ .name = "b2r16", .img = kb.expert_kxv_b2r16[0..] }, // half the B bytes by ALU, half from the 16x table
 };
 var kxv_sel: ?usize = null;
-var topk_sg = false; // Q4_TOPK_SG=1: fn_route_topk_sg (a sub-group a row, no barriers; the same picks and weights)
 var kxv_g: u32 = 0;
 var kprof_done = false; // Q4_KPROF: the batched profile prints once
 var head_prof_set = false; // Q4_KPROF_HEAD: which head graph carries the events, and how often it has replayed
@@ -312,8 +316,17 @@ pub const Gen4 = struct {
         g.plepush = std.c.getenv("Q4_PLE_PUSH") != null;
         g.split_gu = std.c.getenv("Q4_EXP_SPLIT") != null;
         g.exp_ks = std.c.getenv("Q4_EXP_KS") != null;
+        // the batched decode experts through fn_expert_kxv's byte-table form (b1) by default with the XMX: fn_expert_kx1's
+        // sums (batch windows 5: 4 / 16-row dumps byte-identical), a 16-row step 41.0 -> 30.5 ms; Q4_KXV=0 kx1
         kxv_sel = null;
-        if (std.c.getenv("Q4_KXV")) |v| {
+        const xmx_env = if (std.c.getenv("Q4_XMX")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true; // dv.xmx_on, set below
+        if (xmx_env) for (kxv_vars, 0..) |kv, i| if (std.mem.eql(u8, kv.name, "b1")) {
+            kxv_sel = i;
+        };
+        if (std.c.getenv("Q4_KXV")) |v| if (std.mem.eql(u8, std.mem.span(v), "0")) {
+            kxv_sel = null;
+        } else {
+            kxv_sel = null;
             for (kxv_vars, 0..) |kv, i| if (std.mem.eql(u8, std.mem.span(v), kv.name)) {
                 kxv_sel = i;
             };
@@ -323,7 +336,6 @@ pub const Gen4 = struct {
             }
         }
         l1.plan_scan = std.c.getenv("Q4_PLAN_SCAN") != null;
-        topk_sg = std.c.getenv("Q4_TOPK_SG") != null;
         kxv_g = if (std.c.getenv("Q4_KXV_G")) |v| std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0 else 0;
         g.unfused_moe = std.c.getenv("Q4_MOE_UNFUSED") != null;
         g.mx_x16 = std.c.getenv("Q4_MX_X16") != null;
@@ -359,6 +371,18 @@ pub const Gen4 = struct {
         // fewer bf16 pieces (not gated). Q4_PF_ATTN_CHECK=pos: both paths compared
         pf_attn = if (std.c.getenv("Q4_PF_ATTN")) |v| @min(3, std.fmt.parseInt(u8, std.mem.span(v), 10) catch 0) else if (dv.xmx_on) 3 else 0;
         pf_check = if (std.c.getenv("Q4_PF_ATTN_CHECK")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch null else null;
+        // the prompt-chunk MoE: the identical forms on by default (batch window 5: the combo's 1,024-step 4K logits
+        // byte-identical, chunk 25 382.6 -> 370.7 ms); each =0 turns it off. pre32 (a rounding change) failed the 4K
+        // gate: off
+        pexp = .{
+            .gx2 = envDef("Q4_GX2", true),
+            .gu = envDef("Q4_GX_GU", true),
+            .pre32 = envOn("Q4_GX_PRE32"),
+            .pf = envDef("Q4_GX_PF", true) and !envOn("Q4_GX_PRE32"),
+            .gather_p = envDef("Q4_XGATHER_P", true),
+            .pfold4 = envDef("Q4_PFOLD4", true),
+            .topk_sg = envDef("Q4_TOPK_SG", true),
+        };
         dv.mxr_wide = if (std.c.getenv("Q4_MXR_WIDE") != null) 1 else 0;
         dv.mx_dpas = if (std.c.getenv("Q4_MX_DPAS")) |v| std.fmt.parseInt(u8, std.mem.span(v), 10) catch 1 else 0;
         if (std.c.getenv("Q4_GEN_HDUMP")) |e| g.hdump = std.mem.span(e);
@@ -880,7 +904,7 @@ fn initCard(g: *Gen4, r: usize) !void {
         .kgather = try d.kernel(mh, "embed_gather4", 256),
         .kcvt = try d.kernel(mr, "fn_bf16_to_f16", 128),
         .kswi = try d.kernel(mr, "fn_swiglu", 128),
-        .ktop = try d.kernel(mr, if (topk_sg) "fn_route_topk_sg" else "fn_route_topk", 128),
+        .ktop = try d.kernel(mr, "fn_route_topk", 128),
         .kpart = try d.kernel(mr, "fn_moe_partial_w", 128),
         .kpfold = try d.kernel(mr, "fn_moe_partial_fold", 128),
         .kplan1 = try d.kernel(mr, "fn_route_plan1", 128),
@@ -912,6 +936,12 @@ fn initCard(g: *Gen4, r: usize) !void {
         // a 1,024-row chunk + the gather); Q4_EXP_GX=0: fn_expert_py over x16 by rows
         .kgx = if (gxOn()) try d.kernel(try d.module(if (gx64()) kb.expert_gx64[0..] else kb.expert_gx[0..]), "fn_expert_gx", 128) else null,
         .kxgather = if (gxOn()) try d.kernel(try d.module(kb.expert_gx[0..]), "exp_gather", 256) else null,
+        // the prompt-chunk MoE A/Bs (pexp, initOpts): every one but Q4_GX_PRE32 the default's bits by construction
+        .kgx2 = if (gxOn() and (pexp.gx2 or pexp.pre32 or pexp.pf)) try d.kernel(try d.module(pexp.image()), "fn_expert_gx2", 128) else null,
+        .kgxgu = if (gxOn() and pexp.gu) try d.kernel(try d.module(pexp.image()), "fn_expert_gxgu", 128) else null,
+        .kxgatherp = if (gxOn() and pexp.gather_p) try d.kernel(try d.module(kb.expert_gx[0..]), "exp_gather_p", 256) else null,
+        .kpfold4 = if (pexp.pfold4) try d.kernel(mr, "fn_moe_partial_fold4", 128) else null,
+        .ktopsg = if (pexp.topk_sg) try d.kernel(mr, "fn_route_topk_sg", 128) else null,
         .gemm32_y = if (std.c.getenv("Q4_EXP_Y")) |v| (std.fmt.parseInt(u32, std.mem.span(v), 10) catch 8) else if (std.c.getenv("Q4_EXP_PV")) |v| (if (std.mem.eql(u8, std.mem.span(v), "py")) @as(u32, 8) else 1) else 8,
         .kshadow = blk: {
             const sv: []const u8 = if (std.c.getenv("Q4_EXP_SHADOW")) |v| std.mem.span(v) else break :blk null;
@@ -1554,6 +1584,42 @@ pub var pf_attn: u8 = 0;
 /// it drains card 0 mid-forward; not with Q4_KPROF*).
 pub var pf_check: ?usize = null;
 
+/// The prompt-chunk MoE A/Bs (fn_expert.cl's GX block, fn_route.cl), each off by default, each its PATH-RAN marker:
+/// - Q4_GX2=1 (gx2): fn_expert_gx2 for gate, up and down: fn_expert_gx without the y work-groups past an item's
+///   passes and without the m8 tiles past its rows; the stored outputs' arithmetic is fn_expert_gx's: the same bits.
+/// - Q4_GX_GU=1 (gx_gu): gate and up in one launch (fn_expert_gxgu: one A tile feeds both, the swiglu in its epilogue,
+///   fn_swiglu16 and the fp32 gate/up planes gone); fn_expert_gx's sums and fn_swiglu16's expression: the same bits.
+/// - Q4_GX_PRE32=1 (gx_pre32): gx2 / gxgu from fn_expert_gxp32: B pre-scaled exactly in fp16, a k32 group's two DPAS
+///   chained, the fp32 fold once a k32 group. A different rounding: the CPU-reference gate. Implies the gx2 kernel.
+/// - Q4_GX_PF=1 (gx_pf): gx2 / gxgu from fn_expert_gxpf: the next slice's weights and a k32 group's two A tiles loaded
+///   ahead of their math; the same bits. Ignored with Q4_GX_PRE32 (that build's gxgu would spill). Implies gx2.
+/// - Q4_XGATHER_P=1 (xgather_p): exp_gather_p, the routed rows gathered by pairs (a sub-group a pair): the same bytes.
+/// - Q4_PFOLD4=1 (pfold4): fn_moe_partial_fold4 on prompt chunks, 4 columns a work-item: the same bits.
+/// - Q4_TOPK_SG=1 (topk_sg): fn_route_topk_sg on prompt chunks, a sub-group a row, no barriers: the same picks/weights.
+pub const Pexp = struct {
+    gx2: bool = false,
+    gu: bool = false,
+    pre32: bool = false,
+    pf: bool = false,
+    gather_p: bool = false,
+    pfold4: bool = false,
+    topk_sg: bool = false,
+
+    /// the image fn_expert_gx2 / fn_expert_gxgu come from
+    fn image(p: Pexp) []const u8 {
+        return if (p.pre32) kb.expert_gxp32[0..] else if (p.pf) kb.expert_gxpf[0..] else kb.expert_gx[0..];
+    }
+};
+pub var pexp: Pexp = .{};
+
+fn envOn(name: [*:0]const u8) bool {
+    return envDef(name, false);
+}
+/// `name` unset: `def`; "0": off; anything else: on
+fn envDef(name: [*:0]const u8, def: bool) bool {
+    return if (std.c.getenv(name)) |v| !std.mem.eql(u8, std.mem.span(v), "0") else def;
+}
+
 /// A chunk's attention, T rows a pass: the slices (attn_decode, or attn_pf when `pf`), then attn_merge.
 fn attnSlicesRun(d: *dv.Dev, a: dv.AttnA, q: *const l1.Qsa, mtl: *anyopaque, rows: usize, ns: usize, sparse: bool, pf: bool) !void {
     if (pf) dv.ran("pf_attn");
@@ -1665,9 +1731,10 @@ fn moeCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
             @as(u32, @intCast(r * NLOC512)), @as(u32, NLOC512), maxitems, tp.items[r], tp.members[r], tp.obd[r], dr.rs[r], dr.rw[r],
         });
     } else {
-        if (topk_sg) {
+        if (cd.ktopsg != null and rows > 16 and !g.batched) {
+            // prompt chunks: a sub-group a row (fn_route_topk's picks, weights and order)
             dv.ran("topk_sg");
-            try d.launch(cd.ktop, .{ .x = @intCast((rows + 7) / 8) }, .{ cd.logits, @as(u32, NEP), @as(u32, NE), @as(u32, TOPK), @as(u32, SLOTS), cd.pick, cd.wts, @as(u32, 1), @as(u32, @intCast(rows)) });
+            try d.launch(cd.ktopsg, .{ .x = @intCast((rows + 7) / 8) }, .{ cd.logits, @as(u32, NEP), @as(u32, NE), @as(u32, TOPK), @as(u32, SLOTS), cd.pick, cd.wts, @as(u32, 1), @as(u32, @intCast(rows)) });
         } else try d.launch(cd.ktop, .{ .x = @intCast(rows) }, .{ cd.logits, @as(u32, NEP), @as(u32, NE), @as(u32, TOPK), @as(u32, SLOTS), cd.pick, cd.wts, @as(u32, 1) });
         if (l1.plan_scan) dv.ran("plan_scan");
         try d.launch(dr.plan[r], .{ .x = 1 }, .{
@@ -1720,18 +1787,43 @@ fn moeCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
             if (gx64()) dv.ran("exp_gx64");
             if (cd.xg == null) cd.xg = try d.alloc(TMAX * TOPK * HID * 2);
             const pairs: u32 = @intCast(rows * TOPK);
-            _ = pairs;
-            // the card's own items' rows only (a work-group an item)
-            try d.launch(cd.kxgather, .{ .x = maxitems }, .{ tp.x16[r], tp.members[r], cd.xg.?, @as(u32, HID), tp.items[r] });
-            try l1.launchExpertY(d, cd.kgx, &gm, cd.xg.?, @intCast(HID), tp.members[r], tp.items[r], tp.obd[r], tp.gbuf[r], tp.dlut[r], maxitems, ny);
-            try l1.launchExpertY(d, cd.kgx, &um, cd.xg.?, @intCast(HID), tp.members[r], tp.items[r], tp.obd[r], tp.ubuf[r], tp.dlut[r], maxitems, ny);
+            if (cd.kxgatherp) |kg| {
+                // every pair of the chunk a sub-group; the ones another card owns return at once
+                dv.ran("xgather_p");
+                try d.launch(kg, .{ .x = (pairs + 15) / 16 }, .{ tp.x16[r], dr.rs[r], cd.xg.?, @as(u32, HID), @as(u32, TOPK), pairs });
+            } else {
+                // the card's own items' rows only (a work-group an item)
+                try d.launch(cd.kxgather, .{ .x = maxitems }, .{ tp.x16[r], tp.members[r], cd.xg.?, @as(u32, HID), tp.items[r] });
+            }
+            if (pexp.pre32) dv.ran("gx_pre32");
+            if (pexp.pf) dv.ran("gx_pf");
+            if (cd.kgxgu) |kgu| {
+                // gate and up of a block in one sub-group, act = fp16(silu(g) * u) straight into actd
+                dv.ran("gx_gu");
+                const wgs: u32 = @intCast((gm.n / 16 + 7) / 8);
+                try d.launch(kgu, .{ .x = maxitems * wgs, .y = ny }, .{
+                    cd.xg.?, @as(u32, @intCast(HID)), tp.members[r], tp.items[r], tp.obd[r],
+                    gm.w, gm.bases, gm.abs_rows, gm.abs_bytes, gm.gsc,
+                    um.w, um.bases, um.abs_rows, um.abs_bytes, um.gsc,
+                    tp.dlut[r], tp.actd[r], @as(u32, @intCast(gm.n)), @as(u32, @intCast(gm.k)), @as(u32, @intCast(gm.k / 32)), wgs, maxitems,
+                });
+            } else {
+                const kx = if (cd.kgx2) |k2| blk: {
+                    dv.ran("gx2");
+                    break :blk k2;
+                } else cd.kgx;
+                try l1.launchExpertY(d, kx, &gm, cd.xg.?, @intCast(HID), tp.members[r], tp.items[r], tp.obd[r], tp.gbuf[r], tp.dlut[r], maxitems, ny);
+                try l1.launchExpertY(d, kx, &um, cd.xg.?, @intCast(HID), tp.members[r], tp.items[r], tp.obd[r], tp.ubuf[r], tp.dlut[r], maxitems, ny);
+            }
         } else {
             try l1.launchExpertY(d, ek, &gm, tp.x16[r], @intCast(HID), tp.members[r], tp.items[r], tp.obd[r], tp.gbuf[r], tp.dlut[r], maxitems, ny);
             try l1.launchExpertY(d, ek, &um, tp.x16[r], @intCast(HID), tp.members[r], tp.items[r], tp.obd[r], tp.ubuf[r], tp.dlut[r], maxitems, ny);
         }
     }
     const na: u32 = @intCast(plane * MOE);
-    try d.launch(dr.swi16[r], .{ .x = (na + 127) / 128 }, .{ tp.gbuf[r], tp.ubuf[r], tp.actd[r], na });
+    // fn_expert_gxgu wrote actd already (its epilogue is fn_swiglu16 on this card's pairs)
+    const gu_fused = !(ks or kx1) and ek == cd.kgemm32 and cd.kgx != null and cd.kgxgu != null and !(rows == 1 and !g.split_gu);
+    if (!gu_fused) try d.launch(dr.swi16[r], .{ .x = (na + 127) / 128 }, .{ tp.gbuf[r], tp.ubuf[r], tp.actd[r], na });
     if (ks or kx1) {
         const wgs_d: u32 = @intCast(if (kx1) (dm_.n / 16 + 7) / 8 else (dm_.n / 16 + 1) / 2);
         try d.launch(if (kxv) cd.kxv_dn else if (kx1) cd.kx1 else cd.kks, .{ .x = kxvGrid(kxv, maxitems * wgs_d) }, .{
@@ -1743,7 +1835,8 @@ fn moeCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
     } else {
         if (ek == cd.kgemm32) if (cd.kshadow) |sk| try l1.launchExpertY(d, sk, &dm_, tp.actd[r], @intCast(MOE), tp.slotd[r], tp.items[r], tp.obd[r], tp.ey[r], tp.dlut[r], maxitems, cd.gemm32_y);
         // fn_expert_gx reads actd's rows in pair order directly (slotd is the identity)
-        const dk = if (ek == cd.kgemm32 and cd.kgx != null) cd.kgx else ek;
+        const dk = if (ek == cd.kgemm32 and cd.kgx != null) (cd.kgx2 orelse cd.kgx) else ek;
+        if (ek == cd.kgemm32 and cd.kgx != null and cd.kgx2 != null) dv.ran("gx2");
         try l1.launchExpertY(d, dk, &dm_, tp.actd[r], @intCast(MOE), tp.slotd[r], tp.items[r], tp.obd[r], tp.ey[r], tp.dlut[r], maxitems, if (ek == cd.kgemm32) cd.gemm32_y else 1);
     }
     const part = sendBuf(g, r);
@@ -1764,6 +1857,12 @@ fn moeCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
         try d.launch(cd.kpart, .{ .x = @intCast(rows), .y = HID / 128 }, .{ tp.ey[r], dr.rs[r], dr.rw[r], part, @as(u32, HID), @as(u32, TOPK) });
         try d.launch(cd.kfold, .{ .x = @intCast((HID + 255) / 256), .y = @intCast(rows) }, .{
             part, cd.shp, cd.wts, @as(i32, HID), @as(i32, SLOTS), @as(i32, TOPK),
+        });
+    } else if (cd.kpfold4 != null and ek == cd.kgemm32) {
+        // prompt chunks: 4 columns a work-item, each column's chain as fn_moe_partial_fold's
+        dv.ran("pfold4");
+        try d.launch(cd.kpfold4, .{ .x = @intCast(rows), .y = HID / 512 }, .{
+            tp.ey[r], dr.rs[r], dr.rw[r], part, @as(u32, HID), @as(u32, TOPK), cd.shp, cd.wts, @as(u32, SLOTS),
         });
     } else try d.launch(cd.kpfold, .{ .x = @intCast(rows), .y = HID / 128 }, .{
         tp.ey[r], dr.rs[r], dr.rw[r], part, @as(u32, HID), @as(u32, TOPK), cd.shp, cd.wts, @as(u32, SLOTS),

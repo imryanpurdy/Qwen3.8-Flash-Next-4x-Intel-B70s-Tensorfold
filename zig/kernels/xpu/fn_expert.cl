@@ -965,6 +965,337 @@ kernel void exp_gather(__global const ushort *x, __global const uint *members, _
     vstore8(vload8(0, x + (ulong)members[p] * k + c), 0, xg + (ulong)p * k + c);
   }
 }
+
+// exp_gather_p (Q4_XGATHER_P): exp_gather's copy by pairs instead of items: a sub-group a (row, k) pair of the chunk
+// copies the row of x to XG at the pair's global slot when this card owns its expert (rs[p] is that slot, ~0 when
+// another card does), so an ~80-row item no longer runs on one work-group while the rest wait (226 us a layer at a
+// 1,024-row chunk, ~115 GB/s). The same bytes at the same places. Grid: ceil(pairs / 16) work-groups of 16 sub-groups.
+__attribute__((intel_reqd_sub_group_size(SG))) __attribute__((reqd_work_group_size(256, 1, 1)))
+kernel void exp_gather_p(__global const ushort *x, __global const uint *rs, __global ushort *xg, uint k, uint topk,
+                         uint pairs) {
+  const uint p = get_group_id(0) * 16u + get_sub_group_id();
+  if (p >= pairs) return;
+  const uint s = rs[p];
+  if (s == 0xffffffffu) return;
+  const uint lane = get_sub_group_local_id();
+  __global const ushort *src = x + (ulong)(p / topk) * k;
+  __global ushort *dst = xg + (ulong)s * k;
+  for (uint c = lane * 8u; c < k; c += SG * 8u) vstore8(vload8(0, src + c), 0, dst + c);
+}
+
+// A k32 group's two 16-block scales (fn_expert_gx's lookup: the row's E4M3 base + nibble, or the verbatim sidecar).
+inline float2 gx_scales(uchar base, uint ord, uchar nib, __local const float *lut_s, __global const uchar *abs_bytes,
+                        uint cols, uint g) {
+  if (base == ABS_BASE) return (float2)(lut_s[abs_bytes[(ulong)ord * cols + 2u * g]], lut_s[abs_bytes[(ulong)ord * cols + 2u * g + 1u]]);
+  return (float2)(lut_s[base + (nib & 15u)], lut_s[base + (nib >> 4)]);
+}
+
+// B scaled by its 16-block scale in fp16 (GXPRE32): an E2M1 code (<= 2 significant bits) times an E4M3 scale (<= 4,
+// 2^-9..480) has <= 6 significant bits and stays a normal fp16 (>= 2^-10), so every product is exact.
+inline int8 gx_prescale(int8 b, float sv) {
+  const half2 sh = (half2)((half)sv, (half)sv);
+  return (int8)(as_int(as_half2(b.s0) * sh), as_int(as_half2(b.s1) * sh), as_int(as_half2(b.s2) * sh), as_int(as_half2(b.s3) * sh),
+                as_int(as_half2(b.s4) * sh), as_int(as_half2(b.s5) * sh), as_int(as_half2(b.s6) * sh), as_int(as_half2(b.s7) * sh));
+}
+
+// A slice's four k32 weight groups of one 16-column block: 16 code bytes a lane and the nibble byte (fn_expert_gx's loads).
+inline void gx_wload(__private uint4 *wv, __private uchar *nb, __global const uchar *wp, uint s, uint lane) {
+#pragma unroll
+  for (uint gg = 0; gg < 4; gg++) {
+    const __global uchar *gb = wp + (ulong)(s * 4u + gg) * 272u;
+    wv[gg] = vload4(0, (__global const uint *)(gb + lane * 16u));
+    nb[gg] = intel_sub_group_block_read_uc((__global uchar *)(gb + 256u));
+  }
+}
+
+// A pass's GXR rows x 16 k of the plane at column kc as DPAS A tiles (rows past the item read as zero).
+inline void gx_aread(__private ushort *a32, __global const ushort *xa, uint k, uint cnt, uint x_stride, uint kc, uint r0) {
+#pragma unroll
+  for (uint hb = 0; hb < GXR / 32; hb++)
+    intel_sub_group_2d_block_read_16b_32r16x1c((__global void *)xa, k * 2, cnt, x_stride * 2, (int2)(kc, r0 + hb * 32u), a32 + hb * 32);
+}
+
+// fn_expert_gx2 (Q4_GX2): fn_expert_gx without the work whose results are never stored; every stored output's
+// arithmetic is fn_expert_gx's (k ascending, a DPAS from zero a k16, acc = fma(partial, scale, acc), x weight_scale_2):
+//  1. a y work-group past the item's passes returns before the LUT copy and its barrier (uniform over the group): at
+//     the default 8 y groups an item and ~20-row items, 7 of 8 groups did only that;
+//  2. a pass's m8 tiles past the item's rows skip their DPAS and fold (rows never stored: a 20-row item ran 4 tiles a
+//     k16 for 3 live ones, ~1/4 of the chunk's expert DPAS on padding).
+// GXPRE32 (the fn_expert_gxp32 image, Q4_GX_PRE32; a different rounding, so CPU-gated): B pre-scaled exactly in fp16
+// (gx_prescale), a k32 group's two DPAS chained from zero, and the fp32 fold once a k32 group: acc += chain. (The
+// older PRESCALE accumulated all of K inside the DPAS and failed the 4K gate on cos p01; this keeps fp32 between
+// groups.)
+// GXPF (the fn_expert_gxpf image, Q4_GX_PF; the same bits): the next slice's weights loaded under this slice's math, and
+// both k16 halves' A tiles of a k32 group read before its first DPAS (fn_expert_gx waits on each load where it is used).
+__attribute__((intel_reqd_sub_group_size(SG))) __attribute__((reqd_work_group_size(WGL, 1, 1)))
+kernel void fn_expert_gx2(__global const ushort *x, uint x_stride, __global const uint *members,
+                          __global const uint *items, __global const uint *out_base,
+                          __global const uchar *w, __global const uchar *bases,
+                          __global const ushort *abs_rows, __global const uchar *abs_bytes,
+                          __global const float *lut, __global float *out,
+                          uint n, uint k, uint groups, uint wgs, float gscale,
+                          __global const float *gscales, uint item_count) {
+  __local float lut_s[256];
+  const uint tid = get_local_id(0);
+  const uint lane = get_sub_group_local_id();
+  const uint sg = get_sub_group_id();
+  const uint it = get_group_id(0) / wgs;
+  const uint cnt = items[3 * it + 2];
+  if (get_group_id(1) * GXR >= cnt) return; // no pass of this item here: the whole work-group, before its barrier
+  for (uint i = tid; i < 256u; i += WGL) lut_s[i] = lut[i];
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const uint cb = (get_group_id(0) % wgs) * SGW + sg;
+  const uint nblk = n / 16u;
+  const uint cols = k / 16u;
+  const uint e = items[3 * it];
+  const uint first = items[3 * it + 1];
+  const uint ob = out_base[it];
+  if (cb >= nblk) return;
+  const float gs = (gscales == 0) ? gscale : gscales[(ulong)e * nblk + cb];
+  __global const uchar *wp = w + ((ulong)e * nblk + cb) * (ulong)groups * 272u;
+  const uchar base = intel_sub_group_block_read_uc((__global uchar *)(bases + (ulong)e * n + cb * 16u));
+  const uint ord = (base == ABS_BASE) ? abs_rows[(ulong)e * n + cb * 16u + lane] : 0;
+  __global const ushort *xa = x + (ulong)first * x_stride;
+  for (uint r0 = get_group_id(1) * GXR; r0 < cnt; r0 += GXR * get_num_groups(1)) {
+    const uint nt = min((cnt - r0 + 7u) / 8u, (uint)GXT); // the pass's live m8 tiles
+    float8 acc[GXT];
+#pragma unroll
+    for (uint h = 0; h < GXT; h++) acc[h] = 0.0f;
+#ifdef GXPF
+    uint4 wv[4];
+    uchar nb[4];
+    gx_wload(wv, nb, wp, 0, lane);
+#endif
+    for (uint s = 0; s < k / 128u; s++) {
+#ifdef GXPF
+      uint4 wn[4];
+      uchar nn[4];
+      if (s + 1u < k / 128u) gx_wload(wn, nn, wp, s + 1u, lane); // the next slice in flight under this one's math
+#else
+      uint4 wv[4];
+      uchar nb[4];
+      gx_wload(wv, nb, wp, s, lane);
+#endif
+#pragma unroll
+      for (uint gg = 0; gg < 4; gg++) {
+        const uint g = s * 4u + gg;
+        const float2 sc = gx_scales(base, ord, nb[gg], lut_s, abs_bytes, cols, g);
+#ifdef GXPRE32
+        float8 ch[GXT];
+#endif
+#ifdef GXPF
+        ushort a64[2][GXR]; // both k16 halves' A tiles issued before the first DPAS
+#pragma unroll
+        for (uint t = 0; t < 2; t++) gx_aread(a64[t], xa, k, cnt, x_stride, g * 32u + t * 16u, r0);
+#endif
+#pragma unroll
+        for (uint t = 0; t < 2; t++) {
+          const int8 b = t ? dec16(wv[gg].z, wv[gg].w) : dec16(wv[gg].x, wv[gg].y);
+          const float sv = t ? sc.y : sc.x;
+#ifdef GXPRE32
+          const int8 bs = gx_prescale(b, sv);
+#endif
+#ifdef GXPF
+          __private ushort *a32 = a64[t];
+#else
+          ushort a32[GXR];
+          gx_aread(a32, xa, k, cnt, x_stride, g * 32u + t * 16u, r0);
+#endif
+#pragma unroll
+          for (uint h = 0; h < GXT; h++) {
+            if (h < nt) {
+              short8 a;
+#pragma unroll
+              for (uint q = 0; q < 8; q++) a[q] = as_short(a32[h * 8 + q]);
+#ifdef GXPRE32
+              ch[h] = intel_sub_group_f16_f16_matrix_mad_k16(a, bs, t ? ch[h] : (float8)(0.0f));
+#else
+              const float8 p = intel_sub_group_f16_f16_matrix_mad_k16(a, b, (float8)(0.0f));
+              acc[h] = fma(p, (float8)(sv), acc[h]);
+#endif
+            }
+          }
+        }
+#ifdef GXPRE32
+#pragma unroll
+        for (uint h = 0; h < GXT; h++)
+          if (h < nt) acc[h] += ch[h];
+#endif
+      }
+#ifdef GXPF
+#pragma unroll
+      for (uint gg = 0; gg < 4; gg++) {
+        wv[gg] = wn[gg];
+        nb[gg] = nn[gg];
+      }
+#endif
+    }
+#pragma unroll
+    for (uint h = 0; h < GXT; h++) {
+      if (h >= nt) continue;
+      const float8 gv = acc[h] * gs;
+#pragma unroll
+      for (uint i = 0; i < 8; i++) {
+        const uint r = r0 + 8 * h + i;
+        if (r < cnt) out[(ulong)(ob + r) * n + cb * 16u + lane] = gv[i];
+      }
+    }
+  }
+}
+
+// fn_expert_gxgu (Q4_GX_GU): gate and up of one item in one launch, fn_swiglu16 in the epilogue. A sub-group owns
+// 16-column block cb of both matrices (n = 640 each), so each 16-k A tile read from XG feeds both, and the activation
+// act = fp16(silu(g) * u) is written to actd at the pair's row (fn_swiglu16's index): the fp32 gate and up planes are
+// never written or read back, and the swiglu runs on this card's pairs only (fn_swiglu16 covered the whole plane).
+// g and u are fn_expert_gx2's sums (the same order, GXPRE32 included) and the activation fn_swiglu16's expression,
+// so the same bits. Grid as fn_expert_gx: x = items * ceil(n / 16 / 8), y = the pass split.
+__attribute__((intel_reqd_sub_group_size(SG))) __attribute__((reqd_work_group_size(WGL, 1, 1)))
+kernel void fn_expert_gxgu(__global const ushort *x, uint x_stride, __global const uint *members,
+                           __global const uint *items, __global const uint *out_base,
+                           __global const uchar *gw, __global const uchar *gbases,
+                           __global const ushort *gabs_rows, __global const uchar *gabs_bytes, __global const float *ggsc,
+                           __global const uchar *uw, __global const uchar *ubases,
+                           __global const ushort *uabs_rows, __global const uchar *uabs_bytes, __global const float *ugsc,
+                           __global const float *lut, __global half *act,
+                           uint n, uint k, uint groups, uint wgs, uint item_count) {
+  __local float lut_s[256];
+  const uint tid = get_local_id(0);
+  const uint lane = get_sub_group_local_id();
+  const uint sg = get_sub_group_id();
+  const uint it = get_group_id(0) / wgs;
+  const uint cnt = items[3 * it + 2];
+  if (get_group_id(1) * GXR >= cnt) return;
+  for (uint i = tid; i < 256u; i += WGL) lut_s[i] = lut[i];
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const uint cb = (get_group_id(0) % wgs) * SGW + sg;
+  const uint nblk = n / 16u;
+  const uint cols = k / 16u;
+  const uint e = items[3 * it];
+  const uint first = items[3 * it + 1];
+  const uint ob = out_base[it];
+  if (cb >= nblk) return;
+  float gs[2];
+  uchar base[2];
+  uint ord[2];
+  __global const uchar *wp[2];
+  __global const uchar *ab[2];
+  gs[0] = ggsc[(ulong)e * nblk + cb];
+  gs[1] = ugsc[(ulong)e * nblk + cb];
+  wp[0] = gw + ((ulong)e * nblk + cb) * (ulong)groups * 272u;
+  wp[1] = uw + ((ulong)e * nblk + cb) * (ulong)groups * 272u;
+  ab[0] = gabs_bytes;
+  ab[1] = uabs_bytes;
+  base[0] = intel_sub_group_block_read_uc((__global uchar *)(gbases + (ulong)e * n + cb * 16u));
+  base[1] = intel_sub_group_block_read_uc((__global uchar *)(ubases + (ulong)e * n + cb * 16u));
+  ord[0] = (base[0] == ABS_BASE) ? gabs_rows[(ulong)e * n + cb * 16u + lane] : 0;
+  ord[1] = (base[1] == ABS_BASE) ? uabs_rows[(ulong)e * n + cb * 16u + lane] : 0;
+  __global const ushort *xa = x + (ulong)first * x_stride;
+  for (uint r0 = get_group_id(1) * GXR; r0 < cnt; r0 += GXR * get_num_groups(1)) {
+    const uint nt = min((cnt - r0 + 7u) / 8u, (uint)GXT);
+    float8 acc[2][GXT];
+#pragma unroll
+    for (uint m = 0; m < 2; m++)
+#pragma unroll
+      for (uint h = 0; h < GXT; h++) acc[m][h] = 0.0f;
+#ifdef GXPF
+    uint4 wv[2][4];
+    uchar nb[2][4];
+#pragma unroll
+    for (uint m = 0; m < 2; m++) gx_wload(wv[m], nb[m], wp[m], 0, lane);
+#endif
+    for (uint s = 0; s < k / 128u; s++) {
+#ifdef GXPF
+      uint4 wn[2][4];
+      uchar nn[2][4];
+      if (s + 1u < k / 128u) {
+#pragma unroll
+        for (uint m = 0; m < 2; m++) gx_wload(wn[m], nn[m], wp[m], s + 1u, lane);
+      }
+#else
+      uint4 wv[2][4];
+      uchar nb[2][4];
+#pragma unroll
+      for (uint m = 0; m < 2; m++) gx_wload(wv[m], nb[m], wp[m], s, lane);
+#endif
+#pragma unroll
+      for (uint gg = 0; gg < 4; gg++) {
+        const uint g = s * 4u + gg;
+        float2 sc[2];
+#pragma unroll
+        for (uint m = 0; m < 2; m++) sc[m] = gx_scales(base[m], ord[m], nb[m][gg], lut_s, ab[m], cols, g);
+#ifdef GXPRE32
+        float8 ch[2][GXT];
+#endif
+#ifdef GXPF
+        ushort a64[2][GXR];
+#pragma unroll
+        for (uint t = 0; t < 2; t++) gx_aread(a64[t], xa, k, cnt, x_stride, g * 32u + t * 16u, r0);
+#endif
+#pragma unroll
+        for (uint t = 0; t < 2; t++) {
+#ifdef GXPF
+          __private ushort *a32 = a64[t];
+#else
+          ushort a32[GXR];
+          gx_aread(a32, xa, k, cnt, x_stride, g * 32u + t * 16u, r0);
+#endif
+#pragma unroll
+          for (uint m = 0; m < 2; m++) {
+            const int8 b = t ? dec16(wv[m][gg].z, wv[m][gg].w) : dec16(wv[m][gg].x, wv[m][gg].y);
+            const float sv = t ? sc[m].y : sc[m].x;
+#ifdef GXPRE32
+            const int8 bs = gx_prescale(b, sv);
+#endif
+#pragma unroll
+            for (uint h = 0; h < GXT; h++) {
+              if (h < nt) {
+                short8 a;
+#pragma unroll
+                for (uint q = 0; q < 8; q++) a[q] = as_short(a32[h * 8 + q]);
+#ifdef GXPRE32
+                ch[m][h] = intel_sub_group_f16_f16_matrix_mad_k16(a, bs, t ? ch[m][h] : (float8)(0.0f));
+#else
+                const float8 p = intel_sub_group_f16_f16_matrix_mad_k16(a, b, (float8)(0.0f));
+                acc[m][h] = fma(p, (float8)(sv), acc[m][h]);
+#endif
+              }
+            }
+          }
+        }
+#ifdef GXPRE32
+#pragma unroll
+        for (uint m = 0; m < 2; m++)
+#pragma unroll
+          for (uint h = 0; h < GXT; h++)
+            if (h < nt) acc[m][h] += ch[m][h];
+#endif
+      }
+#ifdef GXPF
+#pragma unroll
+      for (uint m = 0; m < 2; m++)
+#pragma unroll
+        for (uint gg = 0; gg < 4; gg++) {
+          wv[m][gg] = wn[m][gg];
+          nb[m][gg] = nn[m][gg];
+        }
+#endif
+    }
+#pragma unroll
+    for (uint h = 0; h < GXT; h++) {
+      if (h >= nt) continue;
+      const float8 gv8 = acc[0][h] * gs[0];
+      const float8 uv8 = acc[1][h] * gs[1];
+#pragma unroll
+      for (uint i = 0; i < 8; i++) {
+        const uint r = r0 + 8 * h + i;
+        if (r < cnt) {
+          const float gv = gv8[i]; // fn_swiglu16's expression on fn_expert_gx's stored gate and up
+          act[(ulong)(ob + r) * n + cb * 16u + lane] = convert_half_rte((gv / (1.0f + exp(-gv))) * uv8[i]);
+        }
+      }
+    }
+  }
+}
 #endif
 
 #ifdef KXV
