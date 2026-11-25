@@ -225,7 +225,7 @@ pub const Lanes = struct {
         try r.reset();
     }
 
-    /// The env switches above, read once before the lane host starts (all off by default).
+    /// The env switches above, read once before the lane host starts.
     pub fn initOptions(b: *Lanes) !void {
         if (std.c.getenv("TF_FLASH_TIMING")) |v| {
             const level = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 1;
@@ -236,9 +236,12 @@ pub const Lanes = struct {
                 std.log.info("flash: TF_FLASH_TIMING={d}: the round breakdown every 256 rounds{s}", .{ level, if (level >= 3) " (the cards drained after draft and keep)" else "" });
             }
         }
-        if (std.c.getenv("TF_FLASH_LOGIT_ROWS")) |v| b.logit_sel = !std.mem.eql(u8, std.mem.span(v), "0");
-        if (std.c.getenv("TF_FLASH_PICK_THREADS")) |v| {
-            const n = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0;
+        // on by default: logits rows only as read and host draws on 8 threads (Nov 25 window 9: greedy and seeded
+        // sampled replies identical to off; 16 sampled streams 420.7 -> 440.3 tok/s, the round's host draws 3.07 ->
+        // 0.86 ms). TF_FLASH_LOGIT_ROWS=0 / TF_FLASH_PICK_THREADS=0: off
+        b.logit_sel = if (std.c.getenv("TF_FLASH_LOGIT_ROWS")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+        {
+            const n = if (std.c.getenv("TF_FLASH_PICK_THREADS")) |v| std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0 else 8;
             b.pick_threads = if (n >= 2 and b.pick_ctx_mt != null) @min(n, Picker.MAX) else 0;
         }
         if (b.logit_sel or b.pick_threads > 0) std.log.info("flash: logits rows only as read {}, host draws on {d} threads", .{ b.logit_sel, b.pick_threads });

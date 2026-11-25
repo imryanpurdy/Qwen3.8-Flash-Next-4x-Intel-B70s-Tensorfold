@@ -2607,18 +2607,31 @@ pub fn keepWindows(g: *Gen4, keep: []const usize) !void {
     for (0..R) |r| try g.dev(r).sync();
 }
 
+/// A batched step that leaves its logits on the cards (full_logits false: the server's greedy rounds, the MTP harness
+/// without a dump) replays a graph recorded without the logits rows' copy down (B x 62,080 x 4 bytes a card after the
+/// last kernel); a step that wants them replays one with it, the graphs keyed by that too (fn-dgap, Nov 25 window 9:
+/// MTP PASS at 1 / 4 / 16 streams, 16-stream round 81.0 -> 78.4 ms). Q4_GRAPH_NOLOGITS=0: every graph copies them
+fn graphNoLogits() bool {
+    const S = struct {
+        var v: ?bool = null;
+    };
+    if (S.v == null) S.v = envDef("Q4_GRAPH_NOLOGITS", true);
+    return S.v.?;
+}
+
 /// forwardMulti through the recorded step for these slots (recorded on first use).
 fn replayB(g: *Gen4, rows: []const Row, ids: []const i32, pos: []const i32, out: []f32) !void {
     const B = rows.len;
     var key: [MAXR]u8 = @splat(0xff);
     for (rows, 0..) |row, b| key[b] = @intCast(row.slot);
+    const lg = !graphNoLogits() or g.full_logits;
     var gr: ?*GraphB = null;
-    for (&g.bgraphs) |*e| if (e.*) |*x| if (x.n == B and std.mem.eql(u8, &x.key, &key)) {
+    for (&g.bgraphs) |*e| if (e.*) |*x| if (x.n == B and std.mem.eql(u8, &x.key, &key) and x.logits == lg) {
         gr = x;
     };
     var st: i64 = if (srv_on) l1.nowNs() else 0;
     const G = gr orelse blk: {
-        const x = try recordB(g, rows, key);
+        const x = try recordB(g, rows, key, lg);
         if (srv_on) {
             srvLap(.record, &st);
             srv_records += 1;
@@ -2717,6 +2730,7 @@ const GraphB = struct {
     used: usize,
     last: u64,
     words: [MAXR]u64 = @splat(0), // the rows' M-RoPE words (rope_word) its tables were filled with
+    logits: bool = true, // the logits rows copied down after the last kernel (graphNoLogits: false for a step without)
 };
 
 /// A GDN layer's stash on a card, MAXR rows each: the projection (GDN_IN_L halves a row), q, k, v, g, beta.
@@ -2784,7 +2798,7 @@ fn fillTables(g: *Gen4, r: usize, rows: []const Row, tab: []u64) !void {
     };
 }
 
-fn recordB(g: *Gen4, rows: []const Row, key: [MAXR]u8) !*GraphB {
+fn recordB(g: *Gen4, rows: []const Row, key: [MAXR]u8, logits: bool) !*GraphB {
     if (g.xcheck or g.hdump != null) return error.GraphNeedsPlainPath;
     // a free entry, else the least recently used
     var at: usize = 0;
@@ -2845,9 +2859,12 @@ fn recordB(g: *Gen4, rows: []const Row, key: [MAXR]u8) !*GraphB {
         const d = g.dev(r);
         try d.launch(g.kargmax[r], .{ .x = @intCast(B) }, .{ g.cd[r].logq, g.best_dev[r].?, @as(i32, VOCAB_PER), @as(i32, VOCAB_PER) });
         try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, gr.hbest[r], g.best_dev[r].?, B * 8, null, 0, null));
-        try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, gr.hout[r], g.cd[r].logq, B * VOCAB_PER * 4, null, 0, null));
+        if (logits) {
+            try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, gr.hout[r], g.cd[r].logq, B * VOCAB_PER * 4, null, 0, null));
+        } else dv.ran("graph_nologits");
         try ze.check(d.g.api.zeCommandListClose(gr.regs[r]));
     }
+    gr.logits = logits;
     gr.used = g.xr;
     g.xr = 0;
     gr.key = key;
