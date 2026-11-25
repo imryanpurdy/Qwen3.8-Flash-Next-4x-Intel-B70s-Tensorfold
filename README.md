@@ -10,6 +10,9 @@ head, 128 of the 512 experts a card), MTP drafting, and one KV pool shared by al
   byte-identical.
 - Long prompts fill in steps between decode rounds, so other streams keep generating.
 - Prompt cache (2 GiB VRAM + 32 GiB host), tool calling, structured outputs.
+- Image input with `--vision` (the model's ViT on card 3, up to 4 images and 1,024 image tokens a request; the KV pool
+  shrinks to ~363K tokens). Image replies are token-identical to the engine's own reference harness, and the tower is
+  within 1.7e-5 relative L2 of an fp32 CPU reference. Text speed is unchanged.
 - The engine is the `engine` branch of this repository (submodule `engine/`, pinned).
 
 ## Hardware it was measured on
@@ -29,7 +32,7 @@ git clone --recursive <this repository> && cd <it>
 ```
 
 `./start.sh --help` lists the optional flags (`--port`, `--host`, `--models DIR`, `--name`, `--parallel`,
-`--context`, `--host-cache-gib`, and `--prepare`: build and download only, no GPU use). Needs: `git`, `curl`, `python3`, `ocloc`, the `xe` driver, the Level Zero runtime,
+`--context`, `--host-cache-gib`, `--vision`, and `--prepare`: build and download only, no GPU use). Needs: `git`, `curl`, `python3`, `ocloc`, the `xe` driver, the Level Zero runtime,
 membership of the `render` group, `python3-venv`. From a fresh clone on this box: the engine build took ~4 minutes
 (Zig 0.17.0 and oneDNN's nGEN headers are fetched at pinned versions), the checkpoint download ~25 minutes at
 ~65 MB/s (unauthenticated; set `HF_TOKEN` for Hugging Face's higher limits), then serving ~90 s after `./start.sh` (about 30 s of it copying the PLE table into RAM).

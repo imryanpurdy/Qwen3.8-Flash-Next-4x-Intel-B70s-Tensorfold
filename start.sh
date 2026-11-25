@@ -2,11 +2,12 @@
 # Qwen3.8-Flash-Next on 4x Intel Arc Pro B70: TensorFold's native XPU engine (Level Zero), an OpenAI-compatible API.
 #
 #   ./start.sh [--port 8000] [--host 127.0.0.1] [--models DIR] [--name qwen3.8-flash-next]
-#              [--parallel 16] [--context 262144] [--host-cache-gib 32] [--prepare]
+#              [--parallel 16] [--context 262144] [--host-cache-gib 32] [--vision] [--prepare]
 #
 # Checks the host, builds the pinned engine (engine/, a submodule), fetches the checkpoint to an NVMe disk (the engine
 # reads its per-layer embedding (PLE) table from there for every token), starts the server and waits until it answers.
-# Every flag is optional; --prepare builds and downloads only (no GPU use). ./stop.sh stops the server.
+# Every flag is optional; --vision adds image input (the tower on card 3; the KV pool ~6 % smaller);
+# --prepare builds and downloads only (no GPU use). ./stop.sh stops the server.
 # Logs and build outputs live in .state/.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -14,7 +15,7 @@ ROOT=$PWD
 STATE=$ROOT/.state
 mkdir -p "$STATE"
 
-PORT=8000 HOST=127.0.0.1 MODELS="" NAME=qwen3.8-flash-next PARALLEL=16 CONTEXT=262144 HOST_CACHE=32 PREPARE=0
+PORT=8000 HOST=127.0.0.1 MODELS="" NAME=qwen3.8-flash-next PARALLEL=16 CONTEXT=262144 HOST_CACHE=32 PREPARE=0 VISION=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --port) PORT=$2; shift 2 ;;
@@ -24,8 +25,9 @@ while [ $# -gt 0 ]; do
     --parallel) PARALLEL=$2; shift 2 ;;
     --context) CONTEXT=$2; shift 2 ;;
     --host-cache-gib) HOST_CACHE=$2; shift 2 ;;
+    --vision) VISION=(--vision); shift ;;
     --prepare) PREPARE=1; shift ;;
-    -h | --help) sed -n 2,10p "$0"; exit 0 ;;
+    -h | --help) sed -n 2,11p "$0"; exit 0 ;;
     *) echo "start.sh: unknown flag $1 (--help)" >&2; exit 2 ;;
   esac
 done
@@ -173,7 +175,7 @@ fi
 echo "== server"
 LOG=$STATE/serve.log
 nohup "$BIN" serve "$CK" --tp 4 --host "$HOST" --port "$PORT" --name "$NAME" --context "$CONTEXT" --parallel "$PARALLEL" \
-  --prompt-cache-gib 2 --prompt-cache-host-gib "$HOST_CACHE" --no-update-check > "$LOG" 2>&1 &
+  --prompt-cache-gib 2 --prompt-cache-host-gib "$HOST_CACHE" --no-update-check "${VISION[@]}" > "$LOG" 2>&1 &
 echo $! > "$STATE/serve.pid"
 echo "  pid $(cat "$STATE/serve.pid"), log .state/serve.log; loading (1-3 min, longer on the first start while the page cache fills)"
 for _ in $(seq 1 180); do
