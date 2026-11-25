@@ -367,11 +367,14 @@ pub const Gen4 = struct {
         dv.tile_mx = dv.xmx_on and (std.mem.eql(u8, tv, "1") or std.mem.eql(u8, tv, "mx"));
         dv.tile2 = if (std.c.getenv("Q4_TILE2")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         seq_shard = if (std.c.getenv("Q4_SEQ_SHARD")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true; // bit-identical, 412 -> 363 ms a chunk
-        // the prompt reduce-scatter's push (exchangeRs / exchangeRsAg), off by default: Q4_RS_PUSH=u4 ar_rs_push3_u4
+        // the prompt reduce-scatter's push (exchangeRs / exchangeRsAg): Q4_RS_PUSH=u4 ar_rs_push3_u4
         // (16-byte stores, the three peers interleaved), =rot ar_rs_push3 with card r's peers from r + 1 (each card
         // receives from one peer at a time): the same bytes in the same places, bit-identical. Q4_RS_W=16 / 24: the peers'
         // partials on the wire as bf16 / their top 24 bits (half / 3/4 of the bytes: a rounding change, CPU-gated)
-        rs_push = if (std.c.getenv("Q4_RS_PUSH")) |v| std.meta.stringToEnum(RsPush, std.mem.span(v)) orelse .plain else .plain;
+        // the prompt reduce-scatter with 16-byte stores and the peers interleaved by default (batch window 6: 1,024-step
+        // byte-identical, chunk 25 343.2 -> 323.9 ms; the probe: rank-order pushes incast into one card at 11.4 GB/s);
+        // Q4_RS_PUSH=plain today's push, =rot rotated peers
+        rs_push = if (std.c.getenv("Q4_RS_PUSH")) |v| std.meta.stringToEnum(RsPush, std.mem.span(v)) orelse .u4 else .u4;
         rs_w = if (std.c.getenv("Q4_RS_W")) |v| std.fmt.parseInt(u8, std.mem.span(v), 10) catch 32 else 32;
         if (rs_w != 16 and rs_w != 24) rs_w = 32;
         dv.tile3 = if (std.c.getenv("Q4_TILE3")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false; // 432 vs 412 ms a chunk: off
