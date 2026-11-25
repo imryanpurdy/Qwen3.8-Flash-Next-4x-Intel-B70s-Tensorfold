@@ -1731,8 +1731,8 @@ kernel void hc_upmix_x4(global const ushort *ACT, global const ushort *W, global
         const int m = t * 8 + r;
         const bool live = m < M;
         const long xo = (long)(live ? m : 0) * Q4_HC_LOW + k0 + lane;
-        a0[r] = live ? as_short(x2d ? u0[m] : ACT[xo]) : (short)0;
-        a1[r] = live ? as_short(x2d ? u1[m] : ACT[xo + 16]) : (short)0;
+        a0[r] = live ? as_short((ushort)(x2d ? u0[m] : ACT[xo])) : (short)0;
+        a1[r] = live ? as_short((ushort)(x2d ? u1[m] : ACT[xo + 16])) : (short)0;
       }
       acc[t] = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, wl, acc[t]);
       acc[t] = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, wh, acc[t]);
