@@ -615,6 +615,11 @@ fn q4Imports(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         // the pass split over a contiguous activation plane, A by 2D block reads (Q4_EXP_GX)
         .{ .name = "fn_expert_gx", .defs = " -DPASSROWS=32 -DGX" },
         .{ .name = "fn_expert_gx64", .defs = " -DPASSROWS=32 -DGX -DGXR=64" },
+        // fn_expert_gx2 / fn_expert_gxgu with B pre-scaled in fp16 and the fp32 fold once a k32 group (Q4_GX_PRE32)
+        .{ .name = "fn_expert_gxp32", .defs = " -DPASSROWS=32 -DGX -DGXPRE32" },
+        // ... with the next slice's weights and a k32 group's A tiles loaded ahead (Q4_GX_PF; same bits; with GXPRE32
+        // fn_expert_gxgu spills 7 KB, so the two are not combined)
+        .{ .name = "fn_expert_gxpf", .defs = " -DPASSROWS=32 -DGX -DGXPF" },
         // decode experts with 8 k32 tiles loaded ahead (Q4_KX_Q=8; same bits)
         .{ .name = "fn_expert8q8", .defs = " -DPASSROWS=8 -DKXQ=8" },
         // the decode experts in 128-register mode (twice the threads an EU; Q4_KX_Q=g128; same bits)
@@ -645,6 +650,8 @@ fn q4Imports(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         \\pub const expert_py align(8) = @embedFile("fn_expert_py.bin").*;
         \\pub const expert_gx align(8) = @embedFile("fn_expert_gx.bin").*;
         \\pub const expert_gx64 align(8) = @embedFile("fn_expert_gx64.bin").*;
+        \\pub const expert_gxp32 align(8) = @embedFile("fn_expert_gxp32.bin").*;
+        \\pub const expert_gxpf align(8) = @embedFile("fn_expert_gxpf.bin").*;
         \\pub const expert8q8 align(8) = @embedFile("fn_expert8q8.bin").*;
         \\pub const expert8g128 align(8) = @embedFile("fn_expert8g128.bin").*;
     ), .target = target }));

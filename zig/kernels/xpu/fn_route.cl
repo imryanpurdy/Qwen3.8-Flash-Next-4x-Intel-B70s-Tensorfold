@@ -170,6 +170,56 @@ kernel void fn_route_topk(__global const float *L, uint nl, uint ne, uint topk, 
   }
 }
 
+// fn_route_topk_sg (Q4_TOPK_SG, prompt chunks): fn_route_topk with a sub-group a row, 8 rows a work-group and no
+// barriers or SLM (fn_route_topk: 2 barriers a round, 20 a row). A lane holds 32 of the <= 512 logits (expert
+// lane + 16 j); a round's best is one sub-group max of the same total-order key, so the same picks in the same order,
+// and top, total and the weights are the same fp32 values in the same order. Grid: ceil(rows / 8).
+__attribute__((intel_reqd_sub_group_size(SGL))) __attribute__((reqd_work_group_size(128, 1, 1)))
+kernel void fn_route_topk_sg(__global const float *L, uint nl, uint ne, uint topk, uint slots,
+                             __global ushort *pick, __global float *wts, uint shared, uint rows) {
+  const uint r = get_group_id(0) * 8u + get_sub_group_id();
+  if (r >= rows) return;
+  const uint lane = get_sub_group_local_id();
+  __global const float *row = L + (ulong)r * nl;
+
+  float v[32];
+#pragma unroll
+  for (uint j = 0; j < 32u; j++) {
+    const uint i = lane + j * SGL;
+    v[j] = (i < ne) ? row[i] : -INFINITY;
+  }
+
+  float top = 0.0f, total = 0.0f, mine = 0.0f;
+  uint pk = 0;
+  for (uint kk = 0; kk < topk; kk++) {
+    ulong bk = 0;
+#pragma unroll
+    for (uint j = 0; j < 32u; j++) {
+      const uint i = lane + j * SGL;
+      const ulong c = ((ulong)ordk(v[j]) << 32) | (ulong)(0xffffffffu - i);
+      if (c > bk) bk = c;
+    }
+    bk = sub_group_reduce_max(bk);
+    const float bv = unordk((uint)(bk >> 32));
+    const uint bi = 0xffffffffu - (uint)(bk & 0xffffffffu);
+    if (kk == 0) top = bv;
+#pragma unroll
+    for (uint j = 0; j < 32u; j++) if (lane + j * SGL == bi) v[j] = -INFINITY;
+    const float ex = exp(bv - top);
+    total += ex;
+    if (lane == kk) { mine = ex; pk = bi; }
+  }
+
+  if (lane < topk) {
+    pick[(ulong)r * slots + lane] = (ushort)pk;
+    wts[(ulong)r * slots + lane] = mine / total;
+  }
+  if (shared && lane == topk) {
+    pick[(ulong)r * slots + topk] = (ushort)ne;
+    wts[(ulong)r * slots + topk] = 1.0f / (1.0f + exp(-row[ne]));
+  }
+}
+
 // fn_route_plan1: one decode row's fn_route_topk and this rank's moe_plan_rank in one kernel. The top-k is
 // fn_route_topk's code; the plan is moe_plan_rank's for one row: a pick's global slot is the count of the row's
 // picks with a smaller expert id (the counting sort's base), an owned item's index the count of owned picks with
@@ -481,6 +531,24 @@ kernel void fn_moe_partial_fold(__global const float *ey, __global const uint *r
     if (s != 0xffffffffu) acc = fma(rw[row * topk + kk], ey[(ulong)s * n + c], acc);
   }
   part[(ulong)row * n + c] = fma(wts[row * slots + topk], sh[(ulong)row * n + c], acc);
+}
+
+// fn_moe_partial_fold4 (Q4_PFOLD4, prompt chunks): fn_moe_partial_fold with 4 columns a work-item (16-byte loads and
+// stores; a row's slots read by 5 work-groups, not 20), grid (rows, n / 512), n a multiple of 4. Each column's fma
+// chain in slot order and the shared fold are fn_moe_partial_fold's, element for element: the same bits.
+__attribute__((reqd_work_group_size(128, 1, 1)))
+kernel void fn_moe_partial_fold4(__global const float *ey, __global const uint *rs, __global const float *rw,
+                                 __global float *part, uint n, uint topk, __global const float *sh,
+                                 __global const float *wts, uint slots) {
+  const uint row = get_group_id(0);
+  const uint c = (get_group_id(1) * 128u + get_local_id(0)) * 4u;
+  if (c >= n) return;
+  float4 acc = 0.0f;
+  for (uint kk = 0; kk < topk; kk++) {
+    const uint s = rs[row * topk + kk];
+    if (s != 0xffffffffu) acc = fma((float4)(rw[row * topk + kk]), vload4(0, ey + (ulong)s * n + c), acc);
+  }
+  vstore4(fma((float4)(wts[row * slots + topk]), vload4(0, sh + (ulong)row * n + c), acc), 0, part + (ulong)row * n + c);
 }
 
 // br[row][c] = bf16-rounded (p0 + p1 + p2 + p3 + wsh * sh) as f32, the branch plane
