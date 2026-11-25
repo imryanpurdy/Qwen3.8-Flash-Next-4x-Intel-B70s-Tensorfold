@@ -4,6 +4,7 @@
 // single flows (one card to one peer: same root complex 0-1 / 2-3, across 0-2 ...), incast (three cards into one) and
 // the copy engine (zeCommandListAppendMemoryCopy on the copy group) for the same shapes.
 //   ./build.sh && ./pexprobe [reps=20] [nq=655360]       (from this directory: loads hc_q4.bin and pex_bmg.bin)
+//   PEX_NO_CE=1: skip the copy-engine configs (no lists on the copy group)
 // Per config: device time of the pushes on each sending card (kernel timestamps, the harness's KPROF time), the
 // span with the read-backs, the host time of one round on all senders, and GB/s a sending card (its egress).
 #include <level_zero/ze_api.h>
@@ -245,7 +246,7 @@ int main(int argc, char **argv) {
   plane = (size_t)4 * nq * 4;
   ze_device_mem_alloc_desc_t dd = {.stype = ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC};
   float *pat = malloc(plane);
-  have_ce = 1;
+  have_ce = getenv("PEX_NO_CE") == NULL; // PEX_NO_CE=1: no copy-engine lists or configs
   for (int r = 0; r < R; r++) {
     ze_device_properties_t p = {.stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES_1_2};
     CK(zeDeviceGetProperties(dv[r], &p));
@@ -263,7 +264,7 @@ int main(int argc, char **argv) {
     }
     if (oc < 0) { printf("card %d: no compute group\n", r); return 1; }
     lc[r] = mk(dv[r], oc);
-    if (ob >= 0) lb[r] = mk(dv[r], ob); else have_ce = 0;
+    if (ob >= 0 && have_ce) lb[r] = mk(dv[r], ob); else have_ce = 0;
     printf("card %d: %s, timer %lu Hz, compute group %d, copy group %d\n", r, p.name, (unsigned long)tres[r], oc, ob);
     CK(zeMemAllocDevice(ctx, &dd, plane, 64, dv[r], &src[r]));
     CK(zeMemAllocDevice(ctx, &dd, 64, 64, dv[r], &sink[r]));
