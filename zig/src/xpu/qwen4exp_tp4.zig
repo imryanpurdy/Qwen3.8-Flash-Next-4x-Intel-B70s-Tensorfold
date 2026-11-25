@@ -310,6 +310,12 @@ pub const Gen4 = struct {
         // under the single-card control's); XMX decode with plain experts and 256-key slices passes. Q4_ATTN_S64=1 /
         // Q4_EXP_KS=1 bring the failed forms back for A/B work.
         dv.attn_split64 = std.c.getenv("Q4_ATTN_S64") != null;
+        // Q4_ATTN_PD=1..3: the decode attention slices with D keys' loads in flight (attn_decode_p<D>, the same bits); off
+        dv.attn_pd = if (std.c.getenv("Q4_ATTN_PD")) |v| std.fmt.parseInt(u8, std.mem.span(v), 10) catch 255 else 0;
+        if (dv.attn_pd > 3) {
+            std.debug.print("Q4_ATTN_PD: 0..3\n", .{});
+            return error.BadAttnPd;
+        }
         const g = try gpa.create(Gen4);
         g.* = .{ .c = c, .tp = undefined, .dr = undefined, .vs = undefined, .layers = undefined, .mixW = undefined, .cd = undefined, .evs = undefined };
         g.xcheck = std.c.getenv("Q4_TP_XCHECK") != null;
@@ -1673,9 +1679,19 @@ fn envDef(name: [*:0]const u8, def: bool) bool {
     return if (std.c.getenv(name)) |v| !std.mem.eql(u8, std.mem.span(v), "0") else def;
 }
 
+/// PATH-RAN attn_pd<D> when d.k.attn_decode is attn_decode_p<D> (Q4_ATTN_PD)
+fn ranPd() void {
+    switch (dv.attn_pd) {
+        1 => dv.ran("attn_pd1"),
+        2 => dv.ran("attn_pd2"),
+        3 => dv.ran("attn_pd3"),
+        else => {},
+    }
+}
+
 /// A chunk's attention, T rows a pass: the slices (attn_decode, or attn_pf when `pf`), then attn_merge.
 fn attnSlicesRun(d: *dv.Dev, a: dv.AttnA, q: *const l1.Qsa, mtl: *anyopaque, rows: usize, ns: usize, sparse: bool, pf: bool) !void {
-    if (pf) dv.ran("pf_attn");
+    if (pf) dv.ran("pf_attn") else ranPd();
     var r0: usize = 0;
     while (r0 < rows) : (r0 += T) {
         const n = @min(T, rows - r0);
@@ -2779,6 +2795,7 @@ fn attnMulti(g: *Gen4, r: usize, li: usize, bt: []const Row) !void {
     const ids: ?*anyopaque = if (q.on) q.ids else null;
     const nkr: ?*anyopaque = if (q.on) q.nkr else null;
     const spr: ?*anyopaque = if (q.on) q.spr else null;
+    ranPd();
     try d.launch(d.k.attn_decode, .{ .x = @intCast(ns), .y = ATT_QPARTS, .z = @intCast(B) }, .{
         a.q, a.p, a.p, a.pm, a.pl, a.po, @as(i32, 0), @as(i32, @intCast(ns)), @as(f32, 1.0 / 16.0),
         @as(?*anyopaque, null), mt, a.pos, @as(i32, 0), ids, nkr, spr,

@@ -127,6 +127,10 @@ pub var hc_fuse = true;
 pub var upmix1 = false;
 /// TP4: attention over 64-key slices (decode_q4tp4s64, the default), set before openPeers.
 pub var attn_split64 = false;
+/// TP4 (Q4_ATTN_PD=1..3): the decode attention slices through attn_decode_p<D> (decode.cl), D keys' K / V loads in
+/// flight a sub-group and the indexer's rows looked up ahead; attn_decode's arithmetic key for key (the same bits).
+/// 0: attn_decode. Set before openPeers.
+pub var attn_pd: u8 = 0;
 /// gemmMx at 3..8 rows: 4 columns a sub-group (Q4_MX_M2=1: 2).
 pub var mx_m4 = true;
 /// A batched decode forward past 16 rows (forwardMulti, the head's passes: tp4 raises dec_rows around them, when
@@ -333,7 +337,7 @@ pub const Dev = struct {
             .gdn_prep = try d.kern(mgdn, "gdn_prep", 64),
             .gdn_state = try d.kern(mgdn, "gdn_state", 256),
             .gdn_out = try d.kern(mgdn, "gdn_out", 128),
-            .attn_decode = try d.kern(mdec, "attn_decode", 16),
+            .attn_decode = try d.kern(mdec, if (tp4_images and attn_pd != 0) attn_pd_names[attn_pd - 1] else "attn_decode", 16),
             .attn_merge = try d.kern(mdec, "attn_merge", 16),
             .attn_pf = if (tp4_images) try d.kern(mdec, "attn_pf", 32) else null,
             .attn_prep27 = try d.kern(m27, "attn_prep", 256),
@@ -457,6 +461,8 @@ fn kernelName(k: ze.H) []const u8 {
 /// "This path ran": the first use of a path in a process prints `PATH-RAN <name>` (stderr), and every use counts.
 /// Gate and promotion scripts require the line for each path they test: a gate that passed without exercising the
 /// change is a failure.
+const attn_pd_names = [_][*:0]const u8{ "attn_decode_p1", "attn_decode_p2", "attn_decode_p3" };
+
 pub fn ran(comptime name: []const u8) void {
     const Once = struct {
         const tag = name; // the name in the type: without it every instantiation is one interned struct, one counter

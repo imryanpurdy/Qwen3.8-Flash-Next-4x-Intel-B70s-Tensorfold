@@ -201,6 +201,139 @@ KERNEL(16) void attn_decode(global const ushort *Q, global const ushort *KC, glo
   attn_slices(Q, KC, VC, PM, PL, PO, p0, NS, scale, TREE, MT, POS, cap, 0 QSA_PASS);
 }
 
+// attn_decode_p<D> (Q4_ATTN_PD=D, qwen4_exp TP4): attn_decode's slices with D keys in flight a sub-group instead of
+// one. The grid, the work split, the outputs and every key's arithmetic and order are attn_decode's (the same bits);
+// what moves is when the loads issue:
+//   - a key's K and V rows by block reads, two of 8 elements a row (lane l, element i: dims 16 i + l and 128 + 16 i + l,
+//     attn_decode's lane-to-dim map), kept as raw bf16 until the key is used (bf2f is exact);
+//   - key j's slot is refilled with key j + D the moment key j is taken, so D - 1 keys' loads stay in flight while it
+//     is scored and accumulated (attn_decode: none);
+//   - the cache row a refill reads (the indexer's IDS for a sparse row) is looked up D keys earlier, off the load's path;
+//   - whole D-key groups run without branches: a refill past the slice's last key re-reads that key (a written row)
+//     and is never used; the last < D keys run guarded.
+// D <= 3 (4 slots spill: 4 KB at 256 registers). int8 caches (cap > 0) take attn_decode's loop.
+#define AP_LOAD(KR, K0, K1, V0, V1)                                                                       \
+  do {                                                                                                    \
+    const long r_ = ((long)(KR) * Q27_AKV + hk) * 256;                                                    \
+    K0 = intel_sub_group_block_read_us8(KC + r_);                                                         \
+    K1 = intel_sub_group_block_read_us8(KC + r_ + 128);                                                   \
+    V0 = intel_sub_group_block_read_us8(VC + r_);                                                         \
+    V1 = intel_sub_group_block_read_us8(VC + r_ + 128);                                                   \
+  } while (0)
+
+// one key: attn_decode's loop body on a key's raw rows
+static inline void ap_key(const float (*q)[16], float (*o)[16], float *m, float *l, ushort8 k0, ushort8 k1, ushort8 v0,
+                          ushort8 v1, float scale) {
+  float sc[Q27_QPG];
+  for (int a = 0; a < Q27_QPG; a++) {
+    float d = 0.0f;
+    for (int i = 0; i < 8; i++) d += q[a][i] * bf2f(k0[i]);
+    for (int i = 0; i < 8; i++) d += q[a][8 + i] * bf2f(k1[i]);
+    sc[a] = sub_group_reduce_add(d) * scale;
+  }
+  for (int a = 0; a < Q27_QPG; a++) {
+    const float mn = fmax(m[a], sc[a]);
+    const float al = exp(m[a] - mn), p = exp(sc[a] - mn);
+    l[a] = l[a] * al + p;
+    for (int i = 0; i < 8; i++) o[a][i] = o[a][i] * al + p * bf2f(v0[i]);
+    for (int i = 0; i < 8; i++) o[a][8 + i] = o[a][8 + i] * al + p * bf2f(v1[i]);
+    m[a] = mn;
+  }
+}
+
+static inline void attn_slices_p(global const ushort *Q, global const ushort *KC, global const ushort *VC, global float *PM,
+                                 global float *PL, global float *PO, int p0, int NS, float scale, global const int *TREE,
+                                 global const ulong *MT, global const int *POS, int cap, const int D QSA_ARGS) {
+  if (cap) {
+    attn_slices(Q, KC, VC, PM, PL, PO, p0, NS, scale, TREE, MT, POS, cap, 0 QSA_PASS);
+    return;
+  }
+#if Q27_QPARTS == 1
+  const int sp = get_group_id(0), hk = get_group_id(1), t = get_group_id(2), lane = get_sub_group_local_id();
+  const int qh0 = hk * Q27_GQA;
+#else
+  const int sp = get_group_id(0), hk = get_group_id(1) / Q27_QPARTS, t = get_group_id(2), lane = get_sub_group_local_id();
+  const int qh0 = hk * Q27_GQA + (get_group_id(1) % Q27_QPARTS) * Q27_QPG;
+#endif
+  int base = p0, wf = 0;
+  if (MT) {
+    KC = (global const ushort *)MT[t * 8];
+    VC = (global const ushort *)MT[t * 8 + 1];
+    wf = (int)MT[t * 8 + 6];
+    base = TREE ? POS[wf] : 0x7fffffff;
+  }
+  int last = MT ? POS[t] : p0 + DEPTH(t);
+#ifdef Q27_QSA
+  const bool sparse = SPR && SPR[t];
+  if (sparse) last = NKR[t] - 1;
+#endif
+  const int j0 = sp * SPLIT, j1 = min(j0 + SPLIT, last + 1);
+  float q[Q27_QPG][16], o[Q27_QPG][16], m[Q27_QPG], l[Q27_QPG];
+  for (int a = 0; a < Q27_QPG; a++) {
+    for (int i = 0; i < 16; i++) {
+      q[a][i] = bf2f(Q[((long)t * Q27_AQ + qh0 + a) * 256 + i * 16 + lane]);
+      o[a][i] = 0.0f;
+    }
+    m[a] = -INFINITY;
+    l[a] = 0.0f;
+  }
+#ifdef Q27_QSA
+#define KROW(j) (sparse ? (long)IDS[(long)t * QSA_IDW + (j)] : ((j) < base ? (j) : base + ANC(t, (j) - base) - wf))
+#else
+#define KROW(j) ((j) < base ? (j) : base + ANC(t, (j) - base) - wf)
+#endif
+  if (j0 < j1) {
+    // slot u (u < D) holds key j0 + u + D g; kr_u is the cache row of the key its next refill reads (clamped to the
+    // slice). Named registers a slot, each guarded by the constant u < D: no private arrays.
+    ushort8 k0_0, k1_0, v0_0, v1_0, k0_1, k1_1, v0_1, v1_1, k0_2, k1_2, v0_2, v1_2;
+    long kr_0, kr_1, kr_2;
+#define AP_PRO(u)                                                               \
+  if (u < D) {                                                                  \
+    AP_LOAD(KROW(min(j0 + u, j1 - 1)), k0_##u, k1_##u, v0_##u, v1_##u);         \
+    kr_##u = KROW(min(j0 + u + D, j1 - 1));                                     \
+  }
+#define AP_STEP(u)                                                              \
+  if (u < D) {                                                                  \
+    const ushort8 a0 = k0_##u, a1 = k1_##u, b0 = v0_##u, b1 = v1_##u;           \
+    AP_LOAD(kr_##u, k0_##u, k1_##u, v0_##u, v1_##u); /* key j + u + D, or the slice's last key again */ \
+    kr_##u = KROW(min(j + u + 2 * D, j1 - 1));                                  \
+    ap_key(q, o, m, l, a0, a1, b0, b1, scale);                                  \
+  }
+#define AP_REM(u) \
+  if (u < D && j + u < j1) ap_key(q, o, m, l, k0_##u, k1_##u, v0_##u, v1_##u, scale);
+    AP_PRO(0) AP_PRO(1) AP_PRO(2)
+    int j = j0;
+    for (; j + D <= j1; j += D) {
+      AP_STEP(0) AP_STEP(1) AP_STEP(2)
+    }
+    AP_REM(0) AP_REM(1) AP_REM(2)
+#undef AP_PRO
+#undef AP_STEP
+#undef AP_REM
+  }
+#undef KROW
+  for (int a = 0; a < Q27_QPG; a++) {
+    const long ob = ((long)t * Q27_AQ + qh0 + a) * NS + sp;
+    if (lane == 0) {
+      PM[ob] = m[a];
+      PL[ob] = l[a];
+    }
+    for (int i = 0; i < 16; i++) PO[ob * 256 + i * 16 + lane] = o[a][i];
+  }
+}
+#undef AP_LOAD
+
+#define ATTN_DECODE_P(D)                                                                                                \
+  KERNEL(16) void attn_decode_p##D(global const ushort *Q, global const ushort *KC, global const ushort *VC,             \
+                                   global float *PM, global float *PL, global float *PO, int p0, int NS, float scale,    \
+                                   global const int *TREE, global const ulong *MT, global const int *POS, int cap QSA_ARGS) { \
+    attn_slices_p(Q, KC, VC, PM, PL, PO, p0, NS, scale, TREE, MT, POS, cap, D QSA_PASS);                                 \
+  }
+ATTN_DECODE_P(1)
+ATTN_DECODE_P(2)
+ATTN_DECODE_P(3)
+#undef ATTN_DECODE_P
+
 // Merge of the slices, in order: O bf16 [T, Q27_AQ, 256]. One subgroup per (head, row).
 KERNEL(16) void attn_merge(global const float *PM, global const float *PL, global const float *PO, global ushort *O,
                            int p0, int NS, global const int *TREE, global const int *POS QSA_ARGS) {
