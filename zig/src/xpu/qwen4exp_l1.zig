@@ -60,6 +60,12 @@ pub var ctx_len: usize = 4096;
 /// Qsa.init allocates the indexer's key caches (false: the TP4 engine's pool holds them).
 /// Prompt chunks' indexer scores on the XMX (qsa_scores_x); a different summation order, gated on the CPU reference.
 pub var qsa_x: u8 = 0; // 1: qsa_scores_x, 2: qsa_scores_x2
+/// The indexer's selection as qsa_select2 (Q4_QSA_SEL=1: no serial section, at most 3 passes; the same ids by
+/// construction) and the decode / verify scores as qsa_scores_tw / qsa_scores_w (Q4_QSA_WIN=1: a sub-group a block,
+/// a window's rows sharing each key read; the same sums by construction). Q4_QSA_WIN_Y: their grid's y size.
+pub var qsa_sel: u8 = 0;
+pub var qsa_win = false;
+pub var qsa_win_y: usize = 0;
 pub var plan_scan = false; // Q4_PLAN_SCAN=1: moe_plan_rank_s (the same plan, its prefix scan as work-group scans)
 pub var qsa_caches = true;
 /// Q4_KV_PEER=1 (the single-card control at long context): its K/V and indexer caches live on card 1, resident for
@@ -3478,7 +3484,17 @@ pub const Qsa = struct {
     k_pool_t: ze.H = null,
     k_scores_t: ze.H = null,
     k_scores_x: ze.H = null, // qsa_scores_x: prompt chunks' scores on the XMX (qsa_x; Q4_QSA_X=0: qsa_scores)
-    k_select: ze.H = null,
+    k_select: ze.H = null, // qsa_select, or qsa_select2 (qsa_sel)
+    k_scores_tw: ze.H = null, // qsa_scores_tw / qsa_scores_w (qsa_win): decode and verify rows' scores
+    k_scores_w: ze.H = null,
+
+    /// qsa_scores_tw / qsa_scores_w's grid y: their sub-groups stride over any context
+    pub fn winY(q: *const Qsa) usize {
+        return if (qsa_win_y != 0) qsa_win_y else @min(32, (q.maxblocks + 255) / 256);
+    }
+    pub fn ranSel() void {
+        if (qsa_sel == 1) dv.ran("qsa_select2");
+    }
 
     pub fn init(d: *dv.Dev) !Qsa {
         var q: Qsa = .{};
@@ -3501,7 +3517,11 @@ pub const Qsa = struct {
         q.k_pool = try d.kernel(m, "qsa_pool", 128);
         q.k_scores = try d.kernel(m, "qsa_scores", 256);
         if (qsa_x != 0) q.k_scores_x = try d.kernel(m, if (qsa_x == 2) "qsa_scores_x2" else "qsa_scores_x", 64);
-        q.k_select = try d.kernel(m, "qsa_select", 256);
+        q.k_select = try d.kernel(m, if (qsa_sel == 1) "qsa_select2" else "qsa_select", 256);
+        if (qsa_win) {
+            q.k_scores_tw = try d.kernel(m, "qsa_scores_tw", 128);
+            q.k_scores_w = try d.kernel(m, "qsa_scores_w", 128);
+        }
         q.k_ikc_t = try d.kernel(m, "qsa_ikc_t", 256);
         q.k_pool_t = try d.kernel(m, "qsa_pool_t", 128);
         q.k_scores_t = try d.kernel(m, "qsa_scores_t", 256);
@@ -3553,9 +3573,15 @@ pub const Qsa = struct {
                 try d.launch(q.k_scores_x, .{ .x = @intCast((n + 15) / 16), .y = @intCast(@min(256, yx)) }, .{
                     dv.off(q.iq, r0 * 4 * 128 * 2), pooled, q.sc, @as(i32, @intCast(q.maxblocks)), p, po, @as(i32, @intCast(n)),
                 });
+            } else if (q.k_scores_w != null) {
+                dv.ran("qsa_scores_w");
+                try d.launch(q.k_scores_w, .{ .x = @intCast(n), .y = @intCast(q.winY()) }, .{
+                    dv.off(q.iq, r0 * 4 * 128 * 2), pooled, q.sc, @as(i32, @intCast(q.maxblocks)), p, po, @as(i32, @intCast(n)),
+                });
             } else try d.launch(q.k_scores, .{ .x = @intCast(n), .y = @intCast(ys) }, .{
                 dv.off(q.iq, r0 * 4 * 128 * 2), pooled, q.sc, @as(i32, @intCast(q.maxblocks)), p, po,
             });
+            ranSel();
             try d.launch(q.k_select, .{ .x = @intCast(n) }, .{
                 q.sc, dv.off(q.ids, r0 * QSA_IDW * 4), dv.off(q.nkr, r0 * 4), dv.off(q.spr, r0 * 4), @as(i32, @intCast(q.maxblocks)), p, po,
             });

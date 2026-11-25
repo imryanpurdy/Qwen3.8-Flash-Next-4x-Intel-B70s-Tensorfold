@@ -370,6 +370,12 @@ pub const Gen4 = struct {
         // prompt chunks' indexer scores on the XMX (qsa_scores_x2) by default: the 64K 1,024-step gate SHIP (Nov 24),
         // 64K prefill 1,756 -> 2,588 tok/s; Q4_QSA_X=0 the scalar scores
         l1.qsa_x = if (std.c.getenv("Q4_QSA_X")) |v| (std.fmt.parseInt(u8, std.mem.span(v), 10) catch 0) else if (dv.xmx_on) 2 else 0;
+        // the indexer's selection without a serial section (qsa_select2) and the decode / verify scores a sub-group a
+        // block, a window's rows sharing each key read (qsa_scores_tw / _w): the same ids and sums by construction,
+        // off until their byte-compares; Q4_QSA_SEL=1, Q4_QSA_WIN=1 (Q4_QSA_WIN_Y=n: their grid's y size)
+        l1.qsa_sel = if (envOn("Q4_QSA_SEL")) 1 else 0;
+        l1.qsa_win = envOn("Q4_QSA_WIN");
+        l1.qsa_win_y = if (std.c.getenv("Q4_QSA_WIN_Y")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0 else 0;
         // prompt chunks' attention slices on the XMX (attn_pf, P exact) by default: the 4K gate PASS and the 64K
         // 1,024-step gate SHIP (Nov 25), 64K prefill 2,585 -> 2,876 tok/s; Q4_PF_ATTN=0 attn_decode, =2 / =1 P in
         // fewer bf16 pieces (not gated). Q4_PF_ATTN_CHECK=pos: both paths compared
@@ -2690,7 +2696,11 @@ fn attnMulti(g: *Gen4, r: usize, li: usize, bt: []const Row) !void {
         try d.launch(q.k_iq, .{ .x = @intCast(4 * B) }, .{ q.ip, gq, cd.aa.invf, q.iq, @as(i32, 0), cd.aa.pos, mt });
         try d.launch(q.k_ikc_t, .{ .x = @intCast((B * 128 + 255) / 256) }, .{ q.ip, mt, bn, cd.aa.pos });
         try d.launch(q.k_pool_t, .{ .x = @intCast(B) }, .{ mt, gk, cd.aa.invf, @as(i32, 0), cd.aa.pos });
-        try d.launch(q.k_scores_t, .{ .x = @intCast(B), .y = @intCast(ys) }, .{ q.iq, mt, q.sc, @as(i32, @intCast(q.maxblocks)), @as(i32, 0), cd.aa.pos });
+        if (q.k_scores_tw != null) {
+            dv.ran("qsa_scores_tw");
+            try d.launch(q.k_scores_tw, .{ .x = @intCast(B), .y = @intCast(q.winY()) }, .{ q.iq, mt, q.sc, @as(i32, @intCast(q.maxblocks)), @as(i32, 0), cd.aa.pos });
+        } else try d.launch(q.k_scores_t, .{ .x = @intCast(B), .y = @intCast(ys) }, .{ q.iq, mt, q.sc, @as(i32, @intCast(q.maxblocks)), @as(i32, 0), cd.aa.pos });
+        l1.Qsa.ranSel();
         try d.launch(q.k_select, .{ .x = @intCast(B) }, .{ q.sc, q.ids, q.nkr, q.spr, @as(i32, @intCast(q.maxblocks)), @as(i32, 0), cd.aa.pos });
     } else if (q.on) for (bt, 0..) |row, b| {
         if (wf[b] != b) continue;
@@ -2706,7 +2716,11 @@ fn attnMulti(g: *Gen4, r: usize, li: usize, bt: []const Row) !void {
         try d.launch(q.k_iq, .{ .x = @intCast(4 * w) }, .{ ip, gq, cd.aa.invf, iq, @as(i32, 0), po, mo });
         try d.launch(q.k_ikc, .{ .x = @intCast((w * 128 + 255) / 256) }, .{ ip, ikc, wn, po });
         try d.launch(q.k_pool, .{ .x = @intCast(w) }, .{ ikc, gk, cd.aa.invf, pooled, @as(i32, 0), po, mo, @as(?*anyopaque, null) });
-        try d.launch(q.k_scores, .{ .x = @intCast(w), .y = @intCast(ys) }, .{ iq, pooled, q.sc, @as(i32, @intCast(q.maxblocks)), @as(i32, 0), po });
+        if (q.k_scores_w != null) {
+            dv.ran("qsa_scores_w");
+            try d.launch(q.k_scores_w, .{ .x = @intCast(w), .y = @intCast(q.winY()) }, .{ iq, pooled, q.sc, @as(i32, @intCast(q.maxblocks)), @as(i32, 0), po, wn });
+        } else try d.launch(q.k_scores, .{ .x = @intCast(w), .y = @intCast(ys) }, .{ iq, pooled, q.sc, @as(i32, @intCast(q.maxblocks)), @as(i32, 0), po });
+        l1.Qsa.ranSel();
         try d.launch(q.k_select, .{ .x = @intCast(w) }, .{
             q.sc, dv.off(q.ids, b * l1.QSA_IDW * 4), dv.off(q.nkr, b * 4), dv.off(q.spr, b * 4), @as(i32, @intCast(q.maxblocks)), @as(i32, 0), po,
         });
