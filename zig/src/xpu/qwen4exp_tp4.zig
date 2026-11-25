@@ -114,6 +114,8 @@ pub const Card = struct {
     kks: ze.H, // fn_expert_ks: K split over 4 sub-groups (Q4_EXP_KS; reorders the K sum)
     kx1: ze.H, // fn_expert_kx1: XMX decode experts without the K split (the plain-expert setup)
     kxp: ze.H, // fn_expert_kxp: prompt-chunk experts, each tile decoded once for up to 32 rows
+    kxv_gu: ze.H = null, // Q4_KXV: fn_expert_kxv_gu / _dn in place of fn_expert_kx1 (its sums, fewer instructions)
+    kxv_dn: ze.H = null,
     kswigu: ze.H, // swiglu_gu over the stacked shared gate|up output
     shgu_buf: *anyopaque,
     kgemm32: ze.H, // fn_expert_gemm at 32-row passes (fn_expert32): prompt-chunk experts (Q4_EXP_P8=1: 8-row passes)
@@ -164,6 +166,23 @@ comptime {
 
 /// Load the MTP head (the server's drafter switch; Q4_MTP=1 does the same for the harness), set before init.
 pub var mtp_on = false;
+// Q4_KXV=<variant>: the batched decode experts through fn_expert_kxv (fn_expert.cl, -DKXV): fn_expert_kx1's sums, the
+// same bits by construction in every variant (A by block reads, rows tiered, the scale table in SLM, no SLM partials;
+// B from a byte table in SLM is fp4pair() of each byte). Off by default. Q4_KXV_G=n: at most n work-groups a launch,
+// each looping over the units (0 / unset: one a unit, today's grid).
+const KxvVar = struct { name: []const u8, img: []const u8 };
+const kxv_vars = [_]KxvVar{
+    .{ .name = "1", .img = kb.expert_kxv[0..] }, // B by dec16 (ALU)
+    .{ .name = "pf2", .img = kb.expert_kxv_pf2[0..] }, // + weights prefetched 2 groups ahead
+    .{ .name = "b1", .img = kb.expert_kxv_b1[0..] }, // B from the byte table
+    .{ .name = "b1r4", .img = kb.expert_kxv_b1r4[0..] }, // the table 4x (fewer bank conflicts)
+    .{ .name = "b1r16", .img = kb.expert_kxv_b1r16[0..] }, // the table 16x (a bank a lane)
+    .{ .name = "b1pf2", .img = kb.expert_kxv_b1pf2[0..] },
+    .{ .name = "b1db", .img = kb.expert_kxv_b1db[0..] }, // 1- and 2-row tiers double-buffered
+    .{ .name = "b2r16", .img = kb.expert_kxv_b2r16[0..] }, // half the B bytes by ALU, half from the 16x table
+};
+var kxv_sel: ?usize = null;
+var kxv_g: u32 = 0;
 var kprof_done = false; // Q4_KPROF: the batched profile prints once
 var head_prof_set = false; // Q4_KPROF_HEAD: which head graph carries the events, and how often it has replayed
 var head_prof_done = false;
@@ -292,6 +311,17 @@ pub const Gen4 = struct {
         g.plepush = std.c.getenv("Q4_PLE_PUSH") != null;
         g.split_gu = std.c.getenv("Q4_EXP_SPLIT") != null;
         g.exp_ks = std.c.getenv("Q4_EXP_KS") != null;
+        kxv_sel = null;
+        if (std.c.getenv("Q4_KXV")) |v| {
+            for (kxv_vars, 0..) |kv, i| if (std.mem.eql(u8, std.mem.span(v), kv.name)) {
+                kxv_sel = i;
+            };
+            if (kxv_sel == null) {
+                std.debug.print("Q4_KXV={s}: no such variant\n", .{std.mem.span(v)});
+                return error.BadKxv;
+            }
+        }
+        kxv_g = if (std.c.getenv("Q4_KXV_G")) |v| std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0 else 0;
         g.unfused_moe = std.c.getenv("Q4_MOE_UNFUSED") != null;
         g.mx_x16 = std.c.getenv("Q4_MX_X16") != null;
         dv.hc_up2 = std.c.getenv("Q4_HC_UP1") == null;
@@ -908,6 +938,11 @@ fn initCard(g: *Gen4, r: usize) !void {
         cd.slot[b][q] = try d.alloc(TMAX * D * 4);
     };
     cd.agbf = try d.alloc(TMAX * D * 2);
+    if (kxv_sel) |i| {
+        const m = try d.module(kxv_vars[i].img);
+        cd.kxv_gu = try d.kernel(m, "fn_expert_kxv_gu", 128);
+        cd.kxv_dn = try d.kernel(m, "fn_expert_kxv_dn", 128);
+    }
     {
         const zeros = try gpa.alloc(u8, TMAX * GDN_IN_L * 2);
         defer gpa.free(zeros);
@@ -1593,6 +1628,17 @@ fn pfCheck(d: *dv.Dev, a: dv.AttnA, q: *const l1.Qsa, mtl: *anyopaque, li: usize
     });
 }
 
+/// PATH-RAN kxv_<variant> (and kxv_grid when Q4_KXV_G caps the grid) the first time fn_expert_kxv is launched.
+fn kxvRan() void {
+    inline for (kxv_vars, 0..) |kv, i| if (kxv_sel == i) dv.ran("kxv_" ++ kv.name);
+    if (kxv_g != 0) dv.ran("kxv_grid");
+}
+
+/// fn_expert_kxv's grid: one work-group a unit, or Q4_KXV_G of them looping over the units (the same sums either way).
+fn kxvGrid(kxv: bool, units: u32) u32 {
+    return if (kxv and kxv_g != 0) @min(units, kxv_g) else units;
+}
+
 fn moeCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
     const d = g.dev(r);
     const cd = &g.cd[r];
@@ -1630,10 +1676,13 @@ fn moeCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
     const ks = g.exp_ks and (rows == 1 or g.batched);
     // the plain-expert setup on the XMX: no K split, 8 row blocks a work-group (fn_expert_gemv1's sums)
     const kx1 = !g.exp_ks and dv.xmx_on and rows > 1 and g.batched;
+    // fn_expert_kxv needs whole KXQ = 4 groups of k32 tiles (gate/up 80, down 20)
+    const kxv = kx1 and cd.kxv_gu != null and (gm.k / 32) % 4 == 0 and (dm_.k / 32) % 4 == 0;
+    if (kxv) kxvRan();
     if (ks or kx1) {
         // K split: gate and up in one launch, then down; 2 row blocks x 4 K slices a work-group
         const wgs_gu: u32 = @intCast(if (kx1) (gm.n / 16 + 7) / 8 else (gm.n / 16 + 1) / 2);
-        try d.launch(if (kx1) cd.kx1 else cd.kks, .{ .x = maxitems * 2 * wgs_gu }, .{
+        try d.launch(if (kxv) cd.kxv_gu else if (kx1) cd.kx1 else cd.kks, .{ .x = kxvGrid(kxv, maxitems * 2 * wgs_gu) }, .{
             tp.x16[r], @as(u32, @intCast(HID)), tp.members[r], tp.items[r], tp.obd[r],
             gm.w, gm.bases, gm.abs_rows, gm.abs_bytes, gm.gsc, tp.gbuf[r],
             um.w, um.bases, um.abs_rows, um.abs_bytes, um.gsc, tp.ubuf[r],
@@ -1675,7 +1724,7 @@ fn moeCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
     try d.launch(dr.swi16[r], .{ .x = (na + 127) / 128 }, .{ tp.gbuf[r], tp.ubuf[r], tp.actd[r], na });
     if (ks or kx1) {
         const wgs_d: u32 = @intCast(if (kx1) (dm_.n / 16 + 7) / 8 else (dm_.n / 16 + 1) / 2);
-        try d.launch(if (kx1) cd.kx1 else cd.kks, .{ .x = maxitems * wgs_d }, .{
+        try d.launch(if (kxv) cd.kxv_dn else if (kx1) cd.kx1 else cd.kks, .{ .x = kxvGrid(kxv, maxitems * wgs_d) }, .{
             tp.actd[r], @as(u32, @intCast(MOE)), tp.slotd[r], tp.items[r], tp.obd[r],
             dm_.w, dm_.bases, dm_.abs_rows, dm_.abs_bytes, dm_.gsc, tp.ey[r],
             dm_.w, dm_.bases, dm_.abs_rows, dm_.abs_bytes, dm_.gsc, tp.ey[r],
