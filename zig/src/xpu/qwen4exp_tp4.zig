@@ -283,6 +283,7 @@ pub const Gen4 = struct {
         g.unfused_moe = std.c.getenv("Q4_MOE_UNFUSED") != null;
         dv.hc_up2 = std.c.getenv("Q4_HC_UP1") == null;
         dv.hc_fuse = std.c.getenv("Q4_HC_UNFUSED") == null;
+        dv.upmix1 = std.c.getenv("Q4_HC_UPMIX1") != null;
         dv.mx_m4 = std.c.getenv("Q4_MX_M2") == null;
         dv.mxr_on = std.c.getenv("Q4_MXR_OFF") == null;
         dv.xmx_on = if (std.c.getenv("Q4_XMX")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;

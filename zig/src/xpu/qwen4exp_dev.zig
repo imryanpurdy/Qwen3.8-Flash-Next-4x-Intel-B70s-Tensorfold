@@ -41,6 +41,7 @@ pub const Kernels = struct {
     tile3_w16: [2]ze.H = @splat(null), // 32 x 64 sub-group tiles for wide N (tile3: same bits)
     tile3_mx: [2]ze.H = @splat(null),
     hc_upmix_x: ze.H = null,
+    hc_upmix_x4: ze.H = null,
     r16_bf: [3]ze.H = @splat(null), // lm_head (bf16 weights)
     r16_f16: [3]ze.H = @splat(null), // the router (fp16 weights)
     hc_writeback_norm: ze.H = null,
@@ -111,6 +112,8 @@ pub var tp4_images = false;
 pub var hc_up2 = true;
 /// The decode readout (<= 8 rows) as hc_down_v + hc_upmix_f (Q4_HC_UNFUSED=1: the four kernels).
 pub var hc_fuse = true;
+/// The XMX decode readout's up projection as hc_upmix_x (Q4_HC_UPMIX1=1); default hc_upmix_x4, the same bits.
+pub var upmix1 = false;
 /// TP4: attention over 64-key slices (decode_q4tp4s64, the default), set before openPeers.
 pub var attn_split64 = false;
 /// gemmMx at 3..8 rows: 4 columns a sub-group (Q4_MX_M2=1: 2).
@@ -192,6 +195,7 @@ pub const Dev = struct {
             .tile3_w16 = .{ try d.kern(mhc, "gemm_w16_tile3_bf16", 128), try d.kern(mhc, "gemm_w16_tile3_f16", 128) },
             .tile3_mx = .{ try d.kern(mhc, "gemm_mx_tile3_bf16", 128), try d.kern(mhc, "gemm_mx_tile3_f16", 128) },
             .hc_upmix_x = try d.kern(mhc, "hc_upmix_x", 32),
+            .hc_upmix_x4 = try d.kern(mhc, "hc_upmix_x4", 128),
             .hc_writeback_norm = try d.kern(mhc, "hc_writeback_norm", 256),
             .hc_wb_pss = try d.kern(mhc, "hc_wb_pss", 256),
             .gemv_c8_bf16 = try d.kern(mhc, "gemv_c8_bf16", 256),
@@ -615,7 +619,9 @@ pub fn hcReadoutX(d: *Dev, a: HcA, w: HcW, rows: usize, has_inj: bool, x16: ?*an
     if (xmx_on and rows <= 16 and w.injp != null) {
         try gemmBf16(d, a.normed, w.down, a.yd, rows, NDN, WIDE, 0, NDN);
         try d.launch(d.k.hc_act324, .{ .x = @intCast(rows) }, .{ a.yd, a.act, a.xs, a.inj, @as(i32, @intFromBool(has_inj)) });
-        try d.launch(d.k.hc_upmix_x, .{ .x = @intCast(D / 16) }, .{ a.act, w.up, a.normed, a.mixed, if (hcWritesX16(rows)) x16 else null, @as(i32, @intCast(rows)) });
+        // hc_upmix_x4 (one HC stream a sub-group, the same bits); Q4_HC_UPMIX1=1: hc_upmix_x
+        if (!upmix1) ran("hc_upmix4");
+        try d.launch(if (upmix1) d.k.hc_upmix_x else d.k.hc_upmix_x4, .{ .x = @intCast(D / 16) }, .{ a.act, w.up, a.normed, a.mixed, if (hcWritesX16(rows)) x16 else null, @as(i32, @intCast(rows)) });
         return;
     }
     if ((xmx_on or rows > hc_dense_rows) and w.injp != null) return hcReadoutDense(d, a, w, rows, has_inj);

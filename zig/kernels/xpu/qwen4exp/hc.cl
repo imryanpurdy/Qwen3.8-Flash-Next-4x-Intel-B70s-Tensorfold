@@ -1703,6 +1703,59 @@ kernel void hc_upmix_x(global const ushort *ACT, global const ushort *W, global 
   }
 }
 
+// hc_upmix_x4: hc_upmix_x with one HC stream a sub-group (KSU x S sub-groups a work-group, 4x the sub-groups: the
+// old grid ran 320 on the card and read its 6.55 MB at ~213 GB/s at 16 rows). Each (row tile, stream) accumulator
+// takes the same DPAS sequence over the same K half as hc_upmix_x's, the partials meet in SLM in the same order and
+// the epilogue is the same arithmetic (rows spread over the sub-groups): the same bits.
+__attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(16 * KSU * Q4_HC_S, 1, 1)))
+kernel void hc_upmix_x4(global const ushort *ACT, global const ushort *W, global const ushort *NORMED, global ushort *MIXED,
+                        global half *X16, int M) {
+  local float part[KSU][Q4_HC_S][16][16];
+  const int lane = get_sub_group_local_id(), sg = get_sub_group_id(), kq = sg % KSU, s = sg / KSU;
+  const int d = get_group_id(0) * 16 + lane;
+  const int nb = Q4_HC_LOW / 32, per = (nb + KSU - 1) / KSU, b0 = kq * per, b1 = min(nb, b0 + per);
+  const int MT = M > 8 ? 2 : 1;
+  float8 acc[2] = {(float8)(0.0f), (float8)(0.0f)};
+  for (int b = b0; b < b1; b++) {
+    const int k0 = b * 32;
+    const uint16 w = vload16(0, (global const uint *)(W + (long)(s * Q4_HC_D + d) * Q4_HC_LOW + k0));
+    const int8 wl = as_int8(w.lo), wh = as_int8(w.hi);
+    for (int t = 0; t < MT; ++t) {
+      short8 a0, a1;
+#pragma unroll
+      for (int r = 0; r < 8; ++r) {
+        const int m = t * 8 + r;
+        const bool live = m < M;
+        const long xo = (long)(live ? m : 0) * Q4_HC_LOW + k0 + lane;
+        a0[r] = live ? as_short(ACT[xo]) : (short)0;
+        a1[r] = live ? as_short(ACT[xo + 16]) : (short)0;
+      }
+      acc[t] = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, wl, acc[t]);
+      acc[t] = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, wh, acc[t]);
+    }
+  }
+#pragma unroll
+  for (int t = 0; t < 2; ++t)
+#pragma unroll
+    for (int r = 0; r < 8; ++r) part[kq][s][t * 8 + r][lane] = acc[t][r];
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (int r = sg; r < M; r += KSU * Q4_HC_S) {
+    float total = 0.0f;
+#pragma unroll
+    for (int s2 = 0; s2 < Q4_HC_S; ++s2) {
+      float g = part[0][s2][r][lane];
+#pragma unroll
+      for (int q = 1; q < KSU; ++q) g += part[q][s2][r][lane];
+      const float gated = rbf(sigmoid_f(rbf(g)));
+      const float nv = bf2f(NORMED[((long)r * Q4_HC_S + s2) * Q4_HC_D + d]);
+      total += rbf(gated * nv);
+    }
+    const float m = rbf(total / (float)Q4_HC_S);
+    MIXED[(long)r * Q4_HC_D + d] = f2bf(m);
+    if (X16) X16[(long)r * Q4_HC_D + d] = convert_half(m);
+  }
+}
+
 // ---- keepWindows in two launches a card: every (window, GDN layer) entry of TAB (10 u64 each: Q, K, V, G, BETA, S,
 // CIN, P, kept rows, 0) at once. gdn_keep_step: gdn_step's recurrence over the entry's kept rows, the stream's state
 // in place (grid 16, GV, entries); gdn_keep_conv: the conv window moved over them (grid n / 256, entries).
