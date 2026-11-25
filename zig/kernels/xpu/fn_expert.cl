@@ -1065,8 +1065,10 @@ inline int8 kxv_dec16(uint w0, uint w1, __local const uint *bt, uint lb) {
 // the weights of the KXQ tiles PF groups ahead into the cache: 3 sub-group block prefetches of 512 B from the 64-B
 // line at or below the group's first byte (KXQ x 272 B + up to 63 B of lead-in <= 1,536 B). 1-D: the expert store's
 // matrices are packed back to back (qwen4exp_pack.zig), so a block's base is not 64-B aligned as 2D prefetch needs.
+// Never the last group: its window could run up to ~450 B past the sub-group's tiles (the head's matrices are
+// their own allocations); for g0 <= groups - 2 KXQ the window ends >= 640 B inside them.
 #define KXV_PREF(g0_)                                                                                       \
-  if ((g0_) < groups) {                                                                                     \
+  if ((g0_) + KXQ < groups) {                                                                               \
     const __global uint *pp = (const __global uint *)((ulong)(wp + (ulong)(g0_) * 272u) & ~(ulong)63);      \
     intel_sub_group_block_prefetch_ui8(pp);                                                                 \
     intel_sub_group_block_prefetch_ui8(pp + 128);                                                           \
