@@ -652,3 +652,240 @@ KERNEL(256) void qsa_scores_t(global const ushort *IQ, global const ulong *TAB, 
   barrier(CLK_LOCAL_MEM_FENCE); // the next tile reuses buf
   }
 }
+
+// ------------------------------------------------------------------ selection, parallel form (Q4_QSA_SEL=1)
+
+// qsa_select2: qsa_select's picks id for id, with no serial section. Every step is integer and exact, and the output is
+// fixed by the pick set alone (the picks in ascending block order), so any exact search for the cut gives the same ids:
+//   - one read finds the rows' largest and smallest key; the bits above their highest differing bit are common to every
+//     key (a pass over them would put every key in one bin and leave `need` unchanged), so the passes start below it;
+//   - 11-bit digits (2,048 bins), not 8: at most 3 passes over the scores; a pass's histogram adds lane 0's bin once a
+//     sub-group (the scores sit in a few bins, and same-address local atomics serialize), the other lanes one each;
+//   - the cut bin from a work-group scan (sub-group scans, then the 16 totals) instead of thread 0's walk: thread t
+//     owns 8 bins in descending order, and the one thread whose range holds the `need`-th key walks its 8;
+//   - when the cut bin is taken whole (need == its count), the picks are already fixed: every key above the bin and
+//     every key in it; the search stops and the emit compares keys at that prefix (the full search would end at the
+//     bin's smallest key with need = its count: the same set);
+//   - the emit's exclusive counts by the same work-group scan, the 4 ids of a pick as one int4 store.
+#define QSA_SW 11
+#define QSA_SB (1 << QSA_SW)
+#define QSA_SPT (QSA_SB / 256)
+
+static inline uint qsa_shr(uint k, int s) { return s >= 32 ? 0u : k >> s; }
+
+// a 256-thread inclusive scan of (a, t) in thread order; sg_l: 32 uints of local memory, free again on return
+static inline uint2 qsa_wg_scan2(uint a, uint t, local uint *sg_l) {
+  const uint sa = sub_group_scan_inclusive_add(a), st = sub_group_scan_inclusive_add(t);
+  const int sg = get_sub_group_id();
+  if (get_sub_group_local_id() == 15) {
+    sg_l[sg] = sa;
+    sg_l[16 + sg] = st;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  uint ba = 0u, bt = 0u;
+  for (int i = 0; i < sg; ++i) {
+    ba += sg_l[i];
+    bt += sg_l[16 + i];
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  return (uint2)(ba + sa, bt + st);
+}
+
+KERNEL(256) void qsa_select2(global const float *SC, global int *IDS, global int *NKR, global int *SPR,
+                             int maxblocks, int pos0, global const int *POS) {
+  local uint hist[QSA_SB];
+  local uint sg_l[32];
+  local uint res_l[3];
+  const int row = get_group_id(0);
+  const int tid = get_local_id(0), sg = get_sub_group_id(), sl = get_sub_group_local_id();
+  const int end = (POS ? POS[row] : pos0 + row) + 1;
+  const int complete = end / QSA_RATIO;
+  if (complete <= QSA_TOP) {
+    if (tid == 0) {
+      NKR[row] = end;
+      SPR[row] = 0;
+    }
+    return; // dense: IDS untouched, as the reference leaves it
+  }
+  const global float *sc = SC + (long)row * maxblocks;
+  // the keys' range: the bits above the highest bit where the largest and smallest differ are every key's
+  uint kmax = 0u, kmin = 0xFFFFFFFFu;
+  for (int b = tid; b < complete; b += 256) {
+    const uint k = qsa_key(sc[b]);
+    kmax = max(kmax, k);
+    kmin = min(kmin, k);
+  }
+  kmax = sub_group_reduce_max(kmax);
+  kmin = sub_group_reduce_min(kmin);
+  if (sl == 0) {
+    sg_l[sg] = kmax;
+    sg_l[16 + sg] = kmin;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  uint mx = sg_l[0], mn = sg_l[16];
+  for (int i = 1; i < 16; ++i) {
+    mx = max(mx, sg_l[i]);
+    mn = min(mn, sg_l[16 + i]);
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  int hi = (mx == mn) ? 0 : 32 - (int)clz(mx ^ mn); // bits [hi, 32) are common
+  uint prefix = hi >= 32 ? 0u : (mx >> hi) << hi;
+  uint need = QSA_TOP;
+#pragma unroll 1
+  while (hi > 0) {
+    const int sh = max(hi - QSA_SW, 0);
+    const uint mask = (1u << (hi - sh)) - 1u;
+    for (int i = tid; i < QSA_SB; i += 256) hist[i] = 0u;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const uint ph = qsa_shr(prefix, hi);
+    for (int b0 = 0; b0 < complete; b0 += 256) { // uniform trip count: the sub-group calls below need every lane
+      const int b = b0 + tid;
+      const uint k = b < complete ? qsa_key(sc[b]) : 0u;
+      const bool in = b < complete && qsa_shr(k, hi) == ph;
+      const uint bin = in ? ((k >> sh) & mask) : (uint)QSA_SB;
+      const uint lead = sub_group_broadcast(bin, 0);
+      const bool same = bin == lead;
+      const uint cnt = sub_group_reduce_add(same ? 1u : 0u);
+      if (sl == 0 && lead < QSA_SB) atomic_add((volatile __local uint *)&hist[lead], cnt);
+      if (!same && bin < QSA_SB) atomic_inc((volatile __local uint *)&hist[bin]);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    // keys in bins >= c, c descending: thread t owns bins top - 8t .. top - 8t - 7
+    const int top = QSA_SB - 1 - QSA_SPT * tid;
+    uint own = 0u;
+#pragma unroll
+    for (int j = 0; j < QSA_SPT; ++j) own += hist[top - j];
+    const uint s_in = qsa_wg_scan2(own, 0u, sg_l).x;
+    const uint s_ex = s_in - own;
+    if (s_ex < need && need <= s_in) {
+      uint cum = s_ex;
+      int c = top;
+      for (int j = 0; j < QSA_SPT; ++j, --c) {
+        const uint h = hist[c];
+        if (cum + h >= need) break;
+        cum += h;
+      }
+      res_l[0] = prefix | ((uint)c << sh);
+      res_l[1] = need - cum;
+      res_l[2] = hist[c];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    prefix = res_l[0];
+    need = res_l[1];
+    const uint grp = res_l[2];
+    hi = sh;
+    if (need == grp) break; // the cut bin taken whole: the picks are fixed at prefix bits [hi, 32)
+  }
+  // the emit, as qsa_select's: thread tid's blocks [c0, c1), the counts scanned, a pick's slot its rank among the picks
+  const uint cutp = qsa_shr(prefix, hi);
+  global int *ids = IDS + (long)row * QSA_IDW;
+  const int per = (complete + 255) / 256;
+  const int c0 = min(tid * per, complete), c1 = min(c0 + per, complete);
+  uint na = 0u, nt = 0u;
+  for (int b = c0; b < c1; ++b) {
+    const uint k = qsa_shr(qsa_key(sc[b]), hi);
+    if (k > cutp) na++;
+    else if (k == cutp) nt++;
+  }
+  const uint2 inc = qsa_wg_scan2(na, nt, sg_l);
+  uint ab = inc.x - na, tb = inc.y - nt;
+  for (int b = c0; b < c1; ++b) {
+    const uint k = qsa_shr(qsa_key(sc[b]), hi);
+    int at = -1;
+    if (k > cutp) {
+      at = (int)(ab + min(tb, need));
+      ab++;
+    } else if (k == cutp) {
+      if (tb < need) at = (int)(ab + tb);
+      tb++;
+    }
+    if (at >= 0) vstore4((int4)(b * QSA_RATIO, b * QSA_RATIO + 1, b * QSA_RATIO + 2, b * QSA_RATIO + 3), at, ids);
+  }
+  if (tid == 0) {
+    for (int t = QSA_RATIO * complete; t < end; ++t) ids[QSA_TOP * QSA_RATIO + (t - QSA_RATIO * complete)] = t;
+    NKR[row] = QSA_TOP * QSA_RATIO + (end - QSA_RATIO * complete);
+    SPR[row] = 1;
+  }
+}
+
+// ------------------------------------------------------------------ decode scores, a sub-group a block (Q4_QSA_WIN=1)
+
+// qsa_scores_tw / qsa_scores_w: qsa_scores' sums bit for bit, with no local memory and no barriers. The spec's 32 lanes
+// of 4 dims fold onto 16: lane l holds lanes l and l + 16 (dims 4l..4l+3 and 64+4l..64+4l+3), so the butterfly's
+// offset-16 stage (buf[l] + buf[l ^ 16]) is the lane's own add and offsets 8, 4, 2, 1 are sub_group_shuffle_xor (the
+// same pairs, the same operand order); lane 0 ends with buf[0], and the heads go 0 + relu, in order, / sqrt(128).
+// Up to QSA_G rows of one stream share each key read: a verify window's rows score the same pooled plane.
+#define QSA_G 4
+
+static inline float qsa_dot_sg(ulong qa, ulong qb, ulong ka, ulong kb) {
+  float c0 = 0.0f, c1 = 0.0f;
+#pragma unroll
+  for (int e = 0; e < 4; ++e) {
+    c0 = fma(bf2f((ushort)(qa >> (16 * e))), bf2f((ushort)(ka >> (16 * e))), c0);
+    c1 = fma(bf2f((ushort)(qb >> (16 * e))), bf2f((ushort)(kb >> (16 * e))), c1);
+  }
+  float t = c0 + c1;
+  t = t + sub_group_shuffle_xor(t, 8);
+  t = t + sub_group_shuffle_xor(t, 4);
+  t = t + sub_group_shuffle_xor(t, 2);
+  t = t + sub_group_shuffle_xor(t, 1);
+  return t;
+}
+
+// rows r0 .. r0 + nr - 1 (nr <= QSA_G) of one pooled plane; a work-group's sub-groups stride over the blocks by the
+// grid's y size, each row's blocks b < its complete (none for a dense row)
+static inline void qsa_scores_rows(global const ushort *IQ, global const ushort *POOLED, global float *SC, int maxblocks,
+                                   int pos0, global const int *POS, int r0, int nr) {
+  const int lane = get_sub_group_local_id();
+  int comp[QSA_G];
+  ulong qv[QSA_G][QSA_HI][2];
+  int maxc = 0;
+#pragma unroll
+  for (int i = 0; i < QSA_G; ++i) {
+    comp[i] = 0;
+    if (i < nr) {
+      const int c = ((POS ? POS[r0 + i] : pos0 + r0 + i) + 1) / QSA_RATIO;
+      comp[i] = c > QSA_TOP ? c : 0;
+      maxc = max(maxc, comp[i]);
+      const global ulong *q = (const global ulong *)(IQ + (long)(r0 + i) * QSA_HI * QSA_DI);
+#pragma unroll
+      for (int h = 0; h < QSA_HI; ++h) {
+        qv[i][h][0] = q[h * (QSA_DI / 4) + lane];
+        qv[i][h][1] = q[h * (QSA_DI / 4) + 16 + lane];
+      }
+    }
+  }
+  const int nsg = get_num_sub_groups();
+  for (int b = get_group_id(1) * nsg + get_sub_group_id(); b < maxc; b += get_num_groups(1) * nsg) {
+    const global ulong *kp = (const global ulong *)(POOLED + (long)b * QSA_DI);
+    const ulong ka = kp[lane], kb = kp[16 + lane];
+#pragma unroll
+    for (int i = 0; i < QSA_G; ++i) {
+      if (b < comp[i]) {
+        float total = 0.0f;
+#pragma unroll
+        for (int h = 0; h < QSA_HI; ++h) total += fmax(qsa_dot_sg(qv[i][h][0], qv[i][h][1], ka, kb), 0.0f);
+        if (lane == 0) SC[(long)(r0 + i) * maxblocks + b] = total / sqrt((float)QSA_DI);
+      }
+    }
+  }
+}
+
+// a batched step's rows (qsa_scores_t's arguments): row r's pooled plane is TAB word 3, its window's first row and
+// width words 6 and 7; the work-group of the row at offset 0, G, 2G, .. of its window scores up to G of its rows
+KERNEL(128) void qsa_scores_tw(global const ushort *IQ, global const ulong *TAB, global float *SC,
+                               int maxblocks, int pos0, global const int *POS) {
+  const int row = get_group_id(0);
+  const int wf = (int)TAB[(long)row * 8 + 6], ww = (int)TAB[(long)row * 8 + 7];
+  if ((row - wf) % QSA_G) return;
+  global const ushort *POOLED = (global const ushort *)TAB[(long)row * 8 + 3];
+  qsa_scores_rows(IQ, POOLED, SC, maxblocks, pos0, POS, row, min(QSA_G, wf + ww - row));
+}
+
+// one window's rows (qsa_scores' arguments, the rows of one stream): the work-group of row 0, G, 2G, .. scores G rows
+KERNEL(128) void qsa_scores_w(global const ushort *IQ, global const ushort *POOLED, global float *SC,
+                              int maxblocks, int pos0, global const int *POS, int nrows) {
+  const int row = get_group_id(0);
+  if (row % QSA_G) return;
+  qsa_scores_rows(IQ, POOLED, SC, maxblocks, pos0, POS, row, min(QSA_G, nrows - row));
+}
