@@ -42,6 +42,7 @@ pub const Kernels = struct {
     tile3_mx: [2]ze.H = @splat(null),
     hc_upmix_x: ze.H = null,
     hc_upmix_x4: ze.H = null,
+    hc_upmix_x4w: ze.H = null, // hc_upmix_x4 for 17..64 batched rows in one launch (dec_rows)
     r16_bf: [3]ze.H = @splat(null), // lm_head (bf16 weights)
     r16_f16: [3]ze.H = @splat(null), // the router (fp16 weights)
     hc_writeback_norm: ze.H = null,
@@ -118,6 +119,25 @@ pub var upmix1 = false;
 pub var attn_split64 = false;
 /// gemmMx at 3..8 rows: 4 columns a sub-group (Q4_MX_M2=1: 2).
 pub var mx_m4 = true;
+/// A batched decode forward past 16 rows (forwardMulti, the head's passes: tp4 raises dec_rows around them, when
+/// dec_rows_on): the XMX GEMMs keep the one-row K split by depth (x4k*/x8k*, not x4k8), the HC readout, writeback and
+/// the fused fp16 copy keep their decode kernels (not the prompt's dense readout), so each row's bits are its one-row
+/// step's at any row count up to DEC_ROWS. Prompt chunks of 17..64 rows keep their picks. Q4_ROWS_OLD=1: the old
+/// picks past 16 rows (x4k8, the dense readout: cos 0.9998 against solo), the A/B.
+pub var dec_rows_on = true;
+pub var dec_rows = false;
+pub const DEC_ROWS: usize = 64;
+/// dec_rows' x4k32 / x8k16 (64 KB of SLM partials a work-group) in one launch; off: two launches of x2k32 rows (16) /
+/// x4k16 rows (32) a slab, the weights read again a slab, the same bits (Q4_ROWS_SLM64=1).
+pub var rows_slm64 = false;
+/// dec_rows' up projection: hc_upmix_x4w (up to 64 rows, the weights read once); Q4_HC_UPMIX_SLAB=1: hc_upmix_x4 a
+/// 16-row slab (the same bits).
+pub var upmix_slab = false;
+
+/// The decode HC kernels' row limit: 16, or DEC_ROWS in a batched decode forward.
+pub fn hcDecRows() usize {
+    return if (dec_rows) DEC_ROWS else 16;
+}
 /// gemmMx at 2..8 rows through gemm_mx_r8 (DPAS; Q4_MX_DPAS, CPU-gated).
 pub var mx_dpas: u8 = 0; // 1: gemm_mx_r8, 2: gemm_mx_t4 (transposed weight loads), 3: gemm_mx_t1 (16 columns a sub-group)
 
@@ -172,16 +192,26 @@ pub const Dev = struct {
             .mxx = blk: {
                 var t: [MXX_NAMES.len][2]ze.H = undefined;
                 inline for (MXX_NAMES, 0..) |nm, a| {
-                    t[a][0] = try d.kern(mhc, "gemm_mx_" ++ nm ++ "_bf16", MXX_KS[a] * 16);
-                    t[a][1] = try d.kern(mhc, "gemm_mx_" ++ nm ++ "_f16", MXX_KS[a] * 16);
+                    // the 64 KB-SLM variants only when asked for (Q4_ROWS_SLM64): never created otherwise
+                    if (MXX_KS[a] * MXX_MT[a] * 8 * 16 * 4 > 32768 and !rows_slm64) {
+                        t[a] = .{ null, null };
+                    } else {
+                        t[a][0] = try d.kern(mhc, "gemm_mx_" ++ nm ++ "_bf16", MXX_KS[a] * 16);
+                        t[a][1] = try d.kern(mhc, "gemm_mx_" ++ nm ++ "_f16", MXX_KS[a] * 16);
+                    }
                 }
                 break :blk t;
             },
             .w16x = blk: {
                 var t: [MXX_NAMES.len][2]ze.H = undefined;
                 inline for (MXX_NAMES, 0..) |nm, a| {
-                    t[a][0] = try d.kern(mhc, "gemm_w16_" ++ nm ++ "_bf16", MXX_KS[a] * 16);
-                    t[a][1] = try d.kern(mhc, "gemm_w16_" ++ nm ++ "_f16", MXX_KS[a] * 16);
+                    // the 64 KB-SLM variants only when asked for (Q4_ROWS_SLM64): never created otherwise
+                    if (MXX_KS[a] * MXX_MT[a] * 8 * 16 * 4 > 32768 and !rows_slm64) {
+                        t[a] = .{ null, null };
+                    } else {
+                        t[a][0] = try d.kern(mhc, "gemm_w16_" ++ nm ++ "_bf16", MXX_KS[a] * 16);
+                        t[a][1] = try d.kern(mhc, "gemm_w16_" ++ nm ++ "_f16", MXX_KS[a] * 16);
+                    }
                 }
                 break :blk t;
             },
@@ -196,6 +226,7 @@ pub const Dev = struct {
             .tile3_mx = .{ try d.kern(mhc, "gemm_mx_tile3_bf16", 128), try d.kern(mhc, "gemm_mx_tile3_f16", 128) },
             .hc_upmix_x = try d.kern(mhc, "hc_upmix_x", 32),
             .hc_upmix_x4 = try d.kern(mhc, "hc_upmix_x4", 128),
+            .hc_upmix_x4w = try d.kern(mhc, "hc_upmix_x4w", 128),
             .hc_writeback_norm = try d.kern(mhc, "hc_writeback_norm", 256),
             .hc_wb_pss = try d.kern(mhc, "hc_wb_pss", 256),
             .gemv_c8_bf16 = try d.kern(mhc, "gemv_c8_bf16", 256),
@@ -593,7 +624,7 @@ pub fn hcAlloc(d: *Dev, rows: usize) !HcA {
 
 /// The four streams as they stand: their rms partials and the normed rows (no injection).
 pub fn hcInit(d: *Dev, a: HcA, w: HcW, rows: usize) !void {
-    if (rows <= 16 and std.c.getenv("Q4_WB_OLD") == null) return wbSplit(d, a, w.norm, rows, 0);
+    if (rows <= hcDecRows() and std.c.getenv("Q4_WB_OLD") == null) return wbSplit(d, a, w.norm, rows, 0);
     try d.launch(d.k.hc_writeback_norm, .{ .x = @intCast(rows) }, .{
         a.h, a.h, a.pss, a.branch, a.inj, w.norm, a.normed, a.rinv, EPS, @as(i32, 0),
     });
@@ -609,16 +640,32 @@ pub fn hcReadout(d: *Dev, a: HcA, w: HcW, rows: usize, has_inj: bool) !void {
 
 /// Whether hcReadoutX writes the fp16 copy of mixed itself at this row count (the fused decode readout).
 pub fn hcWritesX16(rows: usize) bool {
-    return hc_fuse and rows <= (if (xmx_on) @as(usize, 16) else 8) and std.c.getenv("Q4_HC_OLD") == null;
+    return hc_fuse and rows <= (if (xmx_on) hcDecRows() else 8) and std.c.getenv("Q4_HC_OLD") == null;
 }
 
 /// `x16` (nullable): with the fused decode readout (hcWritesX16), mixed's fp16 copy is written there too.
 pub fn hcReadoutX(d: *Dev, a: HcA, w: HcW, rows: usize, has_inj: bool, x16: ?*anyopaque) !void {
     // XMX on, decode rows: down + inject in one XMX GEMM over the stacked plane, the activation, then up and mix on
     // the XMX in one kernel (with mixed's fp16 copy when the fused readout owes it)
-    if (xmx_on and rows <= 16 and w.injp != null) {
+    if (xmx_on and rows <= hcDecRows() and w.injp != null) {
         try gemmBf16(d, a.normed, w.down, a.yd, rows, NDN, WIDE, 0, NDN);
         try d.launch(d.k.hc_act324, .{ .x = @intCast(rows) }, .{ a.yd, a.act, a.xs, a.inj, @as(i32, @intFromBool(has_inj)) });
+        if (rows > 16) {
+            // a batched decode step past 16 rows: every row's up and mix as at one row
+            const x16w = hcWritesX16(rows);
+            if (!upmix_slab) {
+                ran("hc_upmix_x4w");
+                return d.launch(d.k.hc_upmix_x4w, .{ .x = @intCast(D / 16) }, .{ a.act, w.up, a.normed, a.mixed, if (x16w) x16 else null, @as(i32, @intCast(rows)) });
+            }
+            ran("hc_upmix_slab");
+            var r0: usize = 0;
+            while (r0 < rows) : (r0 += 16) {
+                const v = hcRows(a, r0);
+                const xo: ?*anyopaque = if (x16w) if (x16) |p| off(p, r0 * D * 2) else null else null;
+                try d.launch(d.k.hc_upmix_x4, .{ .x = @intCast(D / 16) }, .{ v.act, w.up, v.normed, v.mixed, xo, @as(i32, @intCast(@min(16, rows - r0))) });
+            }
+            return;
+        }
         // hc_upmix_x4 (one HC stream a sub-group, the same bits); Q4_HC_UPMIX1=1: hc_upmix_x
         if (!upmix1) ran("hc_upmix4");
         try d.launch(if (upmix1) d.k.hc_upmix_x else d.k.hc_upmix_x4, .{ .x = @intCast(D / 16) }, .{ a.act, w.up, a.normed, a.mixed, if (hcWritesX16(rows)) x16 else null, @as(i32, @intCast(rows)) });
@@ -675,7 +722,7 @@ fn hcReadoutDense(d: *Dev, a: HcA, w: HcW, rows: usize, has_inj: bool) !void {
 
 /// The block's branch injected into the four streams, and the next group's normed rows.
 pub fn hcWriteback(d: *Dev, a: HcA, next: HcW, rows: usize) !void {
-    if (rows <= 16 and std.c.getenv("Q4_WB_OLD") == null) return wbSplit(d, a, next.norm, rows, 1);
+    if (rows <= hcDecRows() and std.c.getenv("Q4_WB_OLD") == null) return wbSplit(d, a, next.norm, rows, 1);
     try d.launch(d.k.hc_writeback_norm, .{ .x = @intCast(rows) }, .{
         a.h, a.h, a.pss, a.branch, a.inj, next.norm, a.normed, a.rinv, EPS, @as(i32, 1),
     });
@@ -740,9 +787,7 @@ fn tileArgs(x: *anyopaque, k: usize, rows: usize, n: usize, out_mode: i32, yld: 
 
 fn w16x(d: *Dev, f16w: bool, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize) !bool {
     const v = xmxPick(rows, k) orelse return false;
-    try d.launch(d.k.w16x[v][@intFromBool(f16w)], .{ .x = @intCast((n + 15) / 16) }, .{
-        x, @as(i32, @intCast(k)), w, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)),
-    });
+    try xmxLaunch(d, d.k.w16x[v][@intFromBool(f16w)], v, x, k, w, y, rows, n, out_mode, yld);
     return true;
 }
 
@@ -783,7 +828,7 @@ pub const MxW = struct { v: *anyopaque, s: *anyopaque };
 pub fn gemmMx(d: *Dev, x: *anyopaque, w: MxW, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize, x_f16: bool) !void {
     kp_shape = .{ @intCast(rows), @intCast(n), @intCast(k) };
     const args = .{ x, @as(i32, @intCast(k)), w.v, w.s, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)) };
-    if (xmxPick(rows, k)) |v| return d.launch(d.k.mxx[v][@intFromBool(x_f16)], .{ .x = @intCast((n + 15) / 16) }, args);
+    if (xmxPick(rows, k)) |v| return xmxLaunch(d, d.k.mxx[v][@intFromBool(x_f16)], v, x, k, w, y, rows, n, out_mode, yld);
     if (tile_mx and rows > 32 and k % 32 == 0 and tile3Ok(x, null, k, n)) {
         ran("tile3_mx");
         return d.launch(d.k.tile3_mx[@intFromBool(x_f16)], .{ .x = @intCast((n + 255) / 256), .y = @intCast((rows + 63) / 64) }, args);
@@ -854,8 +899,10 @@ const R16_COLS = [3]usize{ 8, 4, 2 };
 const R16F_COLS = [3]usize{ 2, 2, 1 };
 /// The XMX decode family (Q4_XMX=0: off): x1k4 for short K, x1k16 for 1-8 rows, x2k8 for 9-16, x4k8 for 17-32
 /// (xmxprobe 2026-11-23: faster than every GEMV at every row count up to 32 on the per-card shapes, card 0).
-const MXX_NAMES = [_][]const u8{ "x1k4", "x1k16", "x2k8", "x4k8", "x1k32", "x2k4", "x2k16", "x2k32" };
-const MXX_KS = [_]u32{ 4, 16, 8, 8, 32, 4, 16, 32 };
+/// 8..12 (dec_rows, a batched decode step of 17..64 rows): x4k4, x4k16, x4k32, x8k4, x8k16, the one-row K splits.
+const MXX_NAMES = [_][]const u8{ "x1k4", "x1k16", "x2k8", "x4k8", "x1k32", "x2k4", "x2k16", "x2k32", "x4k4", "x4k16", "x4k32", "x8k4", "x8k16" };
+const MXX_KS = [_]u32{ 4, 16, 8, 8, 32, 4, 16, 32, 4, 16, 32, 4, 16 };
+const MXX_MT = [_]usize{ 1, 1, 2, 4, 1, 2, 2, 2, 4, 4, 4, 8, 8 }; // 8-row A tiles: a launch holds 8 MT rows
 pub var xmx_on = false; // the TP4 engine turns it on (initOpts); the single-card control keeps the GEMVs
 
 fn xmxPick(rows: usize, k: usize) ?usize {
@@ -863,8 +910,32 @@ fn xmxPick(rows: usize, k: usize) ?usize {
     // K split by depth: 4 ways under 1,024, 16 to 8,191, 32 past (the HC readout's 10,240)
     if (rows <= 8) return if (k < 1024) 0 else if (k < 8192) 1 else 4;
     if (rows <= 16) return if (k < 1024) 5 else if (k < 8192) 6 else 7;
+    // a batched decode step past 16 rows: the same split as at one row (each row's sum does not depend on the tile
+    // count), slabs of 8 MT rows a launch (xmxLaunch) where the one-launch form would need 64 KB of SLM
+    if (dec_rows and rows <= DEC_ROWS) {
+        if (rows <= 32) return if (k < 1024) 8 else if (k < 8192) 9 else if (rows_slm64) 10 else 7;
+        return if (k < 1024) 11 else if (k < 8192) (if (rows_slm64) 12 else 9) else if (rows_slm64) 10 else 7;
+    }
     if (rows <= 32) return 3;
     return null;
+}
+
+/// An XMX decode GEMM over `rows` in slabs of the variant's 8 MT rows (one launch unless dec_rows split it): X and Y
+/// advance a slab's rows, each launch the kernel's own sums (a row's bits do not depend on the slab).
+fn xmxLaunch(d: *Dev, kern: ze.H, v: usize, x: *anyopaque, k: usize, w: anytype, y: *anyopaque, rows: usize, n: usize, out_mode: i32, yld: usize) !void {
+    const slab = MXX_MT[v] * 8;
+    if (rows > slab) ran("xmx_slab");
+    const ysz: usize = if (out_mode == 1 or out_mode == 2) 2 else 4;
+    var r0: usize = 0;
+    while (r0 < rows) : (r0 += slab) {
+        const m: i32 = @intCast(@min(slab, rows - r0));
+        const xo = off(x, r0 * k * 2);
+        const yo = off(y, r0 * yld * ysz);
+        const g: ze.GroupCount = .{ .x = @intCast((n + 15) / 16) };
+        if (@TypeOf(w) == MxW) {
+            try d.launch(kern, g, .{ xo, @as(i32, @intCast(k)), w.v, w.s, yo, m, @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)) });
+        } else try d.launch(kern, g, .{ xo, @as(i32, @intCast(k)), w, yo, m, @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)) });
+    }
 }
 
 pub var mxr_wide: usize = 0; // Q4_MXR_WIDE=1: the wide shapes at the mid kernel

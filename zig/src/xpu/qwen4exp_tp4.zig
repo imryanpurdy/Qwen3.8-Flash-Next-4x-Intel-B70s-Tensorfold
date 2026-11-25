@@ -291,6 +291,11 @@ pub const Gen4 = struct {
         dv.hc_up2 = std.c.getenv("Q4_HC_UP1") == null;
         dv.hc_fuse = std.c.getenv("Q4_HC_UNFUSED") == null;
         dv.upmix1 = std.c.getenv("Q4_HC_UPMIX1") != null;
+        // batched decode rows past 16 keep their one-row bits (dv.dec_rows): on, Q4_ROWS_OLD=1 the old picks; their
+        // A/Bs: Q4_ROWS_SLM64=1 (x4k32 / x8k16 in one launch), Q4_HC_UPMIX_SLAB=1 (hc_upmix_x4 a 16-row slab)
+        dv.dec_rows_on = std.c.getenv("Q4_ROWS_OLD") == null;
+        dv.rows_slm64 = std.c.getenv("Q4_ROWS_SLM64") != null;
+        dv.upmix_slab = std.c.getenv("Q4_HC_UPMIX_SLAB") != null;
         dv.mx_m4 = std.c.getenv("Q4_MX_M2") == null;
         dv.mxr_on = std.c.getenv("Q4_MXR_OFF") == null;
         dv.xmx_on = if (std.c.getenv("Q4_XMX")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
@@ -1167,7 +1172,7 @@ fn sendBuf(g: *Gen4, r: usize) *anyopaque {
 /// out[r] = the four slots in rank order (rounded once to bf16 when `round_bf`).
 /// Whether the writeback after an exchange sums the slots itself (hc_wb_pss4), so the exchange stops at the waits.
 fn sumInWriteback(g: *Gen4, rows: usize) bool {
-    return rows <= 16 and !decRsAg(rows) and g.hdump == null and !g.xcheck and std.c.getenv("Q4_TP_SUMK") == null and std.c.getenv("Q4_WB_OLD") == null;
+    return rows <= dv.hcDecRows() and !decRsAg(rows) and g.hdump == null and !g.xcheck and std.c.getenv("Q4_TP_SUMK") == null and std.c.getenv("Q4_WB_OLD") == null;
 }
 
 /// Q4_DEC_RSAG=n (0 or unset: off): decode steps of n or more rows exchange as a prompt chunk does (reduce-scatter +
@@ -1813,7 +1818,12 @@ fn body(g: *Gen4, ids: []const i32, rows: usize, pos0: usize, want: usize) !void
 fn bodyB(g: *Gen4, ids: []const i32, rows: usize, pos0: usize, want: usize, batch: ?[]const Row) !void {
     _ = ids;
     g.batched = batch != null;
-    defer g.batched = false;
+    const was_rows = dv.dec_rows;
+    dv.dec_rows = g.batched and dv.dec_rows_on;
+    defer {
+        g.batched = false;
+        dv.dec_rows = was_rows;
+    }
     // embed: each card gathers the rows from the vocab quarter that holds them
     for (0..R) |r| {
         const d = g.dev(r);
@@ -1992,6 +2002,7 @@ pub fn forwardMulti(g: *Gen4, rows: []const Row, out: []f32) !void {
     const B = rows.len;
     if (B == 0 or B > MAXR) return error.TooManyRows;
     if (g.nwins != 0) return error.WindowsNotKept;
+    if (B > 16) if (dv.dec_rows_on) dv.ran("rows64") else dv.ran("rows64_old");
     g.nwins = 0;
     for (rows, 0..) |row, i| {
         if (row.slot >= g.nslots or row.pos + 1 > l1.ctx_len) return error.ContextFull;
@@ -3090,6 +3101,9 @@ fn chainDevice(g: *Gen4, hr: []const Row, k: usize, drafts: *[MAXS][8]u32, slots
         const was = g.batched;
         g.batched = true;
         defer g.batched = was;
+        const was_rows = dv.dec_rows;
+        dv.dec_rows = dv.dec_rows_on;
+        defer dv.dec_rows = was_rows;
         g.recording = true;
         defer g.recording = false;
         const hk: ?usize = if (std.c.getenv("Q4_KPROF_HEAD")) |v| (std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0) % R else null;
@@ -3311,6 +3325,9 @@ pub fn headDecode(g: *Gen4, rows: []const Row, drafts: []u32) !void {
     const was = g.batched;
     g.batched = true;
     defer g.batched = was;
+    const was_rows = dv.dec_rows;
+    dv.dec_rows = dv.dec_rows_on;
+    defer dv.dec_rows = was_rows;
     // ids, positions and the head's table rows from pinned words, appended (no host wait until the pass drains)
     for (0..R) |r| {
         const w: [*]i32 = @ptrCast(@alignCast(h.hin_host[r]));
