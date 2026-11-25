@@ -37,12 +37,14 @@ fn plainStreams() u32 {
 }
 
 /// A shared forward's rows at most with the MTP head (TF_FLASH_BATCH_ROWS, 1..MAX_ROWS; default 16, the round as it
-/// was). 64 lets 16 streams verify 4-row windows in one forward (with TF_FLASH_PLAIN_STREAMS=0 or 17+ so they draft);
-/// rows past 16 keep their one-row step's bits (tp4.MAXR, dv.dec_rows), so replies stay solo's.
+/// was, or the slot count past 16 so --parallel 17..32 streams share one forward). 64 lets 16 streams verify 4-row
+/// windows in one forward (with TF_FLASH_PLAIN_STREAMS=0 or 17+ so they draft); rows past 16 keep their one-row
+/// step's bits (tp4.MAXR, dv.dec_rows), so replies stay solo's.
 const BATCH_DEFAULT: u32 = 16;
-fn batchRows() u32 {
-    const v = std.c.getenv("TF_FLASH_BATCH_ROWS") orelse return BATCH_DEFAULT;
-    const n = std.fmt.parseInt(u32, std.mem.span(v), 10) catch return BATCH_DEFAULT;
+fn batchRows(slots: u32) u32 {
+    const dflt = @min(@max(BATCH_DEFAULT, slots), xq.MAX_ROWS);
+    const v = std.c.getenv("TF_FLASH_BATCH_ROWS") orelse return dflt;
+    const n = std.fmt.parseInt(u32, std.mem.span(v), 10) catch return dflt;
     return @max(1, @min(n, xq.MAX_ROWS));
 }
 
@@ -136,7 +138,7 @@ pub const Lanes = struct {
         // Q4_WIN_GATE), a shared forward of at most batchRows() rows (MAX_ROWS at most), drafts at every stream count
         // that leaves room
         // (plainStreams); without it one row a stream a round, no copy drafts
-        if (b.runner.hasHead()) return .{ .exact_width = xq.MTP_DRAFTS + 1, .copy_drafts = false, .plain_share = true, .mtp = true, .speculate = true, .speculate_early = false, .drafts = xq.MTP_DRAFTS, .mtp_step_ms = b.head_ms, .draft_streams = true, .plain_streams = plainStreams(), .window_costs = b.costs[0..b.timed], .hidden_rows = true, .streams_exact = true, .batch_rows = batchRows(), .max_streams = b.slots, .lone_copies = false };
+        if (b.runner.hasHead()) return .{ .exact_width = xq.MTP_DRAFTS + 1, .copy_drafts = false, .plain_share = true, .mtp = true, .speculate = true, .speculate_early = false, .drafts = xq.MTP_DRAFTS, .mtp_step_ms = b.head_ms, .draft_streams = true, .plain_streams = plainStreams(), .window_costs = b.costs[0..b.timed], .hidden_rows = true, .streams_exact = true, .batch_rows = batchRows(b.slots), .max_streams = b.slots, .lone_copies = false };
         return .{ .exact_width = 1, .copy_drafts = false, .plain_share = true, .mtp = head, .speculate = head, .speculate_early = false, .drafts = if (head) b.block - 1 else 0, .mtp_step_ms = if (head) draft_step_ms else 0, .draft_streams = head, .window_costs = b.costs[0..b.timed], .hidden_rows = true, .streams_exact = true, .batch_rows = 16, .max_streams = b.slots, .lone_copies = false };
     }
 
@@ -166,7 +168,7 @@ pub const Lanes = struct {
         const widest: usize = 16;
         var wide_n: usize = 0;
         if (r.hasHead()) for (WIDE_COSTS) |w| {
-            if (w <= batchRows()) wide_n += 1;
+            if (w <= batchRows(b.slots)) wide_n += 1;
         };
         const top: usize = if (wide_n > 0) WIDE_COSTS[wide_n - 1] else widest;
         for (0..3) |_| _ = try time(r, slot, ids[0..top], &one); // the widest first, while the clocks ramp up

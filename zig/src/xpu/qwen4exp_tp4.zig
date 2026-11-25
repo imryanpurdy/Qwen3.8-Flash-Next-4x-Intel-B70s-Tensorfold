@@ -149,7 +149,9 @@ pub const Card = struct {
 };
 
 /// Streams the engine holds at once: per-slot state (caches, GDN states, PLE windows, graphs, a verify's windows).
-pub const MAXS: usize = 16;
+/// 32 (--parallel up to 32): each held slot costs ~30 MB a card at init (36 GDN states of 786 KB, the conv windows,
+/// the attention tables; card 0 the PLE windows), its K/V pages come from the shared pool as it grows.
+pub const MAXS: usize = 32;
 /// Rows of one batched forward (forwardMulti, the head's passes): up to MAXS streams' windows, e.g. 16 streams x
 /// (3 drafts + 1). Per-row planes, stream tables and pinned words are sized by it. 64 is the hard cap: the decode
 /// attention's partial planes (aa.pm/pl/po) and the indexer's scores (qsa.sc) hold T = 64 rows, and attnMulti runs
@@ -157,6 +159,7 @@ pub const MAXS: usize = 16;
 pub const MAXR: usize = 64;
 comptime {
     if (MAXR > T or MAXR < MAXS) @compileError("MAXR: at least MAXS, at most the attention planes' T rows");
+    if (kvp.MAXS < MAXS) @compileError("the KV pool holds fewer slots than MAXS");
 }
 
 /// Load the MTP head (the server's drafter switch; Q4_MTP=1 does the same for the harness), set before init.
@@ -2557,7 +2560,7 @@ const Head = struct {
     hin_host: [R]*anyopaque = undefined, // pinned: a decode pass's ids (MAXR i32), positions (MAXR i32), HL table rows
     chain_host: [R]*anyopaque = undefined, // pinned: the chain passes' positions (8 x MAXS i32), then their HL table rows
     ids_host: *anyopaque = undefined, // pinned (card 0): each pass's combined draft ids, 8 x MAXS i32
-    pairbuf: [R]*anyopaque = undefined, // [4 ranks][16] (max, column): every card's draft picks, peer-written
+    pairbuf: [R]*anyopaque = undefined, // [4 ranks][MAXS] (max, column): every card's draft picks, peer-written
     kpush: [R]ze.H = undefined,
     kcomb: [R]ze.H = undefined,
     // the draft vocabulary (draft_vocab.txt, 79,591 ids; Q4_DRAFT_VOCAB=0: the whole vocabulary): each card's quarter's
@@ -2864,7 +2867,7 @@ fn loadHead(g: *Gen4) !void {
         h.lo_host[r] = try d.g.hostAlloc(MAXS * VOCAB_PER * 4);
         if (specOn()) h.lof_host[r] = try d.g.hostAlloc(MAXS * VOCAB_PER * 4);
         h.chain_host[r] = try d.g.hostAlloc(8 * MAXS * 4 + MAXS * 8 * 8);
-        h.pairbuf[r] = try d.alloc(4 * 16 * 8);
+        h.pairbuf[r] = try d.alloc(4 * MAXS * 8);
         h.kpush[r] = try d.kernel(m, "pair_push4", 16);
         h.kcomb[r] = try d.kernel(m, "pair_combine", 16);
         if (r == 0) h.ids_host = try d.g.hostAlloc(8 * MAXS * 4);
@@ -2914,7 +2917,7 @@ fn loadHead(g: *Gen4) !void {
     h.full = specOn();
     if (std.c.getenv("Q4_SPEC_QT")) |v| spec_qt = std.fmt.parseFloat(f32, std.mem.span(v)) catch 1.0;
     g.head = h;
-    for (0..R) |r| for (0..R) |q| if (q != r) try g.dev(r).g.makeResident(h.pairbuf[q], 4 * 16 * 8);
+    for (0..R) |r| for (0..R) |q| if (q != r) try g.dev(r).g.makeResident(h.pairbuf[q], 4 * MAXS * 8);
 }
 
 fn devCopy(d: *dv.Dev, dst: *anyopaque, src: *anyopaque, n: usize) !void {
@@ -3001,14 +3004,14 @@ fn pairPick(g: *Gen4, nw: usize, pass: usize) !void {
     const n: i32 = @intCast(nw);
     for (0..R) |r| {
         const d = g.dev(r);
-        try d.launch(h.kpush[r], .{ .x = 1 }, .{ g.best_dev[r].?, h.pairbuf[0], h.pairbuf[1], h.pairbuf[2], h.pairbuf[3], @as(i32, @intCast(r)), n });
+        try d.launch(h.kpush[r], .{ .x = @intCast((nw + 15) / 16) }, .{ g.best_dev[r].?, h.pairbuf[0], h.pairbuf[1], h.pairbuf[2], h.pairbuf[3], @as(i32, @intCast(r)), n, @as(i32, MAXS) });
         var dst: [3]*anyopaque = undefined;
         var k: usize = 0;
         for (0..R) |q| if (q != r) {
             dst[k] = h.pairbuf[q];
             k += 1;
         };
-        const last: i32 = (@as(i32, @intCast(r)) * 16 + n - 1) * 2 + 1;
+        const last: i32 = (@as(i32, @intCast(r)) * @as(i32, MAXS) + n - 1) * 2 + 1;
         try d.launch(g.cd[r].kfenceq, .{ .x = 1 }, .{ dst[0], dst[1], dst[2], last, last, last, g.cd[r].sink });
         try ze.check(d.g.api.zeCommandListAppendSignalEvent(d.list, g.evs[i * R + r]));
     }
@@ -3023,7 +3026,7 @@ fn pairPick(g: *Gen4, nw: usize, pass: usize) !void {
         try ze.check(d.g.api.zeCommandListAppendWaitOnEvents(d.list, 3, &w));
         const moff: @Vector(4, i32) = .{ @intCast(h.dmoff[0]), @intCast(h.dmoff[1]), @intCast(h.dmoff[2]), @intCast(h.dmoff[3]) };
         const nc: @Vector(4, i32) = .{ @intCast(h.dnc[0]), @intCast(h.dnc[1]), @intCast(h.dnc[2]), @intCast(h.dnc[3]) };
-        try d.launch(h.kcomb[r], .{ .x = 1 }, .{ h.pairbuf[r], n, g.cd[r].ids, @as(i32, VOCAB_PER), if (h.dv_on) h.dmap[r] else null, moff, nc });
+        try d.launch(h.kcomb[r], .{ .x = @intCast((nw + 15) / 16) }, .{ h.pairbuf[r], n, g.cd[r].ids, @as(i32, VOCAB_PER), if (h.dv_on) h.dmap[r] else null, moff, nc, @as(i32, MAXS) });
     }
     try devCopy(g.dev(0), dv.off(h.ids_host, pass * MAXS * 4), g.cd[0].ids, nw * 4);
 }

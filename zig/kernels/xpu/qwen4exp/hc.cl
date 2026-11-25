@@ -2180,25 +2180,26 @@ KERNEL(16) void ar_fence_q(global const volatile float *D0, global const volatil
 // ---- the MTP chain on the cards: each card's draft rows' (max, column) pairs into every card's pair plane (a rank's
 // 16 slots), then pair_combine: the first maximum over the cards (rank order: the lowest column on ties) as the next
 // pass's token ids, without the host.
+// PW: a rank's slots in the planes (tp4.MAXS), the grid (nw + 15) / 16 work-groups.
 KERNEL(16) void pair_push4(global const float2 *SRC, global float2 *D0, global float2 *D1, global float2 *D2,
-                           global float2 *D3, int rank, int nw) {
+                           global float2 *D3, int rank, int nw, int PW) {
   const int w = get_global_id(0);
   if (w >= nw) return;
   const float2 v = SRC[w];
-  D0[rank * 16 + w] = v;
-  D1[rank * 16 + w] = v;
-  D2[rank * 16 + w] = v;
-  D3[rank * 16 + w] = v;
+  D0[rank * PW + w] = v;
+  D1[rank * PW + w] = v;
+  D2[rank * PW + w] = v;
+  D3[rank * PW + w] = v;
 }
 // MAP (nullable): the draft vocabulary, rank q's columns at MAP[MOFF[q] ..], NC[q] of them: a column is its id there.
 KERNEL(16) void pair_combine(global const float2 *PB, int nw, global int *IDS, int VP, global const int *MAP,
-                             int4 MOFF, int4 NC) {
+                             int4 MOFF, int4 NC, int PW) {
   const int w = get_global_id(0);
   if (w >= nw) return;
   float best = -INFINITY;
   int id = 0;
   for (int q = 0; q < 4; q++) {
-    const float2 p = PB[q * 16 + w];
+    const float2 p = PB[q * PW + w];
     const int col = as_int(p.y);
     const int lim = MAP ? NC[q] : VP;
     if (col >= 0 && col < lim && p.x > best) {
