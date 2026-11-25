@@ -1505,14 +1505,19 @@ static inline int2 e4m3x4_h(uint x) {
     _Pragma("unroll") for (int t = 0; t < MT; ++t) acc[t] = (float8)(0.0f);                        \
     global const uchar *wr = W + (long)n * K;                                                      \
     global const uchar *sr = S + (long)n * nb;                                                     \
+    /* the next block's weights and scale issued before this block's math (the same values) */  \
+    uint8 wn = b0 < b1 ? vload8(0, (global const uint *)(wr + b0 * 32)) : (uint8)(0);              \
+    uchar sn = b0 < b1 ? sr[b0] : (uchar)0;                                                        \
     for (int b = b0; b < b1; b++) {                                                                \
       const int k0 = b * 32;                                                                       \
-      const uint8 w = vload8(0, (global const uint *)(wr + k0));                                   \
+      const uint8 w = wn;                                                                          \
+      const uchar sb = sn;                                                                         \
+      if (b + 1 < b1) { wn = vload8(0, (global const uint *)(wr + k0 + 32)); sn = sr[b + 1]; }     \
       const int2 q0 = e4m3x4_h(w.s0), q1 = e4m3x4_h(w.s1), q2 = e4m3x4_h(w.s2), q3 = e4m3x4_h(w.s3); \
       const int2 q4 = e4m3x4_h(w.s4), q5 = e4m3x4_h(w.s5), q6 = e4m3x4_h(w.s6), q7 = e4m3x4_h(w.s7); \
       const int8 blo = (int8)(q0.x, q0.y, q1.x, q1.y, q2.x, q2.y, q3.x, q3.y);                     \
       const int8 bhi = (int8)(q4.x, q4.y, q5.x, q5.y, q6.x, q6.y, q7.x, q7.y);                     \
-      const float sc = mx_scale(sr[b]) * 256.0f;                                                   \
+      const float sc = mx_scale(sb) * 256.0f;                                                      \
       ushort u0[8 * MT], u1[8 * MT];                                                               \
       if (x2d) { X2D_ROWS(MT, X, ald, M, K, k0, u0) X2D_ROWS(MT, X, ald, M, K, k0 + 16, u1) }       \
       _Pragma("unroll") for (int t = 0; t < MT; ++t) {                                             \
@@ -1521,8 +1526,9 @@ static inline int2 e4m3x4_h(uint x) {
           const int m = t * 8 + r;                                                                 \
           const bool live = m < M;                                                                 \
           const long xo = (long)(live ? m : 0) * ald + k0 + lane;                                  \
-          a0[r] = live ? XH((ushort)(x2d ? u0[m] : X[xo])) : (short)0;                                       \
-          a1[r] = live ? XH((ushort)(x2d ? u1[m] : X[xo + 16])) : (short)0;                                  \
+          /* the 2D read zero-fills rows past M (XH(0) = 0): no select on that path */            \
+          a0[r] = x2d ? XH(u0[m]) : live ? XH((ushort)X[xo]) : (short)0;                          \
+          a1[r] = x2d ? XH(u1[m]) : live ? XH((ushort)X[xo + 16]) : (short)0;                     \
         }                                                                                          \
         float8 p = intel_sub_group_f16_f16_matrix_mad_k16(a0, blo, (float8)(0.0f));                 \
         p = intel_sub_group_f16_f16_matrix_mad_k16(a1, bhi, p);                                    \
