@@ -100,8 +100,13 @@ const Fake = struct {
     }
 
     fn check(f: *Fake, sl: usize) bool {
+        return f.checkUnder(sl, CTX);
+    }
+
+    /// check, over the pages under `tokens` only.
+    fn checkUnder(f: *Fake, sl: usize, tokens: usize) bool {
         const p = &f.pool;
-        for (0..R) |r| for (0..kvp.KINDS) |k| for (0..p.pages[sl][0][k][r].items.len) |i| {
+        for (0..R) |r| for (0..kvp.KINDS) |k| for (0..@min(p.pages[sl][0][k][r].items.len, kvp.pagesOf(k, tokens))) |i| {
             const at: [*]const u8 = @ptrCast(dv.off(p.buf(r, sl, 0, k), i * kvp.PAGE));
             if (!std.mem.allEqual(u8, at[0..kvp.PAGE], @intCast((r * 64 + k * 16 + i + 1) & 0xff))) return false;
         };
@@ -223,4 +228,48 @@ test "a pending resume counts no pages of a slot below its need: a spill's pages
     try expect(f.check(0));
     try expect(f.conserved());
     try expect(p.host[2][0] != null); // slot 2's copy still held
+}
+
+test "a spill copies the pages under its stream's need, not the pages mapped ahead: its host bytes are what admission priced" {
+    var f: Fake = undefined;
+    try f.init(2, 22);
+    defer f.deinit();
+    const p = &f.pool;
+    try p.ensure(0, 4096); // a stream at 4,096 rows: one page a buffer
+    try p.startMapper();
+    _ = @atomicRmw(usize, &p.target[0], .Max, CTX, .seq_cst); // the mapper maps it ahead to the whole range (or a longer stream left them)
+    try waitCovered(p, 0, CTX);
+    f.write(0);
+    p.spillRequest(0);
+    _ = try waitState(p, 0, &.{.out});
+    try expect(p.spill_pages[0] == kvp.streamPages(1, 4096)); // 4 pages, not 11
+    try expect(p.hostHeld() == kvp.streamPages(1, 4096) * kvp.PAGE * R);
+    p.resumeRequest(0);
+    _ = try waitState(p, 0, &.{ .in_done, .lost });
+    try expect(p.state(0) == .in_done);
+    p.resumed(0);
+    try expect(p.hostHeld() == 0 and p.covered(0) >= 4096);
+    p.stopMapper();
+    try expect(f.checkUnder(0, 4096));
+    try expect(f.conserved());
+}
+
+test "a spill past the host budget is refused before any page leaves: the stream stays on the cards" {
+    var f: Fake = undefined;
+    try f.init(2, 22);
+    defer f.deinit();
+    const p = &f.pool;
+    try p.ensure(0, 4096);
+    f.write(0);
+    p.host_cap = 3 * kvp.PAGE * R; // room for 3 pages a card; the stream needs 4
+    try p.startMapper();
+    std.testing.log_level = .err;
+    p.spillRequest(0);
+    _ = try waitState(p, 0, &.{ .failed, .out, .lost });
+    try expect(p.state(0) == .failed);
+    try expect(p.hostHeld() == 0 and p.host[0][0] == null and p.covered(0) >= 4096);
+    p.acknowledge(0);
+    p.stopMapper();
+    try expect(f.check(0));
+    try expect(f.conserved());
 }

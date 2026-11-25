@@ -302,7 +302,16 @@ pub const Lanes = struct {
     /// VRAM -> pinned host, if the host budget takes it. False: the caller frees the state.
     fn hostOffer(b: *Lanes, k: *Kept) bool {
         if (b.closing or !b.ledger.enabled()) return false;
-        switch (b.ledger.demote(k.id)) {
+        const outcome = b.ledger.demote(k.id);
+        // the older host states it dropped for room: their pinned buffers go back before this one's are made
+        for (b.ledger.takeDropped()) |gone| {
+            const at = &b.host_kept[gone % xq.snap_host.MAX_ENTRIES];
+            if (at.*) |old| if (old.id == gone) {
+                b.keepFree(old);
+                at.* = null;
+            };
+        }
+        switch (outcome) {
             .demoted, .demoted_after_dropping => {},
             else => {
                 b.ledger.remove(k.id);
@@ -313,7 +322,12 @@ pub const Lanes = struct {
             b.ledger.remove(k.id); // the copies failed: the bytes are still the device's, free them
             return false;
         };
-        b.host_kept[k.id % xq.snap_host.MAX_ENTRIES] = k;
+        const at = &b.host_kept[k.id % xq.snap_host.MAX_ENTRIES];
+        if (at.*) |old| { // an older host state on the same entry (ids 64 apart): out of the tier, not leaked
+            b.ledger.remove(old.id);
+            b.keepFree(old);
+        }
+        at.* = k;
         return true;
     }
 
@@ -347,6 +361,7 @@ pub const Lanes = struct {
             };
             b.restoreKept(slot, k) catch {
                 b.ledger.remove(e.id);
+                b.host_kept[e.id % xq.snap_host.MAX_ENTRIES] = null; // freed here: no entry may point at it
                 b.keepFree(k);
                 return null;
             };

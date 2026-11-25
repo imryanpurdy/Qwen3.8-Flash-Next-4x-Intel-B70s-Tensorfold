@@ -89,6 +89,10 @@ pub const Pool = struct {
     held: [MAXS][MAXL][KINDS]usize = @splat(@splat(@splat(0))), // pages each buffer had when it spilled
     spill_pages: [MAXS]usize = @splat(0), // their total a card
     resume_need: [MAXS]usize = @splat(0), // the hard need it resumes with
+    // pinned host the spills may hold over the four cards (the server's spill budget; a spill past it is refused
+    // before any page leaves), and what they hold now (the mapper's; atomics)
+    host_cap: usize = std.math.maxInt(usize),
+    host_held: usize = 0,
     spills: u64 = 0,
     spill_ns: u64 = 0,
     resumes: u64 = 0,
@@ -101,6 +105,7 @@ pub const Pool = struct {
     map_ns: u64 = 0,
     delay_ns: u64 = 0, // TF_FLASH_SPILL_DELAY_MS (tests only): a held working state, so cancels land inside it
     resume_old: bool = false, // TF_FLASH_RESUME_OLD=1: a resume takes pages as it maps them, a shortfall loses it
+    spill_all: bool = false, // TF_FLASH_SPILL_ALL=1: a spill copies every mapped page, not only its stream's need
     gpa: std.mem.Allocator,
 
     pub fn init(gpa: std.mem.Allocator, devs: [R]*dv.Dev, ctx: usize, nslots: usize, nlayers: usize) !Pool {
@@ -223,6 +228,10 @@ pub const Pool = struct {
         if (std.c.getenv("TF_FLASH_RESUME_OLD")) |v| if (std.mem.eql(u8, std.mem.span(v), "1")) {
             p.resume_old = true;
             std.log.warn("kv pool: TF_FLASH_RESUME_OLD=1: a resume that finds the pool short loses its stream (the old path)", .{});
+        };
+        if (std.c.getenv("TF_FLASH_SPILL_ALL")) |v| if (std.mem.eql(u8, std.mem.span(v), "1")) {
+            p.spill_all = true;
+            std.log.warn("kv pool: TF_FLASH_SPILL_ALL=1: a spill copies every page its slot maps (the old size)", .{});
         };
         for (0..R) |r| p.lists[r] = try p.devs[r].g.immediate(1, 0); // the copy engine: fills beside the rounds
         p.thread = try std.Thread.spawn(.{}, run, .{p});
@@ -417,8 +426,14 @@ pub const Pool = struct {
     fn freeHost(p: *Pool, sl: usize) void {
         for (0..R) |r| if (p.host[sl][r]) |h| {
             _ = p.devs[r].g.api.zeMemFree(p.devs[r].g.context, h);
+            _ = @atomicRmw(usize, &p.host_held, .Sub, p.spill_pages[sl] * PAGE, .seq_cst);
         };
         p.host[sl] = @splat(null);
+    }
+
+    /// Pinned host bytes the spills hold now, over the four cards.
+    pub fn hostHeld(p: *const Pool) usize {
+        return @atomicLoad(usize, &p.host_held, .seq_cst);
     }
 
     /// spillOutPages, with its failures turned into states: refused (failed) while every page is still in place,
@@ -431,6 +446,9 @@ pub const Pool = struct {
                 std.log.err("kv pool: slot {d}'s spill broke while unmapping ({s}): the stream is lost", .{ sl, @errorName(e) });
                 @atomicStore(usize, &p.extent[sl], p.listExtent(sl), .seq_cst);
                 @atomicStore(Spill, &p.spill[sl], .lost, .seq_cst);
+            } else if (e == error.HostBudgetFull) {
+                std.log.warn("kv pool: slot {d}'s spill refused: the host spill budget is full ({d} of {d} MiB held): it stays on the cards", .{ sl, p.hostHeld() >> 20, @atomicLoad(usize, &p.host_cap, .seq_cst) >> 20 });
+                @atomicStore(Spill, &p.spill[sl], .failed, .seq_cst);
             } else {
                 std.log.err("kv pool: slot {d}'s spill refused ({s}): it stays on the cards", .{ sl, @errorName(e) });
                 @atomicStore(Spill, &p.spill[sl], .failed, .seq_cst);
@@ -441,13 +459,20 @@ pub const Pool = struct {
     fn spillOutPages(p: *Pool, sl: usize, unmapping: *bool) !void {
         const t0 = nowNs();
         var n: usize = 0;
+        // the pages under its hard need (every row a forward touched; pages above it are what steal takes from a
+        // running stream, so none holds its state): the mapper's pages ahead and an earlier stream's surplus are
+        // freed, not copied
+        const keep = p.resume_need[sl];
         for (0..p.nlayers) |pl| for (0..KINDS) |k| {
-            p.held[sl][pl][k] = p.pages[sl][pl][k][0].items.len;
+            const len = p.pages[sl][pl][k][0].items.len;
+            p.held[sl][pl][k] = if (p.spill_all) len else @min(len, pagesOf(k, keep));
             n += p.held[sl][pl][k];
         };
+        if (@atomicLoad(usize, &p.host_held, .seq_cst) + n * PAGE * R > @atomicLoad(usize, &p.host_cap, .seq_cst)) return error.HostBudgetFull;
         p.spill_pages[sl] = n;
         if (n > 0) for (0..R) |r| {
             p.host[sl][r] = try p.hostAlloc(r, n * PAGE); // every card's buffer before any copy
+            _ = @atomicRmw(usize, &p.host_held, .Add, n * PAGE, .seq_cst);
         };
         if (n > 0) for (0..R) |r| {
             const d = p.devs[r];

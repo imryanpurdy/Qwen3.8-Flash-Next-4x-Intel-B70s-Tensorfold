@@ -60,6 +60,9 @@ fn poolChecks(b: *std.Build, target: std.Build.ResolvedTarget, test_step: *std.B
     const ze = b.createModule(.{ .root_source_file = b.path("zig/src/xpu/ze.zig"), .target = target, .optimize = .Debug, .link_libc = true });
     const flash = b.createModule(.{ .root_source_file = b.path("zig/src/xpu/qwen4exp_pool_test.zig"), .target = target, .optimize = .Debug, .link_libc = true, .imports = &.{.{ .name = "ze", .module = ze }} });
     step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = flash })).step);
+    // the prompt cache's host-tier ledger (its drops must name what the caller frees)
+    const tier = b.createModule(.{ .root_source_file = b.path("zig/src/xpu/snap_host.zig"), .target = target, .optimize = .Debug });
+    step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = tier })).step);
     test_step.dependOn(step);
 }
 

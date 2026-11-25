@@ -48,6 +48,10 @@ pub const Ledger = struct {
     len: usize = 0,
     tick: u64 = 0,
     stats: Stats = .{},
+    // host entries demote dropped for room, until the caller takes them: their pinned buffers are still the
+    // caller's to free (the ledger only forgets them)
+    dropped: [MAX_ENTRIES]u32 = undefined,
+    ndropped: usize = 0,
 
     pub fn init(host_budget: u64) Ledger {
         return .{ .host_budget = host_budget };
@@ -104,9 +108,20 @@ pub const Ledger = struct {
         l.stats.host_bytes -= e.bytes;
         l.stats.host_evictions += 1;
         l.stats.drops += 1;
+        if (l.ndropped < MAX_ENTRIES) {
+            l.dropped[l.ndropped] = e.id;
+            l.ndropped += 1;
+        }
         const last = l.len - 1;
         l.entries[i] = l.entries[last];
         l.len = last;
+    }
+
+    /// The ids demote dropped since the last call: the caller frees their host buffers now.
+    pub fn takeDropped(l: *Ledger) []const u32 {
+        const n = l.ndropped;
+        l.ndropped = 0;
+        return l.dropped[0..n];
     }
 
     /// VRAM -> host: the ledger's side of the demotion, decided before any copy is made. The caller then copies
@@ -204,6 +219,25 @@ test "host tier: budget refusal, LRU drops and byte accounting" {
     try std.testing.expectEqual(@as(u64, 1), l.stats.host_evictions);
     try std.testing.expect(l.find(1) == null); // dropped from the ledger
     try std.testing.expect(l.findHost(0xbb) != null);
+}
+
+test "host tier: a drop names the state, so its pinned buffers are freed and the tier's bytes stay under the budget" {
+    // Nov 25 soak: dropped host entries kept their pinned buffers (nothing freed them) until host RAM ran out
+    var l = Ledger.init(1000);
+    var held: u64 = 0; // what the caller's buffers hold
+    for (1..9) |id| {
+        try l.add(@intCast(id), id, 100, 300);
+        const o = l.demote(@intCast(id));
+        try std.testing.expect(o == .demoted or o == .demoted_after_dropping);
+        held += 300;
+        for (l.takeDropped()) |gone| {
+            try std.testing.expect(l.find(gone) == null);
+            held -= 300;
+        }
+        try std.testing.expect(held <= 1000);
+        try std.testing.expectEqual(l.stats.host_bytes, held);
+    }
+    try std.testing.expectEqual(@as(usize, 0), l.takeDropped().len);
 }
 
 test "host tier: a state larger than the budget is refused, not demoted" {
