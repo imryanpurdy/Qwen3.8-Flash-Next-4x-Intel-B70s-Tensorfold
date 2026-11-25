@@ -619,6 +619,15 @@ fn q4Imports(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         .{ .name = "fn_expert8q8", .defs = " -DPASSROWS=8 -DKXQ=8" },
         // the decode experts in 128-register mode (twice the threads an EU; Q4_KX_Q=g128; same bits)
         .{ .name = "fn_expert8g128", .defs = " -DPASSROWS=8 -DGRF128" },
+        // fn_expert_kxv_gu / _dn (Q4_KXV): fn_expert_kx1's sums at fewer instructions; B by ALU or the byte table
+        .{ .name = "fn_expert_kxv", .defs = " -DPASSROWS=8 -DKXV" },
+        .{ .name = "fn_expert_kxv_pf2", .defs = " -DPASSROWS=8 -DKXV -DKXV_PF=2" },
+        .{ .name = "fn_expert_kxv_b1", .defs = " -DPASSROWS=8 -DKXV -DKXV_B=1" },
+        .{ .name = "fn_expert_kxv_b1r4", .defs = " -DPASSROWS=8 -DKXV -DKXV_B=1 -DKXV_BREP=4" },
+        .{ .name = "fn_expert_kxv_b1r16", .defs = " -DPASSROWS=8 -DKXV -DKXV_B=1 -DKXV_BREP=16" },
+        .{ .name = "fn_expert_kxv_b1pf2", .defs = " -DPASSROWS=8 -DKXV -DKXV_B=1 -DKXV_PF=2" },
+        .{ .name = "fn_expert_kxv_b1db", .defs = " -DPASSROWS=8 -DKXV -DKXV_B=1 -DKXV_DB" },
+        .{ .name = "fn_expert_kxv_b2r16", .defs = " -DPASSROWS=8 -DKXV -DKXV_B=2 -DKXV_BREP=16" },
     };
     for (pvs) |pv| {
         const c = b.addSystemCommand(&.{ ocloc, "compile", "-file" });
@@ -647,5 +656,13 @@ fn q4Imports(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         \\pub const expert_gx64 align(8) = @embedFile("fn_expert_gx64.bin").*;
         \\pub const expert8q8 align(8) = @embedFile("fn_expert8q8.bin").*;
         \\pub const expert8g128 align(8) = @embedFile("fn_expert8g128.bin").*;
+        \\pub const expert_kxv align(8) = @embedFile("fn_expert_kxv.bin").*;
+        \\pub const expert_kxv_pf2 align(8) = @embedFile("fn_expert_kxv_pf2.bin").*;
+        \\pub const expert_kxv_b1 align(8) = @embedFile("fn_expert_kxv_b1.bin").*;
+        \\pub const expert_kxv_b1r4 align(8) = @embedFile("fn_expert_kxv_b1r4.bin").*;
+        \\pub const expert_kxv_b1r16 align(8) = @embedFile("fn_expert_kxv_b1r16.bin").*;
+        \\pub const expert_kxv_b1pf2 align(8) = @embedFile("fn_expert_kxv_b1pf2.bin").*;
+        \\pub const expert_kxv_b1db align(8) = @embedFile("fn_expert_kxv_b1db.bin").*;
+        \\pub const expert_kxv_b2r16 align(8) = @embedFile("fn_expert_kxv_b2r16.bin").*;
     ), .target = target }));
 }

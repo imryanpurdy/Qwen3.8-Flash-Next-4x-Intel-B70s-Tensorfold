@@ -966,3 +966,222 @@ kernel void exp_gather(__global const ushort *x, __global const uint *members, _
   }
 }
 #endif
+
+#ifdef KXV
+// fn_expert_kxv_gu / fn_expert_kxv_dn: fn_expert_kx1's sums at a fraction of its instructions (decode rows, 2..64 a
+// step). Each output is the same arithmetic in the same order as fn_expert_kx1 (KS_ = 1): per k16 a DPAS m8n16k16
+// partial from zero, acc = fma(part, scale, acc) in fp32, k ascending, x the block's weight_scale_2 at the end; the
+// DPAS A rows past an item's count are zero or a copy of its last row and never written (a DPAS output row depends on
+// its own A row only). Same arguments as fn_expert_kx1; gu and dn are the same body under two names (the kernel
+// profile then splits gate|up from down).
+// Why: fn_expert_kx1's loop is ~1,840 instructions for 8 DPAS (~230 a k16 for 136 B of weights): issue-bound, not
+// DRAM-bound (~320 GB/s of ~590). ~1/3 of it is the A operand (8 rows x a 2-byte gather a k16, each behind its own
+// jmpi into one register: the gathers serialize), ~2/3 the fp4 decode (each half2 fma split into two hf muls and
+// four repacking movs) and the 8-row fold. Here:
+//  - A by one sub-group block read a row and KXQ tiles (lane j, element i = row[g0 * 32 + 16 i + j] = step i's A
+//    slot), issued with the weights; rows tiered 1 / 2 / 4 / 8 (uniform branch a pass): the fold and the A moves
+//    for those rows only;
+//  - the e4m3 scale table in SLM (32-bit addresses, no 64-bit address math a gather);
+//  - KXV_B: the B operand from a 256-entry byte -> half2 table in SLM (1) or half the bytes from it (2); the table
+//    is fp4pair() of every byte, filled at the start: the same B bits as dec16 by construction;
+//  - no SLM partials / barriers at the end (KS_ = 1 had nothing to add);
+//  - work units item-major (gate and up of an item adjacent, every live unit before every dead one) and looped
+//    over the grid: the host can launch fewer work-groups than units (Q4_KXV_G), and a work-group stops at the
+//    first dead item (the plan writes live items first, the rest with count 0);
+//  - KXV_DB: the next KXQ tiles' weights and activations issued before this group's math (two register sets);
+//  - KXV_PF: a cache prefetch of the weights KXV_PF groups ahead.
+#ifndef KXV_B
+#define KXV_B 0
+#endif
+#ifndef KXV_PF
+#define KXV_PF 0
+#endif
+#define KXV_NS (2 * KXQ) // k16 steps a KXQ group
+#if KXQ == 4
+#define KXV_XREAD(p) intel_sub_group_block_read_us8(p)
+#define KXV_XT ushort8
+#elif KXQ == 2
+#define KXV_XREAD(p) intel_sub_group_block_read_us4(p)
+#define KXV_XT ushort4
+#else
+#error "KXV: KXQ 2 or 4"
+#endif
+
+// KXV_BREP: the byte table held BREP times, entry (byte, lane % BREP) at byte * BREP + lane % BREP, so the 16 lanes
+// of a gather fall in BREP different banks (16: none share one) at 1 KB x BREP of SLM a work-group.
+#ifndef KXV_BREP
+#define KXV_BREP 1
+#endif
+#define KXV_BT(v, sh) bt[((((v) >> (sh)) & 255u) * KXV_BREP) | lb]
+// The 16 codes of a k16 half (two words of 8 codes) as the DPAS B operand, the same bits as dec16(w0, w1).
+inline int8 kxv_dec16(uint w0, uint w1, __local const uint *bt, uint lb) {
+#if KXV_B == 1
+  return (int8)((int)KXV_BT(w0, 0), (int)KXV_BT(w0, 8), (int)KXV_BT(w0, 16), (int)KXV_BT(w0, 24),
+                (int)KXV_BT(w1, 0), (int)KXV_BT(w1, 8), (int)KXV_BT(w1, 16), (int)KXV_BT(w1, 24));
+#elif KXV_B == 2
+  return (int8)((int)fp4pair(w0), (int)fp4pair(w0 >> 8), (int)fp4pair(w0 >> 16), (int)fp4pair(w0 >> 24),
+                (int)KXV_BT(w1, 0), (int)KXV_BT(w1, 8), (int)KXV_BT(w1, 16), (int)KXV_BT(w1, 24));
+#else
+  return dec16(w0, w1);
+#endif
+}
+
+// One KXQ group's loads: weights (16 B a lane of each 272-B tile + its nibble byte) and NRT_ activation rows.
+#define KXV_LOAD(NRT_, WV, NB, XA, g0_)                                                                     \
+  {                                                                                                         \
+    _Pragma("unroll") for (uint q = 0; q < KXQ; q++) {                                                      \
+      const __global uchar *tp = wp + (ulong)((g0_) + q) * 272u;                                            \
+      WV[q] = vload4(0, (__global const uint *)(tp + lane * 16u));                                          \
+      NB[q] = intel_sub_group_block_read_uc((__global uchar *)(tp + 256u));                                 \
+    }                                                                                                       \
+    _Pragma("unroll") for (uint r = 0; r < (NRT_); r++) XA[r] = KXV_XREAD(xr[r] + (g0_) * 32u);             \
+  }
+
+// One KXQ group's math: per k32 tile its two scales, per k16 half the decode, the rows' A slots, one DPAS from zero
+// and the fold of the tier's rows (today's acc = fma(p, scale, acc) element by element).
+#define KXV_MATH(NRT_, WV, NB, XA, g0_)                                                                     \
+  {                                                                                                         \
+    _Pragma("unroll") for (uint q = 0; q < KXQ; q++) {                                                      \
+      const uint g = (g0_) + q;                                                                             \
+      float s0, s1;                                                                                         \
+      if (anyabs && base == ABS_BASE) {                                                                     \
+        s0 = lut_s[abs_bytes[(ulong)ord * cols + 2u * g]];                                                  \
+        s1 = lut_s[abs_bytes[(ulong)ord * cols + 2u * g + 1u]];                                             \
+      } else {                                                                                              \
+        s0 = lut_s[base + (NB[q] & 15u)];                                                                   \
+        s1 = lut_s[base + (NB[q] >> 4)];                                                                    \
+      }                                                                                                     \
+      _Pragma("unroll") for (uint t = 0; t < 2; t++) {                                                      \
+        const int8 b = t ? kxv_dec16(WV[q].z, WV[q].w, bt_s, lb) : kxv_dec16(WV[q].x, WV[q].y, bt_s, lb);           \
+        _Pragma("unroll") for (uint r = 0; r < (NRT_); r++) a[2 * q + t][r] = (short)XA[r][2 * q + t];      \
+        const float8 p = intel_sub_group_f16_f16_matrix_mad_k16(a[2 * q + t], b, (float8)(0.0f));          \
+        const float sv = t ? s1 : s0;                                                                       \
+        _Pragma("unroll") for (uint r = 0; r < (NRT_); r++) acc[r] = fma(p[r], sv, acc[r]);                \
+      }                                                                                                     \
+    }                                                                                                       \
+  }
+
+#if KXV_PF > 0
+// the weights of the KXQ tiles PF groups ahead into the cache: 3 sub-group block prefetches of 512 B from the 64-B
+// line at or below the group's first byte (KXQ x 272 B + up to 63 B of lead-in <= 1,536 B). 1-D: the expert store's
+// matrices are packed back to back (qwen4exp_pack.zig), so a block's base is not 64-B aligned as 2D prefetch needs.
+// Never the last group: its window could run up to ~450 B past the sub-group's tiles (the head's matrices are
+// their own allocations); for g0 <= groups - 2 KXQ the window ends >= 640 B inside them.
+#define KXV_PREF(g0_)                                                                                       \
+  if ((g0_) + KXQ < groups) {                                                                               \
+    const __global uint *pp = (const __global uint *)((ulong)(wp + (ulong)(g0_) * 272u) & ~(ulong)63);      \
+    intel_sub_group_block_prefetch_ui8(pp);                                                                 \
+    intel_sub_group_block_prefetch_ui8(pp + 128);                                                           \
+    if (KXQ * 272 + 63 > 1024) intel_sub_group_block_prefetch_ui8(pp + 256);                                \
+  }
+#else
+#define KXV_PREF(g0_)
+#endif
+
+// One pass of up to 8 rows (r0 .. r0 + nr - 1) of the unit at tier NRT_ (nr <= NRT_).
+#define KXV_PASS(NRT_)                                                                                      \
+  {                                                                                                         \
+    __global const ushort *xr[NRT_];                                                                        \
+    _Pragma("unroll") for (uint r = 0; r < (NRT_); r++)                                                     \
+      xr[r] = x + (ulong)members[first + r0 + min(r, nr - 1u)] * x_stride;                                 \
+    float8 acc = (float8)(0.0f);                                                                            \
+    short8 a[KXV_NS];                                                                                       \
+    _Pragma("unroll") for (uint s = 0; s < KXV_NS; s++) a[s] = (short8)(0);                                 \
+    _Pragma("unroll") for (uint pf = 0; pf < KXV_PF; pf++) KXV_PREF(pf * KXQ);                              \
+    KXV_BODY_T##NRT_(NRT_)                                                                                  \
+    _Pragma("unroll") for (uint r = 0; r < (NRT_); r++)                                                     \
+      if (r < nr) out[(ulong)(ob + r0 + r) * n + cb * 16u + lane] = acc[r] * gs;                            \
+  }
+
+#define KXV_BODY_SB(NRT_)                                                                                   \
+  for (uint g0 = 0; g0 < groups; g0 += KXQ) {                                                               \
+    uint4 wv[KXQ];                                                                                          \
+    uchar nb[KXQ];                                                                                          \
+    KXV_XT xa[NRT_];                                                                                        \
+    KXV_LOAD(NRT_, wv, nb, xa, g0)                                                                          \
+    KXV_PREF(g0 + KXV_PF * KXQ);                                                                            \
+    KXV_MATH(NRT_, wv, nb, xa, g0)                                                                          \
+  }
+#define KXV_BODY_DB(NRT_)                                                                                   \
+  uint4 wva[KXQ], wvb[KXQ];                                                                                 \
+  uchar nba[KXQ], nbb[KXQ];                                                                                 \
+  KXV_XT xaa[NRT_], xab[NRT_];                                                                              \
+  KXV_LOAD(NRT_, wva, nba, xaa, 0u)                                                                         \
+  for (uint g0 = 0; g0 < groups; g0 += 2u * KXQ) {                                                          \
+    const bool two = g0 + KXQ < groups;                                                                     \
+    if (two) KXV_LOAD(NRT_, wvb, nbb, xab, g0 + KXQ)                                                        \
+    KXV_PREF(g0 + KXV_PF * KXQ);                                                                            \
+    KXV_MATH(NRT_, wva, nba, xaa, g0)                                                                       \
+    if (two) {                                                                                              \
+      if (g0 + 2u * KXQ < groups) KXV_LOAD(NRT_, wva, nba, xaa, g0 + 2u * KXQ)                              \
+      KXV_PREF(g0 + (KXV_PF + 1u) * KXQ);                                                                   \
+      KXV_MATH(NRT_, wvb, nbb, xab, g0 + KXQ)                                                               \
+    }                                                                                                       \
+  }
+// KXV_DB: the double-buffered body for the 1- and 2-row tiers (4 / 8 rows spill with two register sets)
+#ifdef KXV_DB
+#define KXV_BODY_T1 KXV_BODY_DB
+#define KXV_BODY_T2 KXV_BODY_DB
+#else
+#define KXV_BODY_T1 KXV_BODY_SB
+#define KXV_BODY_T2 KXV_BODY_SB
+#endif
+#define KXV_BODY_T4 KXV_BODY_SB
+#define KXV_BODY_T8 KXV_BODY_SB
+
+// Units u = (item, matrix, 8-block group), item-major; a work-group runs units gid, gid + groups, ... and stops at
+// the first dead item (count 0). groups % KXQ must be 0 (gate/up 80, down 20).
+#define FN_EXPERT_KXV(NAME)                                                                                 \
+__attribute__((intel_reqd_sub_group_size(SG))) __attribute__((reqd_work_group_size(WGL, 1, 1)))           \
+kernel void NAME(__global const ushort *x, uint x_stride, __global const uint *members,                     \
+                 __global const uint *items, __global const uint *out_base,                                 \
+                 __global const uchar *w0, __global const uchar *bases0, __global const ushort *abs_rows0,   \
+                 __global const uchar *abs_bytes0, __global const float *gsc0, __global float *out0,         \
+                 __global const uchar *w1, __global const uchar *bases1, __global const ushort *abs_rows1,   \
+                 __global const uchar *abs_bytes1, __global const float *gsc1, __global float *out1,         \
+                 __global const float *lut, uint n, uint k, uint groups, uint wgs, uint mats, uint item_count) { \
+  __local float lut_s[256];                                                                                 \
+  __local uint bt_s[(KXV_B != 0) ? 256 * KXV_BREP : 1];                                                     \
+  const uint lane = get_sub_group_local_id(), sg = get_sub_group_id(), tid = get_local_id(0);              \
+  const uint lb = lane % KXV_BREP;                                                                          \
+  const uint per_item = mats * wgs, units = item_count * per_item;                                         \
+  const uint u0 = get_group_id(0);                                                                          \
+  /* a work-group whose first unit is dead has nothing to do (the same for all its sub-groups) */            \
+  if (u0 >= units || items[3u * (u0 / per_item) + 2u] == 0u) return;                                        \
+  for (uint i = tid; i < 256u; i += WGL) lut_s[i] = lut[i];                                                 \
+  if (KXV_B != 0)                                                                                           \
+    for (uint i = tid; i < 256u; i += WGL) {                                                                \
+      const uint v = fp4pair(i);                                                                            \
+      _Pragma("unroll") for (uint c = 0; c < KXV_BREP; c++) bt_s[i * KXV_BREP + c] = v;                     \
+    }                                                                                                       \
+  barrier(CLK_LOCAL_MEM_FENCE);                                                                             \
+  const uint nblk = n / 16u, cols = k / 16u;                                                                \
+  for (uint u = u0; u < units; u += get_num_groups(0)) {                                                    \
+    const uint it = u / per_item, rem = u % per_item;                                                       \
+    const uint cnt = items[3u * it + 2u];                                                                   \
+    if (cnt == 0u) break;                                                                                   \
+    const uint mat = rem / wgs, cb = (rem % wgs) * SGW + sg;                                                \
+    if (cb >= nblk) continue;                                                                               \
+    __global const uchar *w = mat ? w1 : w0;                                                                \
+    __global const uchar *bases = mat ? bases1 : bases0;                                                    \
+    __global const ushort *abs_rows = mat ? abs_rows1 : abs_rows0;                                          \
+    __global const uchar *abs_bytes = mat ? abs_bytes1 : abs_bytes0;                                        \
+    __global float *out = mat ? out1 : out0;                                                                \
+    const uint e = items[3u * it], first = items[3u * it + 1u], ob = out_base[it];                         \
+    const float gs = (mat ? gsc1 : gsc0)[(ulong)e * nblk + cb];                                             \
+    __global const uchar *wp = w + ((ulong)e * nblk + cb) * (ulong)groups * 272u;                           \
+    const uchar base = intel_sub_group_block_read_uc((__global uchar *)(bases + (ulong)e * n + cb * 16u));  \
+    const bool anyabs = sub_group_any(base == ABS_BASE);                                                    \
+    const uint ord = (base == ABS_BASE) ? abs_rows[(ulong)e * n + cb * 16u + lane] : 0u;                   \
+    for (uint r0 = 0; r0 < cnt; r0 += 8u) {                                                                 \
+      const uint nr = min(8u, cnt - r0);                                                                    \
+      if (nr == 1u) KXV_PASS(1)                                                                             \
+      else if (nr <= 2u) KXV_PASS(2)                                                                        \
+      else if (nr <= 4u) KXV_PASS(4)                                                                        \
+      else KXV_PASS(8)                                                                                      \
+    }                                                                                                       \
+  }                                                                                                         \
+}
+FN_EXPERT_KXV(fn_expert_kxv_gu)
+FN_EXPERT_KXV(fn_expert_kxv_dn)
+#endif

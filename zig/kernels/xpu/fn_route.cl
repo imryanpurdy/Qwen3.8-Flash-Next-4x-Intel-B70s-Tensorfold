@@ -170,6 +170,61 @@ kernel void fn_route_topk(__global const float *L, uint nl, uint ne, uint topk, 
   }
 }
 
+// fn_route_topk_sg (Q4_TOPK_SG=1): fn_route_topk with a sub-group a row (8 rows a work-group, no SLM, no barriers):
+// lane l holds experts l + 16 j (j < 32) as ordk() values and its best (value, j); an iteration is one sub-group max
+// of the lanes' best keys, and only the winner's lane drops its pick and rescans. The keys are fn_route_topk's (a
+// total order: larger value, then lower id; within a lane ids rise with j, so the strict > scan keeps the lowest),
+// so the same picks in the same order; ex, total and the weights the same expressions in the same order: the same
+// bits. `rows` bounds the last work-group.
+#define TKS 32
+__attribute__((intel_reqd_sub_group_size(SGL))) __attribute__((reqd_work_group_size(128, 1, 1)))
+kernel void fn_route_topk_sg(__global const float *L, uint nl, uint ne, uint topk, uint slots,
+                             __global ushort *pick, __global float *wts, uint shared, uint rows) {
+  const uint r = get_group_id(0) * 8u + get_sub_group_id();
+  if (r >= rows) return;
+  const uint lane = get_sub_group_local_id();
+  __global const float *row = L + (ulong)r * nl;
+  uint o[TKS];
+#pragma unroll
+  for (uint j = 0; j < TKS; j++) {
+    const uint i = lane + j * 16u;
+    o[j] = ordk((i < ne) ? row[i] : -INFINITY);
+  }
+  uint bo = o[0], bj = 0;
+#pragma unroll
+  for (uint j = 1; j < TKS; j++) if (o[j] > bo) { bo = o[j]; bj = j; }
+  float top = 0.0f, total = 0.0f, mine = 0.0f;
+  uint pk = 0;
+  for (uint kk = 0; kk < topk; kk++) {
+    const ulong my = ((ulong)bo << 32) | (ulong)(0xffffffffu - (lane + bj * 16u));
+    const ulong bk = sub_group_reduce_max(my);
+    const float bv = unordk((uint)(bk >> 32));
+    const uint bi = 0xffffffffu - (uint)(bk & 0xffffffffu);
+    if (kk == 0) top = bv;
+    if (my == bk) {
+      // the winner's lane: its pick becomes -inf (fn_route_topk's v[j] = -INFINITY: the same key) and it rescans
+      const uint dj = bj;
+      bo = 0;
+#pragma unroll
+      for (uint j = 0; j < TKS; j++) {
+        if (j == dj) o[j] = ordk(-INFINITY);
+        if (j == 0 || o[j] > bo) { bo = o[j]; bj = j; }
+      }
+    }
+    const float ex = exp(bv - top);
+    total += ex;
+    if (lane == kk) { mine = ex; pk = bi; }
+  }
+  if (lane < topk) {
+    pick[(ulong)r * slots + lane] = (ushort)pk;
+    wts[(ulong)r * slots + lane] = mine / total;
+  }
+  if (shared && lane == topk) {
+    pick[(ulong)r * slots + topk] = (ushort)ne;
+    wts[(ulong)r * slots + topk] = 1.0f / (1.0f + exp(-row[ne]));
+  }
+}
+
 // fn_route_plan1: one decode row's fn_route_topk and this rank's moe_plan_rank in one kernel. The top-k is
 // fn_route_topk's code; the plan is moe_plan_rank's for one row: a pick's global slot is the count of the row's
 // picks with a smaller expert id (the counting sort's base), an owned item's index the count of owned picks with
@@ -535,6 +590,65 @@ kernel void moe_plan_rank(__global const ushort *pick, __global const float *wts
       if (cnt[e] != 0 && e >= e0 && e < e0 + nloc) n++;
     }
     nloc_items = n;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (uint p = tid; p < pairs; p += get_local_size(0)) {
+    const uint row = p / topk, kk = p % topk;
+    const uint e = (uint)pick[row * slots + kk];
+    const uint gs = base[e] + atomic_inc(&cur[e]);
+    members[gs] = row;
+    const bool mine = e >= e0 && e < e0 + nloc;
+    rs[p] = mine ? gs : 0xffffffffu;
+    rw[p] = mine ? wts[row * slots + kk] : 0.0f;
+  }
+  if (tid >= e0 && tid < e0 + nloc && cnt[tid] != 0) {
+    const uint at = nz[tid];
+    items[at * 3u] = tid - e0;
+    items[at * 3u + 1u] = base[tid];
+    items[at * 3u + 2u] = cnt[tid];
+    obd[at] = base[tid];
+  }
+  for (uint i = nloc_items + tid; i < maxitems; i += get_local_size(0)) {
+    items[i * 3u] = 0;
+    items[i * 3u + 1u] = 0;
+    items[i * 3u + 2u] = 0;
+    obd[i] = 0;
+  }
+}
+
+// moe_plan_rank_s (Q4_PLAN_SCAN=1): moe_plan_rank with its serial 512-expert prefix scan (thread 0 alone, 512
+// dependent SLM steps) as two work-group scans; every output the same integers (the same base, nz, items).
+__attribute__((intel_reqd_sub_group_size(SGL))) __attribute__((reqd_work_group_size(512, 1, 1)))
+kernel void moe_plan_rank_s(__global const ushort *pick, __global const float *wts, uint rows, uint topk,
+                          uint slots, uint e0, uint nloc, uint maxitems, __global uint *items,
+                          __global uint *members, __global uint *obd, __global uint *rs,
+                          __global float *rw) {
+  // Counts and slots by local atomics: a prompt chunk has rows * topk = 10,240 pairs, and the
+  // stable rank scan was O(pairs^2). The order of an expert's rows then varies run to run, but every
+  // row's result does not depend on it (each DPAS row and each k order is the row's own), and rs/rw
+  // follow each pair to wherever it landed.
+  __local uint cnt[MAXE];
+  __local uint base[MAXE];
+  __local uint nz[MAXE];
+  __local uint cur[MAXE];
+  __local uint nloc_items;
+  const uint tid = get_local_id(0);
+  const uint pairs = rows * topk;
+  cnt[tid] = 0;
+  cur[tid] = 0;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (uint p = tid; p < pairs; p += get_local_size(0)) atomic_inc(&cnt[(uint)pick[(p / topk) * slots + p % topk]]);
+  barrier(CLK_LOCAL_MEM_FENCE);
+  {
+    // the same exclusive prefix sums as moe_plan_rank's thread-0 loop, as work-group scans (one expert a
+    // work-item: the local size is MAXE); integer sums, so the same base / nz / nloc_items
+    const uint c = cnt[tid];
+    const uint f = (c != 0u && tid >= e0 && tid < e0 + nloc) ? 1u : 0u;
+    const uint b = work_group_scan_exclusive_add(c);
+    const uint z = work_group_scan_exclusive_add(f);
+    base[tid] = b;
+    nz[tid] = z;
+    if (tid == MAXE - 1u) nloc_items = z + f;
   }
   barrier(CLK_LOCAL_MEM_FENCE);
   for (uint p = tid; p < pairs; p += get_local_size(0)) {

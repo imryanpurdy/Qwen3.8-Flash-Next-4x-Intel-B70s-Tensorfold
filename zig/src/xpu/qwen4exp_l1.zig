@@ -60,6 +60,7 @@ pub var ctx_len: usize = 4096;
 /// Qsa.init allocates the indexer's key caches (false: the TP4 engine's pool holds them).
 /// Prompt chunks' indexer scores on the XMX (qsa_scores_x); a different summation order, gated on the CPU reference.
 pub var qsa_x: u8 = 0; // 1: qsa_scores_x, 2: qsa_scores_x2
+pub var plan_scan = false; // Q4_PLAN_SCAN=1: moe_plan_rank_s (the same plan, its prefix scan as work-group scans)
 pub var qsa_caches = true;
 /// Q4_KV_PEER=1 (the single-card control at long context): its K/V and indexer caches live on card 1, resident for
 /// card 0, read over peer access. The same kernels on the same bytes; only slower. Set by Gen.init.
@@ -3093,7 +3094,7 @@ pub const DevRound = struct {
             r.rs[k] = try d.alloc(plane * 4);
             r.rw[k] = try d.alloc(plane * 4);
             r.up[k] = try d.g.hostAlloc(256 << 10);
-            r.plan[k] = try d.kernel(m, "moe_plan_rank", 512);
+            r.plan[k] = try d.kernel(m, if (plan_scan) "moe_plan_rank_s" else "moe_plan_rank", 512);
             r.pick[k] = try d.alloc(maxrows * SLOTS * 2);
             r.wts[k] = try d.alloc(maxrows * SLOTS * 4);
             if (k == 0) {
@@ -3171,6 +3172,7 @@ fn round512e(tp: *TP512, dr: *const DevRound, layer: usize, l: *const Layer, mb:
             pk = dr.pick[rk];
             wt = dr.wts[rk];
         }
+        if (plan_scan) dv.ran("plan_scan");
         try d.launch(dr.plan[rk], .{ .x = 1 }, .{
             pk, wt, @as(u32, @intCast(rows)), @as(u32, TOPK), @as(u32, SLOTS), @as(u32, @intCast(rk * NLOC512)), @as(u32, NLOC512), maxitems,
             tp.items[rk], tp.members[rk], tp.obd[rk], dr.rs[rk], dr.rw[rk],
