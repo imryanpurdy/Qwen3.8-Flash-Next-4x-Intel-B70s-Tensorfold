@@ -70,6 +70,12 @@ static void launch(int r, ze_kernel_handle_t k, uint32_t groups, ze_event_handle
   CK(zeCommandListAppendLaunchKernel(lc[r], k, &g, e, 0, NULL));
 }
 static char *at(void *p, size_t off) { return (char *)p + off; }
+static void *hostbuf(size_t n) { // USM host memory for the copies to and from the host
+  ze_host_mem_alloc_desc_t hd = {.stype = ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC};
+  void *p;
+  CK(zeMemAllocHost(ctx, &hd, n, 64, &p));
+  return p;
+}
 static int peer(int r, int k, int rot) { return rot ? (r + 1 + k) % R : k + (k >= r); }
 
 typedef struct { const char *name; int kind; int senders; int nflow; int flow[4][2]; int nq; } Cfg;
@@ -161,7 +167,7 @@ static const char *verify(const Cfg *c) {
   if (c->kind >= ONE_U4 && c->kind <= ONE_CE) { s = c->flow[0][0]; d = c->flow[0][1]; q = 0; }
   else { s = __builtin_ctz(c->senders); d = peer(s, 0, c->kind == RS_ROT || c->kind == CE_RS_ROT); q = c->kind == AG_U4 ? s : d; }
   const size_t nb = c->kind == AG_U4 ? (size_t)nq * 2 : (size_t)nq * 4;
-  float *a = malloc(nb), *b = malloc((size_t)nq * 4);
+  float *a = hostbuf(nb), *b = hostbuf((size_t)nq * 4);
   const size_t qoff = c->kind == AG_U4 ? (size_t)q * nq * 2 : (size_t)q * nq * 4;
   CK(zeCommandListAppendMemoryCopy(lc[s], a, at(src[s], qoff), nb, NULL, 0, NULL));
   CK(zeCommandListHostSynchronize(lc[s], UINT64_MAX));
@@ -184,7 +190,8 @@ static const char *verify(const Cfg *c) {
     CK(zeCommandListHostSynchronize(lc[d], UINT64_MAX));
     if (memcmp(a, b, nb)) strcpy(msg, "BAD (bytes differ)");
   }
-  free(a); free(b);
+  CK(zeMemFree(ctx, a));
+  CK(zeMemFree(ctx, b));
   return msg;
 }
 static void run(const Cfg *c, int reps) {
@@ -245,7 +252,7 @@ int main(int argc, char **argv) {
   CK(zeContextCreate(drv, &cd, &ctx));
   plane = (size_t)4 * nq * 4;
   ze_device_mem_alloc_desc_t dd = {.stype = ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC};
-  float *pat = malloc(plane);
+  float *pat = hostbuf(plane);
   have_ce = getenv("PEX_NO_CE") == NULL; // PEX_NO_CE=1: no copy-engine lists or configs
   for (int r = 0; r < R; r++) {
     ze_device_properties_t p = {.stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES_1_2};
@@ -277,7 +284,7 @@ int main(int argc, char **argv) {
                  .rsf24 = kern(mh, "ar_rs_push3_f24", 256), .agu4 = kern(mh, "ag_push3_u4", 256), .fq = kern(mh, "ar_fence_q", 16),
                  .one_f32 = kern(mp, "one_f32", 256), .one_u4 = kern(mp, "one_u4", 256), .fence1 = kern(mp, "fence1", 16)};
   }
-  free(pat);
+  CK(zeMemFree(ctx, pat));
   for (int r = 0; r < R; r++) for (int q = 0; q < R; q++) if (q != r) for (int s = 0; s < R; s++) CK(zeContextMakeMemoryResident(ctx, dv[r], slot[q][s], plane));
   ze_event_pool_desc_t pd = {.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC, .flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE | ZE_EVENT_POOL_FLAG_KERNEL_TIMESTAMP, .count = R * NOPS};
   CK(zeEventPoolCreate(ctx, &pd, R, dv, &pool));
