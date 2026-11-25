@@ -32,7 +32,7 @@ int main(int argc, char **argv) {
   char *raw = malloc(n + 1);
   if (fread(raw, 1, n, f) != (size_t)n) return 2;
   raw[n] = 0; fclose(f);
-  const char *cut = "#undef ATTN_DECODE_P\n", *hw = "intel_convert_bfloat16_as_ushort(f);";
+  const char *cut = "#undef ATTN_DECODE_P\n#endif // Q27_QPG <= 2\n", *hw = "intel_convert_bfloat16_as_ushort(f);";
   char *end = strstr(raw, cut), *conv = strstr(raw, hw);
   if (!end || !conv) { fprintf(stderr, "decode.cl: markers not found\n"); return 2; }
   end[strlen(cut)] = 0;

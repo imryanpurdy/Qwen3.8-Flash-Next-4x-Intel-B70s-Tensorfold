@@ -213,7 +213,8 @@ KERNEL(16) void attn_decode(global const ushort *Q, global const ushort *KC, glo
 //     and is never used; the last < D keys run guarded.
 // p<D>: Q27_QPG heads a sub-group (attn_decode's grid), D <= 3 (4 slots spill 4 KB at 256 registers); p<D>h: one head a
 // sub-group (grid y Q27_AKV x Q27_GQA; a head's sums are its own, so the bits do not move), D <= 4. int8 caches
-// (cap > 0) take attn_decode's loop.
+// (cap > 0) take attn_decode's loop. Built where Q27_QPG <= 2 (the TP4 images: at QPG 6 even attn_decode spills).
+#if Q27_QPG <= 2
 #define AP_LOAD(KR, K0, K1, V0, V1)                                                                       \
   do {                                                                                                    \
     const long r_ = ((long)(KR) * Q27_AKV + hk) * 256;                                                    \
@@ -338,6 +339,7 @@ ATTN_DECODE_P(attn_decode_p2h, 2, 1)
 ATTN_DECODE_P(attn_decode_p3h, 3, 1)
 ATTN_DECODE_P(attn_decode_p4h, 4, 1)
 #undef ATTN_DECODE_P
+#endif // Q27_QPG <= 2
 
 // Merge of the slices, in order: O bf16 [T, Q27_AQ, 256]. One subgroup per (head, row).
 KERNEL(16) void attn_merge(global const float *PM, global const float *PL, global const float *PO, global ushort *O,
