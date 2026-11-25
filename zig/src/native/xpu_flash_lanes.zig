@@ -11,6 +11,8 @@ const Drafter = xq.drafter.Drafter;
 const Allocator = std.mem.Allocator;
 
 const ring = 64;
+/// The wider rounds measure() times past 16 rows when TF_FLASH_BATCH_ROWS allows them (MTP head only).
+const WIDE_COSTS = [_]usize{ 24, 32, 48, 64 };
 const TAP_ROW = 5 * xq.D * 2; // bf16 [5 D]
 
 /// The prompt as the host tier's keys name it: the stream's cache key (each image's rows by its image), else its
@@ -24,12 +26,26 @@ fn keyOf(s: *const lanes.Stream) []const u32 {
 /// by the exact prefix (never another prompt's rows).
 pub const Kept = struct { snap: xq.Runner.Snap, ctx: ?*anyopaque = null, range: [2]u32 = .{ 0, 0 }, id: u32 = 0, key: u64 = 0 };
 
-/// The shared round width from which the head drafts nothing (TF_FLASH_PLAIN_STREAMS, 0: never; default MAX_SLOTS:
-/// drafts at every stream count). Was 3 (Nov 23, when rows cost near-linearly); Nov 25 a 16-row verify is 38.5 ms
-/// against 20 ms for 4, and drafting raised 4 / 8 streams 176 -> 204 / 238 -> 279 tok/s (replies identical to solo).
+/// The shared round width from which the head drafts nothing (TF_FLASH_PLAIN_STREAMS, 0: never; default 16: drafts
+/// at every stream count up to 16 streams' rows). Was 3 (Nov 23, when rows cost near-linearly); Nov 25 a 16-row verify
+/// is 38.5 ms against 20 ms for 4, and drafting raised 4 / 8 streams 176 -> 204 / 238 -> 279 tok/s (replies identical
+/// to solo). A number, not MAX_SLOTS: a wider engine (more streams, MAX_ROWS rows) leaves the default round as it was.
+const PLAIN_DEFAULT: u32 = 16;
 fn plainStreams() u32 {
-    const v = std.c.getenv("TF_FLASH_PLAIN_STREAMS") orelse return xq.MAX_SLOTS;
-    return std.fmt.parseInt(u32, std.mem.span(v), 10) catch xq.MAX_SLOTS;
+    const v = std.c.getenv("TF_FLASH_PLAIN_STREAMS") orelse return PLAIN_DEFAULT;
+    return std.fmt.parseInt(u32, std.mem.span(v), 10) catch PLAIN_DEFAULT;
+}
+
+/// A shared forward's rows at most with the MTP head (TF_FLASH_BATCH_ROWS, 1..MAX_ROWS; default 16, the round as it
+/// was, or the slot count past 16 so --parallel 17..32 streams share one forward). 64 lets 16 streams verify 4-row
+/// windows in one forward (with TF_FLASH_PLAIN_STREAMS=0 or 17+ so they draft); rows past 16 keep their one-row
+/// step's bits (tp4.MAXR, dv.dec_rows), so replies stay solo's.
+const BATCH_DEFAULT: u32 = 16;
+fn batchRows(slots: u32) u32 {
+    const dflt = @min(@max(BATCH_DEFAULT, slots), xq.MAX_ROWS);
+    const v = std.c.getenv("TF_FLASH_BATCH_ROWS") orelse return dflt;
+    const n = std.fmt.parseInt(u32, std.mem.span(v), 10) catch return dflt;
+    return @max(1, @min(n, xq.MAX_ROWS));
 }
 
 pub const Lanes = struct {
@@ -43,7 +59,7 @@ pub const Lanes = struct {
     nodes: u32 = 15,
     owners: [xq.MAX_SLOTS]?*lanes.Stream = @splat(null),
     first_logits: [xq.MAX_SLOTS]?[]f32 = @splat(null), // a sampled or structured stream's prompt-row logits, for `first`
-    mask_rows: [16]u32 = undefined, // a verify's greedy structured rows (argmaxMasked on the device)
+    mask_rows: [xq.MAX_ROWS]u32 = undefined, // a verify's greedy structured rows (argmaxMasked on the device)
     mask_bits: ?[]u32 = null, // and their grammar bits, gathered
     masked_vals: ?[]f64 = null, // a structured sampled row's allowed candidates
     masked_ids: ?[]u64 = null,
@@ -52,18 +68,18 @@ pub const Lanes = struct {
     spec_kept: u64 = 0,
     drawn: [ring]u32 = undefined,
     next: u64 = 0,
-    ids: [16]u32 = undefined, // the last verify's rows, window after window
-    widths: [16]u32 = undefined, // and each window's rows
+    ids: [xq.MAX_ROWS]u32 = undefined, // the last verify's rows, window after window
+    widths: [xq.MAX_SLOTS]u32 = undefined, // and each window's rows
     count: usize = 0,
-    wslots: [16]u32 = undefined, // and each window's slot
-    wfirst: [16]u32 = undefined, // and its first row
+    wslots: [xq.MAX_SLOTS]u32 = undefined, // and each window's slot
+    wfirst: [xq.MAX_SLOTS]u32 = undefined, // and its first row
     tapped: usize = 0, // the last verify's windows whose taps acts.taps still holds (features)
     tail: ?Tail = null, // the prompt chunk whose taps acts.taps still holds (features)
     sink: ?struct { s: *lanes.Stream, take: be.FeatureSink } = null, // a drafting prompt pass hands chunks here
     direct: bool = false, // the lone driver's prompt pass: taps straight into the slot's drafter context
     wrap: ?*lanes.drafted.Drafted = null, // the drafter in front of this backend for lane rounds
     prompt_skip: u32 = 0, // a prefill's first rows the drafter never reads (further than WIN from the prompt's end)
-    costs: [16]lanes.config.Cost = undefined, // a window's ms by rows (verify and keep), timed by measure()
+    costs: [16 + WIDE_COSTS.len]lanes.config.Cost = undefined, // a window's ms by rows (verify and keep), timed by measure()
     /// --prompt-cache-host-gib: the pinned-host-RAM tier's bookkeeping. 0: off, an evicted state is freed as before.
     ledger: snap_host.Ledger = .init(0),
     host_kept: [snap_host.MAX_ENTRIES]?*Kept = @splat(null), // the states it holds (the ledger owns their ids)
@@ -72,13 +88,13 @@ pub const Lanes = struct {
     timed: usize = 0,
     head_ms: f64 = 1.5, // one chained MTP head pass (timed by measure())
     // TF_FLASH_TIMING: a shared round's time inside verify and between verifies (the lane core, keep, draft), by rows
-    tv: [17]f64 = @splat(0),
-    tg: [17]f64 = @splat(0),
-    tn: [17]u64 = @splat(0),
+    tv: [xq.MAX_ROWS + 1]f64 = @splat(0),
+    tg: [xq.MAX_ROWS + 1]f64 = @splat(0),
+    tn: [xq.MAX_ROWS + 1]u64 = @splat(0),
     tlast: f64 = 0,
     trounds: u64 = 0,
-    tple: [17]f64 = @splat(0), // the PLE gather inside verify, ms summed, and its largest
-    tple_max: [17]f64 = @splat(0),
+    tple: [xq.MAX_ROWS + 1]f64 = @splat(0), // the PLE gather inside verify, ms summed, and its largest
+    tple_max: [xq.MAX_ROWS + 1]f64 = @splat(0),
     // the KV pool's spills (notes/flash-pool-design.md §3): a stream paused by the pool is spilled to host and back
     spill_mark: [xq.MAX_SLOTS]bool = @splat(false), // paused this round: handed to the mapper at the next verify
     spilled: [xq.MAX_SLOTS]bool = @splat(false), // paused by the pool (marked, out, or coming back)
@@ -119,9 +135,10 @@ pub const Lanes = struct {
     pub fn facts(b: *const Lanes) lanes.Model {
         const head = b.drafter != null;
         // the MTP head: verify windows of up to MTP_DRAFTS + 1 rows, each row's bits a one-row step's (gate A,
-        // Q4_WIN_GATE), a shared forward of at most MAX_SLOTS rows, drafts at every stream count that leaves room
+        // Q4_WIN_GATE), a shared forward of at most batchRows() rows (MAX_ROWS at most), drafts at every stream count
+        // that leaves room
         // (plainStreams); without it one row a stream a round, no copy drafts
-        if (b.runner.hasHead()) return .{ .exact_width = xq.MTP_DRAFTS + 1, .copy_drafts = false, .plain_share = true, .mtp = true, .speculate = true, .speculate_early = false, .drafts = xq.MTP_DRAFTS, .mtp_step_ms = b.head_ms, .draft_streams = true, .plain_streams = plainStreams(), .window_costs = b.costs[0..b.timed], .hidden_rows = true, .streams_exact = true, .batch_rows = xq.MAX_SLOTS, .max_streams = b.slots, .lone_copies = false };
+        if (b.runner.hasHead()) return .{ .exact_width = xq.MTP_DRAFTS + 1, .copy_drafts = false, .plain_share = true, .mtp = true, .speculate = true, .speculate_early = false, .drafts = xq.MTP_DRAFTS, .mtp_step_ms = b.head_ms, .draft_streams = true, .plain_streams = plainStreams(), .window_costs = b.costs[0..b.timed], .hidden_rows = true, .streams_exact = true, .batch_rows = batchRows(b.slots), .max_streams = b.slots, .lone_copies = false };
         return .{ .exact_width = 1, .copy_drafts = false, .plain_share = true, .mtp = head, .speculate = head, .speculate_early = false, .drafts = if (head) b.block - 1 else 0, .mtp_step_ms = if (head) draft_step_ms else 0, .draft_streams = head, .window_costs = b.costs[0..b.timed], .hidden_rows = true, .streams_exact = true, .batch_rows = 16, .max_streams = b.slots, .lone_copies = false };
     }
 
@@ -129,7 +146,7 @@ pub const Lanes = struct {
     pub fn measure(b: *Lanes) !void {
         const r = b.runner;
         const slot = b.slots - 1;
-        try r.poolNeed(slot, 1024); // 128 prompt rows and windows of up to 16: well inside
+        try r.poolNeed(slot, 1024); // 128 prompt rows and windows of up to 64: well inside
         defer r.poolRelease(slot);
         try r.select(slot);
         try r.reset();
@@ -146,14 +163,26 @@ pub const Lanes = struct {
                 return xq.now() - t0;
             }
         }.f;
-        const widest: usize = if (r.hasHead()) xq.MAX_SLOTS else b.costs.len;
-        for (0..3) |_| _ = try time(r, slot, ids[0..widest], &one); // the widest first, while the clocks ramp up
+        // every width to 16, then (a head round of more rows: TF_FLASH_BATCH_ROWS) a few wider ones, which extendCosts
+        // interpolates between (past the widest it scales linearly, which overprices a 64-row round ~1.4x)
+        const widest: usize = 16;
+        var wide_n: usize = 0;
+        if (r.hasHead()) for (WIDE_COSTS) |w| {
+            if (w <= batchRows(b.slots)) wide_n += 1;
+        };
+        const top: usize = if (wide_n > 0) WIDE_COSTS[wide_n - 1] else widest;
+        for (0..3) |_| _ = try time(r, slot, ids[0..top], &one); // the widest first, while the clocks ramp up
         for (b.costs[0..widest], 1..) |*c, w| {
             var best: f64 = 1e9;
             for (0..3) |_| best = @min(best, try time(r, slot, ids[0..w], &one));
             c.* = .{ .width = @intCast(w), .ms = best * 1e3 };
         }
-        b.timed = widest;
+        for (WIDE_COSTS[0..wide_n], b.costs[widest..][0..wide_n]) |w, *c| {
+            var best: f64 = 1e9;
+            for (0..3) |_| best = @min(best, try time(r, slot, ids[0..w], &one));
+            c.* = .{ .width = @intCast(w), .ms = best * 1e3 };
+        }
+        b.timed = widest + wide_n;
         if (r.hasHead()) {
             // a chained head pass: the prompt's last row drafted one deep, its best of three
             var best: f64 = 1e9;
@@ -223,8 +252,12 @@ pub const Lanes = struct {
         if (b.count == 0) return;
         const n = b.count;
         b.count = 0;
-        const all = [16]u32{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
-        var paths: [16][]const u32 = undefined;
+        const all = comptime blk: {
+            var a: [xq.MAX_ROWS]u32 = undefined;
+            for (&a, 0..) |*x, i| x.* = i;
+            break :blk a;
+        };
+        var paths: [xq.MAX_SLOTS][]const u32 = undefined;
         for (paths[0..n], b.widths[0..n]) |*p, w| p.* = all[0..w];
         try b.keepRows(paths[0..n]);
     }
@@ -606,14 +639,14 @@ pub const Lanes = struct {
     /// Every stream's window (pending token, then its copied drafts as a chain) in one forward, drawn with its sampling
     fn verifyFn(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
         const b = self(ptr);
-        if (windows.len == 0 or windows.len > 16 or windows.len != out.len) return error.BadWindows;
+        if (windows.len == 0 or windows.len > xq.MAX_SLOTS or windows.len != out.len) return error.BadWindows;
         try b.settle();
         try b.poolBetween();
-        var wins: [16]xq.Runner.Win = undefined;
+        var wins: [xq.MAX_SLOTS]xq.Runner.Win = undefined;
         var total: usize = 0;
         for (windows, 0..) |w, i| {
             const rows = w.rows();
-            if (total + rows > 16) return error.WindowTooWide;
+            if (total + rows > xq.MAX_ROWS) return error.WindowTooWide;
             const slot = b.slotOf(w.stream) orelse return error.UnknownStream;
             const ids = b.ids[total..][0..rows];
             ids[0] = w.pending;
@@ -641,7 +674,7 @@ pub const Lanes = struct {
         try r.verifyMulti(wins[0..windows.len]);
         if (r.timing) {
             const t1 = xq.now();
-            const k = @min(total, 16);
+            const k = @min(total, xq.MAX_ROWS);
             const pms = @as(f64, @floatFromInt(r.pleGatherNs() - ple0)) / 1e6;
             b.tple[k] += pms;
             b.tple_max[k] = @max(b.tple_max[k], pms);
@@ -651,7 +684,7 @@ pub const Lanes = struct {
             b.tlast = t1;
             b.trounds += 1;
             // every 256 rounds, then the counters start over: each print covers only its own rounds
-            if (b.trounds % 256 == 0) for (1..17) |n| if (b.tn[n] > 0)
+            if (b.trounds % 256 == 0) for (1..xq.MAX_ROWS + 1) |n| if (b.tn[n] > 0)
                 std.log.info("flash: rounds of {d} rows: {d}, verify {d:.2} ms (PLE gather {d:.2} ms, largest {d:.2}), between {d:.2} ms", .{ n, b.tn[n], b.tv[n] * 1e3 / @as(f64, @floatFromInt(b.tn[n])), b.tple[n] / @as(f64, @floatFromInt(b.tn[n])), b.tple_max[n], b.tg[n] * 1e3 / @as(f64, @floatFromInt(b.tn[n])) });
             if (b.trounds % 256 == 0) if (r.pleProbe()) |pp| std.log.info("flash: PLE rows {d}, {d:.1}% fully in the page cache ({d} pages read from disk); gather calls <0.1/<0.5/<1/<2/<5/>=5 ms: {d}/{d}/{d}/{d}/{d}/{d}", .{ pp.rows, 100.0 * @as(f64, @floatFromInt(pp.hit)) / @as(f64, @floatFromInt(@max(pp.rows, 1))), pp.missed, pp.hist[0], pp.hist[1], pp.hist[2], pp.hist[3], pp.hist[4], pp.hist[5] });
             if (b.trounds % 256 == 0) {
@@ -671,7 +704,7 @@ pub const Lanes = struct {
             const words = w.masks.len / b.widths[i];
             if (mwords != 0 and words != mwords) return error.BadMasks;
             mwords = words;
-            const bits = b.mask_bits orelse try b.gpa.alloc(u32, 16 * xq.MASK_WORDS);
+            const bits = b.mask_bits orelse try b.gpa.alloc(u32, xq.MAX_ROWS * xq.MASK_WORDS);
             b.mask_bits = bits;
             if (words > xq.MASK_WORDS) return error.BadMasks;
             for (0..b.widths[i]) |j| {
@@ -680,7 +713,7 @@ pub const Lanes = struct {
                 nm += 1;
             }
         };
-        var mtok: [16]u32 = undefined;
+        var mtok: [xq.MAX_ROWS]u32 = undefined;
         if (nm > 0) try r.argmaxMasked(b.mask_rows[0..nm], b.mask_bits.?[0 .. nm * mwords], mwords, &mtok);
         var mi: usize = 0;
         var row: u32 = 0;

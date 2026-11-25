@@ -28,7 +28,8 @@ pub const SLACK: usize = 17 + 256;
 pub const AHEAD: usize = 4096;
 const R = 4;
 const MAXL = 16; // paged layers at most (12 attention layers and the MTP head)
-const MAXS = 16;
+/// Slots at most (tp4.MAXS: --parallel up to 32; a slot's bookkeeping here is a few hundred bytes until it maps).
+pub const MAXS = 32;
 
 pub fn pagesOf(kind: usize, tokens: usize) usize {
     return (tokens * kind_bytes[kind] + PAGE - 1) / PAGE;

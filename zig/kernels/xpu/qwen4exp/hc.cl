@@ -1560,6 +1560,13 @@ Q4_MXX_ALL(1, 32)
 Q4_MXX_ALL(2, 4)
 Q4_MXX_ALL(2, 16)
 Q4_MXX_ALL(2, 32)
+// batched decode rows 17..64 (dv.dec_rows): the one-row K splits at 4 and 8 row tiles (each row's sum is the same at
+// any MT). x4k32 / x8k16 hold 64 KB of SLM partials (Q4_ROWS_SLM64; otherwise two launches of x2k32 / x4k16 rows).
+Q4_MXX_ALL(4, 4)
+Q4_MXX_ALL(4, 16)
+Q4_MXX_ALL(4, 32)
+Q4_MXX_ALL(8, 4)
+Q4_MXX_ALL(8, 16)
 
 // gemm_w16_x{MT}k{KS}_{bf16,f16} = X[M][K] . W[N][K]^T with 16-bit weights (bf16 x bf16 or fp16 x fp16, the weights
 // as stored: HC, router, lm_head, PLE): gemm_mx_x's shape (a lane a column, KS sub-groups over K, SLM sum), the B
@@ -1618,6 +1625,12 @@ Q4_W16X_ALL(1, 32)
 Q4_W16X_ALL(2, 4)
 Q4_W16X_ALL(2, 16)
 Q4_W16X_ALL(2, 32)
+// batched decode rows 17..64 (gemm_mx_x's set above)
+Q4_W16X_ALL(4, 4)
+Q4_W16X_ALL(4, 16)
+Q4_W16X_ALL(4, 32)
+Q4_W16X_ALL(8, 4)
+Q4_W16X_ALL(8, 16)
 
 // ---- v3 HC decode readout (rows <= 8): down and inject in one XMX GEMM (gemm_w16_x over the stacked 324-row plane),
 // hc_act324 for the activation and gates, then hc_upmix_x: the up projection on the XMX with the gate and the
@@ -1750,6 +1763,69 @@ kernel void hc_upmix_x4(global const ushort *ACT, global const ushort *W, global
     for (int r = 0; r < 8; ++r) part[kq][s][t * 8 + r][lane] = acc[t][r];
   barrier(CLK_LOCAL_MEM_FENCE);
   for (int r = sg; r < M; r += KSU * Q4_HC_S) {
+    float total = 0.0f;
+#pragma unroll
+    for (int s2 = 0; s2 < Q4_HC_S; ++s2) {
+      float g = part[0][s2][r][lane];
+#pragma unroll
+      for (int q = 1; q < KSU; ++q) g += part[q][s2][r][lane];
+      const float gated = rbf(sigmoid_f(rbf(g)));
+      const float nv = bf2f(NORMED[((long)r * Q4_HC_S + s2) * Q4_HC_D + d]);
+      total += rbf(gated * nv);
+    }
+    const float m = rbf(total / (float)Q4_HC_S);
+    MIXED[(long)r * Q4_HC_D + d] = f2bf(m);
+    if (X16) X16[(long)r * Q4_HC_D + d] = convert_half(m);
+  }
+}
+
+// hc_upmix_x4w: hc_upmix_x4 for a batched decode step of up to 64 rows (dv.dec_rows: 17..64 rows, up to MAXS streams'
+// verify windows) in one launch: up to 8 A tiles of 8 rows over the same B tile, the up weights read once (a launch a
+// 16-row slab re-reads all 6.55 MB). Each (row tile, stream) accumulator takes hc_upmix_x4's DPAS sequence over the
+// same K half, the partials meet in SLM in the same order (32 KB) and the epilogue is the same arithmetic: each row's
+// bits are its one-row readout's at any M.
+#define Q4_UPMIX_W 8
+__attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(16 * KSU * Q4_HC_S, 1, 1)))
+kernel void hc_upmix_x4w(global const ushort *ACT, global const ushort *W, global const ushort *NORMED, global ushort *MIXED,
+                         global half *X16, int M) {
+  local float part[KSU][Q4_HC_S][8 * Q4_UPMIX_W][16];
+  const int lane = get_sub_group_local_id(), sg = get_sub_group_id(), kq = sg % KSU, s = sg / KSU;
+  const int d = get_group_id(0) * 16 + lane;
+  const int nb = Q4_HC_LOW / 32, per = (nb + KSU - 1) / KSU, b0 = kq * per, b1 = min(nb, b0 + per);
+  const int MT = min((M + 7) / 8, Q4_UPMIX_W);
+  float8 acc[Q4_UPMIX_W];
+#pragma unroll
+  for (int t = 0; t < Q4_UPMIX_W; ++t) acc[t] = (float8)(0.0f);
+  const bool x2d = X2D_ON && X2D_OK(ACT, Q4_HC_LOW, Q4_HC_LOW);
+  for (int b = b0; b < b1; b++) {
+    const int k0 = b * 32;
+    const uint16 w = vload16(0, (global const uint *)(W + (long)(s * Q4_HC_D + d) * Q4_HC_LOW + k0));
+    const int8 wl = as_int8(w.lo), wh = as_int8(w.hi);
+    // the activation rows by 2D block reads (64 rows, past M zero): gemm_*_x's X2D, the same values
+    ushort u0[8 * Q4_UPMIX_W], u1[8 * Q4_UPMIX_W];
+    if (x2d) { X2D_ROWS(Q4_UPMIX_W, ACT, Q4_HC_LOW, M, Q4_HC_LOW, k0, u0) X2D_ROWS(Q4_UPMIX_W, ACT, Q4_HC_LOW, M, Q4_HC_LOW, k0 + 16, u1) }
+#pragma unroll
+    for (int t = 0; t < Q4_UPMIX_W; ++t) {
+      if (t >= MT) break;
+      short8 a0, a1;
+#pragma unroll
+      for (int r = 0; r < 8; ++r) {
+        const int m = t * 8 + r;
+        const bool live = m < M;
+        const long xo = (long)(live ? m : 0) * Q4_HC_LOW + k0 + lane;
+        a0[r] = live ? as_short((ushort)(x2d ? u0[m] : ACT[xo])) : (short)0;
+        a1[r] = live ? as_short((ushort)(x2d ? u1[m] : ACT[xo + 16])) : (short)0;
+      }
+      acc[t] = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, wl, acc[t]);
+      acc[t] = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, wh, acc[t]);
+    }
+  }
+#pragma unroll
+  for (int t = 0; t < Q4_UPMIX_W; ++t)
+#pragma unroll
+    for (int r = 0; r < 8; ++r) part[kq][s][t * 8 + r][lane] = acc[t][r];
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (int r = sg; r < M && r < 8 * Q4_UPMIX_W; r += KSU * Q4_HC_S) {
     float total = 0.0f;
 #pragma unroll
     for (int s2 = 0; s2 < Q4_HC_S; ++s2) {
@@ -2102,27 +2178,28 @@ KERNEL(16) void ar_fence_q(global const volatile float *D0, global const volatil
 }
 
 // ---- the MTP chain on the cards: each card's draft rows' (max, column) pairs into every card's pair plane (a rank's
-// 16 slots), then pair_combine: the first maximum over the cards (rank order: the lowest column on ties) as the next
+// PW = tp4.MAXS slots), then pair_combine: the first maximum over the cards (rank order: the lowest column on ties) as the next
 // pass's token ids, without the host.
+// PW: a rank's slots in the planes (tp4.MAXS), the grid (nw + 15) / 16 work-groups.
 KERNEL(16) void pair_push4(global const float2 *SRC, global float2 *D0, global float2 *D1, global float2 *D2,
-                           global float2 *D3, int rank, int nw) {
+                           global float2 *D3, int rank, int nw, int PW) {
   const int w = get_global_id(0);
   if (w >= nw) return;
   const float2 v = SRC[w];
-  D0[rank * 16 + w] = v;
-  D1[rank * 16 + w] = v;
-  D2[rank * 16 + w] = v;
-  D3[rank * 16 + w] = v;
+  D0[rank * PW + w] = v;
+  D1[rank * PW + w] = v;
+  D2[rank * PW + w] = v;
+  D3[rank * PW + w] = v;
 }
 // MAP (nullable): the draft vocabulary, rank q's columns at MAP[MOFF[q] ..], NC[q] of them: a column is its id there.
 KERNEL(16) void pair_combine(global const float2 *PB, int nw, global int *IDS, int VP, global const int *MAP,
-                             int4 MOFF, int4 NC) {
+                             int4 MOFF, int4 NC, int PW) {
   const int w = get_global_id(0);
   if (w >= nw) return;
   float best = -INFINITY;
   int id = 0;
   for (int q = 0; q < 4; q++) {
-    const float2 p = PB[q * 16 + w];
+    const float2 p = PB[q * PW + w];
     const int col = as_int(p.y);
     const int lim = MAP ? NC[q] : VP;
     if (col >= 0 && col < lim && p.x > best) {
