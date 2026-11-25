@@ -138,12 +138,24 @@ pub const Runner = struct {
     nvwins: usize = 0,
     vwide: bool = false, // the last verify had a window wider than one row: keepPaths moves the positions
     want_logits: bool = true, // the next verify's rows' logits to the host (a sampled or structured stream wants them)
+    logit_mask: ?u64 = null, // TF_FLASH_LOGIT_ROWS: of those, only these rows (bit b: row b; null: every row)
+    logit_have: ?u64 = null, // the last batched verify's copied rows when masked (rowLogits refuses the others)
     // TF_FLASH_TIMING (diagnostic): one-row forwards' time inside the engine, logged every 256
     t_ns: i64 = 0,
     t_n: u64 = 0,
     timing: bool = false,
 
     pub const Win = struct { slot: u32, ids: []const u32, parents: ?[]const i32 = null };
+
+    /// TF_FLASH_TIMING=2: a batched forward's host time by part (tp4.SrvPart), summed while on.
+    pub const SrvPart = tp4.SrvPart;
+    pub const srv_parts = @typeInfo(tp4.SrvPart).@"enum".field_names.len;
+    pub fn srvTiming(on: bool) void {
+        tp4.srv_on = on;
+    }
+    pub fn srvTimes() struct { ns: [srv_parts]i64, records: u64 } {
+        return .{ .ns = tp4.srv_ns, .records = tp4.srv_records };
+    }
 
     /// One kept slot state at `at` prompt tokens: every GDN layer's recurrence and conv window, every
     /// attention layer's K/V rows [0, at), the PLE block's 9-row window and n-gram history.
@@ -350,6 +362,7 @@ pub const Runner = struct {
             if (r.t_n % 256 == 0) std.log.info("flash: one-row forwards {d}, {d:.2} ms each inside the engine", .{ r.t_n, @as(f64, @floatFromInt(r.t_ns)) / 1e6 / @as(f64, @floatFromInt(r.t_n)) });
         };
         for (ids, 0..) |t, i| r.ids32[i] = @intCast(t);
+        r.logit_have = null;
         if (r.gen4) |g4| {
             var nx: [l1.TMAX]i32 = undefined;
             const nxs: ?[]const i32 = if (next) |n| blk: {
@@ -438,6 +451,7 @@ pub const Runner = struct {
         if (wins.len == 0 or wins.len > MAX_SLOTS or total > MAX_ROWS) return error.WindowTooWide;
         r.nvwins = 0;
         r.vwide = false;
+        r.logit_have = null;
         if (!wide and wins.len == 1) {
             try r.select(wins[0].slot);
             try r.step(wins[0].ids[0]);
@@ -462,9 +476,13 @@ pub const Runner = struct {
         r.nvwins = wins.len;
         g4.full_logits = r.want_logits;
         defer g4.full_logits = true;
+        // the replayed step copies only the masked rows; an eager one (no graph) copies every row
+        g4.logit_rows = if (r.want_logits and g4.want_graph) r.logit_mask else null;
+        defer g4.logit_rows = null;
         try tp4.forwardMulti(g4, rows[0..total], r.logit_rows[0 .. total * VOCAB]);
         try tp4.keepVerifyStreams(g4, total);
         r.nlog = if (r.want_logits) total else 0;
+        r.logit_have = g4.logit_rows;
         for (0..total) |i| r.block[i] = g4.best_rows[i];
         if (wide) {
             r.vwide = true;
@@ -574,11 +592,16 @@ pub const Runner = struct {
 
     pub fn logits(r: *Runner) ![]f32 {
         if (r.nlog == 0) return error.NoLogits;
-        return r.logit_rows[(r.nlog - 1) * VOCAB ..][0..VOCAB];
+        return r.rowLogits(@intCast(r.nlog - 1));
     }
 
     pub fn rowLogits(r: *Runner, row: u32) ![]f32 {
         if (row >= r.nlog) return error.NoLogits;
+        // a masked verify left the other rows stale: a read of one fails closed
+        if (r.logit_have) |m| if (row >= 64 or (m >> @intCast(row)) & 1 == 0) {
+            dv.ran("srv_logit_rows_refused");
+            return error.NoLogits;
+        };
         return r.logit_rows[@as(usize, row) * VOCAB ..][0..VOCAB];
     }
 

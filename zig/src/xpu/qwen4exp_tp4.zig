@@ -194,6 +194,19 @@ const kxv_vars = [_]KxvVar{
 var kxv_sel: ?usize = null;
 var kxv_g: u32 = 0;
 var kprof_done = false; // Q4_KPROF: the batched profile prints once
+
+/// The server's round breakdown (TF_FLASH_TIMING=2): a batched forward's host ns by part, summed while `srv_on`
+/// (the engine thread reads and resets them; the forward's arithmetic is the same either way).
+pub const SrvPart = enum { need, tables, record, submit, ple, wait, out, eager };
+pub var srv_on = false;
+pub var srv_ns: [@typeInfo(SrvPart).@"enum".field_names.len]i64 = @splat(0);
+pub var srv_records: u64 = 0; // batched graphs recorded (a slot set seen for the first time, or evicted and back)
+
+fn srvLap(part: SrvPart, t: *i64) void {
+    const n = l1.nowNs();
+    srv_ns[@intFromEnum(part)] += n - t.*;
+    t.* = n;
+}
 var head_prof_set = false; // Q4_KPROF_HEAD: which head graph carries the events, and how often it has replayed
 var head_prof_done = false;
 var head_prof_at: usize = 0;
@@ -283,6 +296,7 @@ pub const Gen4 = struct {
     head: ?*Head = null,
     hgraphs: [NBG]?GraphH = @splat(null), // the head's recorded passes, keyed by their rows' slots in order
     full_logits: bool = true, // false: a replayed batched step leaves the logits on the cards (best_rows only)
+    logit_rows: ?u64 = null, // with full_logits, the rows a replayed batched step copies out (bit b: row b; null: all)
     best_rows: [MAXR]u32 = undefined, // a replayed batched step's greedy pick a row (row_argmax, cards combined)
     kargmax: [R]ze.H = @splat(null),
     best_dev: [R]?*anyopaque = @splat(null),
@@ -2470,6 +2484,7 @@ pub fn forwardMulti(g: *Gen4, rows: []const Row, out: []f32) !void {
     if (g.nwins != 0) return error.WindowsNotKept;
     if (B > 16) if (dv.dec_rows_on) dv.ran("rows64") else dv.ran("rows64_old");
     g.nwins = 0;
+    var st: i64 = if (srv_on) l1.nowNs() else 0;
     for (rows, 0..) |row, i| {
         if (row.slot >= g.nslots or row.pos + 1 > l1.ctx_len) return error.ContextFull;
         try g.pool.need(row.slot, row.pos + 1 + kvp.SLACK);
@@ -2478,6 +2493,7 @@ pub fn forwardMulti(g: *Gen4, rows: []const Row, out: []f32) !void {
         if (cont and row.pos != rows[i - 1].pos + 1) return error.BadWindow;
         if (!cont) for (rows[0..i]) |o| if (o.slot == row.slot) return error.SlotTwice;
     }
+    if (srv_on) srvLap(.need, &st);
     var wf: [MAXR]usize = undefined;
     var ww: [MAXR]usize = undefined;
     winShape(rows, &wf, &ww);
@@ -2508,6 +2524,7 @@ pub fn forwardMulti(g: *Gen4, rows: []const Row, out: []f32) !void {
         g.hist = g.hists[g.active];
         if (!g.want_graph) try p.gatherHost(g.pleIdsBuf[0..B], B);
     }
+    if (srv_on) srvLap(.tables, &st);
     if (g.want_graph) {
         try replayB(g, rows, ids[0..B], pos[0..B], out);
         if (any_win) g.nwins = nw;
@@ -2533,6 +2550,7 @@ pub fn forwardMulti(g: *Gen4, rows: []const Row, out: []f32) !void {
         for (0..B) |w| @memcpy(out[w * VOCAB + r * VOCAB_PER ..][0..VOCAB_PER], q[w * VOCAB_PER ..][0..VOCAB_PER]);
     }
     for (0..B) |w| g.best_rows[w] = l1.argmaxRow(out, w, VOCAB);
+    if (srv_on) srvLap(.eager, &st);
 }
 
 /// After a forwardMulti with verify windows: window i keeps its first keep[i] rows (1..width). Each GDN layer
@@ -2598,7 +2616,15 @@ fn replayB(g: *Gen4, rows: []const Row, ids: []const i32, pos: []const i32, out:
     for (&g.bgraphs) |*e| if (e.*) |*x| if (x.n == B and std.mem.eql(u8, &x.key, &key)) {
         gr = x;
     };
-    const G = gr orelse try recordB(g, rows, key);
+    var st: i64 = if (srv_on) l1.nowNs() else 0;
+    const G = gr orelse blk: {
+        const x = try recordB(g, rows, key);
+        if (srv_on) {
+            srvLap(.record, &st);
+            srv_records += 1;
+        }
+        break :blk x;
+    };
     // a slot's M-RoPE word changed since the tables were filled (a new request, an image's offset): refill them
     // (the recorded kernels read the tables from memory, so the list itself stands)
     for (rows, 0..) |row, b| if (G.words[b] != g.rope_word[row.slot]) {
@@ -2630,16 +2656,20 @@ fn replayB(g: *Gen4, rows: []const Row, ids: []const i32, pos: []const i32, out:
         @memcpy(w[0..B], ids);
         @memcpy(w[MAXR..][0..B], pos);
     }
+    if (srv_on) srvLap(.tables, &st);
     for (0..R) |r| {
         var one = [1]ze.H{G.regs[r]};
         try ze.check(g.dev(r).g.api.zeCommandQueueExecuteCommandLists(g.queues[r], 1, &one, null));
     }
+    if (srv_on) srvLap(.submit, &st);
     if (g.ple) |p| {
         const gathered = p.gatherHost(g.pleIdsBuf[0..B], B);
         try ze.check(g.dev(0).g.api.zeEventHostSignal(g.ple_ev));
         try gathered;
     }
+    if (srv_on) srvLap(.ple, &st);
     for (0..R) |r| try ze.check(g.dev(r).g.api.zeCommandQueueSynchronize(g.queues[r], std.math.maxInt(u64)));
+    if (srv_on) srvLap(.wait, &st);
     if (g.ple != null) try ze.check(g.dev(0).g.api.zeEventHostReset(g.ple_ev));
     // each row's greedy pick: the cards' quarters' maxima, the first card's on a tie (the lowest column)
     var bv: [MAXR]f32 = @splat(-std.math.inf(f32));
@@ -2653,11 +2683,17 @@ fn replayB(g: *Gen4, rows: []const Row, ids: []const i32, pos: []const i32, out:
             }
         }
     }
+    // TF_FLASH_LOGIT_ROWS: only the rows a host draw reads (the same bytes; the runner refuses the others)
+    if (g.full_logits and g.logit_rows != null) dv.ran("srv_logit_rows");
     if (g.full_logits) for (0..R) |r| {
         const q: [*]const f32 = @ptrCast(@alignCast(G.hout[r]));
-        for (0..B) |w| @memcpy(out[w * VOCAB + r * VOCAB_PER ..][0..VOCAB_PER], q[w * VOCAB_PER ..][0..VOCAB_PER]);
+        for (0..B) |w| {
+            if (g.logit_rows) |m| if ((m >> @intCast(w)) & 1 == 0) continue;
+            @memcpy(out[w * VOCAB + r * VOCAB_PER ..][0..VOCAB_PER], q[w * VOCAB_PER ..][0..VOCAB_PER]);
+        }
     };
     for (g.evs[0 .. G.used * R]) |e| try ze.check(g.dev(0).g.api.zeEventHostReset(e));
+    if (srv_on) srvLap(.out, &st);
 }
 
 fn mtOf(g: *Gen4, r: usize, li: usize) *anyopaque {
