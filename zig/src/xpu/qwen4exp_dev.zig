@@ -852,10 +852,11 @@ fn tileArgs(x: *anyopaque, k: usize, rows: usize, n: usize, out_mode: i32, yld: 
 ///  - Q4_TF_SMALL_MX / Q4_TF_BIG_MX: the same for the MXFP8 GEMMs alone (default: Q4_TF_SMALL / Q4_TF_BIG);
 ///  - Q4_TF_PF=<steps> (e.g. 8): small shapes' tf launches prefetch their operands that many 16-k steps ahead (2D cache
 ///    prefetches; Q4_TF_PF_BIG the same for the others);
-///  - Q4_TF_MXT=1: the MXFP8 weights by transposed 2D reads (gemm_mx_tf*t; tf82t_f16 spills, so f16 at MT 8 keeps w);
+///  - Q4_TF_MXT=1: the MXFP8 weights by transposed 2D reads (gemm_mx_tf*t), else one 16-byte load a lane a step;
 ///  - Q4_TF_ST2D=1: the outputs by 2D block writes where Y allows (64-byte base, 16-byte multiple pitch and width);
-///  - Q4_SPLITK=S (2..16; CPU-gated: S partial sums added in order, not one chain): small grids at K >= Q4_SPLITK_KMIN
-///    (default 4096: the HC pre-mix alone), on Q4_TF_SMALL's config or 42;
+///  - Q4_SPLITK=S (2..16; CPU-gated: S partial sums added in order, not one chain): small grids of >= 128 rows at
+///    K >= Q4_SPLITK_KMIN (default 4096: the HC pre-mix alone, its 256-row card quarter of a 1,024-row chunk; a short
+///    remainder chunk's pre-mix of >= 128 rows too), on Q4_TF_SMALL's config or 42;
 ///  - Q4_MX_PREDEC=1: MXFP8 tile GEMMs of >= Q4_MX_PREDEC_ROWS rows (default 256) unpack the plane once (mx_unpack_*,
 ///    mx_b_*'s values) into a 16-bit scratch and run the 16-bit tile path over it: the same B operands, the same bits.
 pub const TfCfg = struct { mt: usize, nc: usize };
@@ -930,13 +931,13 @@ fn tfScratch(d: *Dev, p: *?*anyopaque, len: *usize, want: usize, cap: usize) ?*a
 /// (rows, n, k, alignments, switches), as a recorded list needs.
 fn tfTry(d: *Dev, wf16: bool, x: *anyopaque, w: *anyopaque, s: ?*anyopaque, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize) !bool {
     const small = ((rows + 63) / 64) * ((n + 127) / 128) * 8 < tf_sg;
-    const nz: usize = if (small and splitk > 1 and k >= splitk_kmin and k % 32 == 0) splitk else 1;
+    const nz: usize = if (small and splitk > 1 and rows >= 128 and k >= splitk_kmin and k % 32 == 0) splitk else 1;
     const pick = if (s == null) (if (small) tf_small else tf_big) else (if (small) tf_small_mx else tf_big_mx);
     const ci = pick orelse (if (nz > 1) TF_SPLIT_DEFAULT else return false);
     const c = TF_CFGS[ci];
     // the 2D reads: X as tile2 (64-byte base, pitch k * 2 a 16-byte multiple of >= 64); 16-bit or 't' weights the same
     if (@intFromPtr(x) % 64 != 0 or (k * 2) % 16 != 0 or k * 2 < 64) return false;
-    const mxt = s != null and tf_mxt and !(wf16 and c.mt == 8) and @intFromPtr(w) % 64 == 0;
+    const mxt = s != null and tf_mxt and @intFromPtr(w) % 64 == 0;
     if (s == null and @intFromPtr(w) % 64 != 0) return false;
     const kern = if (s == null) d.k.tf_w16[ci][@intFromBool(wf16)] else d.k.tf_mx[ci][@intFromBool(mxt)][@intFromBool(wf16)];
     const groups: ze.GroupCount = .{ .x = @intCast(((rows + 8 * c.mt - 1) / (8 * c.mt) * ((n + 16 * c.nc - 1) / (16 * c.nc)) + 7) / 8), .y = @intCast(nz) };
@@ -957,7 +958,9 @@ fn tfTry(d: *Dev, wf16: bool, x: *anyopaque, w: *anyopaque, s: ?*anyopaque, y: *
         ran("splitk");
     }
     const pf = if (small) tf_pf else tf_pf_big;
-    const flags: i32 = @as(i32, @intFromBool(st2d(yy, om, ld, n))) | (if (pf > 0) @as(i32, @intCast(2 | (pf << 8))) else 0);
+    // split-K's planes z > 1 start z x rows x n x 4 bytes in: 64-byte aligned only if that is
+    const st = st2d(yy, om, ld, n) and (nz == 1 or (rows * n * 4) % 64 == 0);
+    const flags: i32 = @as(i32, @intFromBool(st)) | (if (pf > 0) @as(i32, @intCast(2 | (pf << 8))) else 0);
     if (flags & 1 != 0) ran("tf_st2d");
     if (flags & 2 != 0) ran("tf_pf");
     if (s == null) ran("tf_w16") else if (mxt) ran("tf_mxt") else ran("tf_mx");
