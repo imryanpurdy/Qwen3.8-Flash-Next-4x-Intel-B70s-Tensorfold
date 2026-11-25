@@ -1716,10 +1716,14 @@ kernel void hc_upmix_x4(global const ushort *ACT, global const ushort *W, global
   const int nb = Q4_HC_LOW / 32, per = (nb + KSU - 1) / KSU, b0 = kq * per, b1 = min(nb, b0 + per);
   const int MT = M > 8 ? 2 : 1;
   float8 acc[2] = {(float8)(0.0f), (float8)(0.0f)};
+  const bool x2d = X2D_ON && X2D_OK(ACT, Q4_HC_LOW, Q4_HC_LOW);
   for (int b = b0; b < b1; b++) {
     const int k0 = b * 32;
     const uint16 w = vload16(0, (global const uint *)(W + (long)(s * Q4_HC_D + d) * Q4_HC_LOW + k0));
     const int8 wl = as_int8(w.lo), wh = as_int8(w.hi);
+    // the activation rows by 2D block reads (16 rows, past M zero): gemm_*_x's X2D, the same values
+    ushort u0[16], u1[16];
+    if (x2d) { X2D_ROWS(2, ACT, Q4_HC_LOW, M, Q4_HC_LOW, k0, u0) X2D_ROWS(2, ACT, Q4_HC_LOW, M, Q4_HC_LOW, k0 + 16, u1) }
     for (int t = 0; t < MT; ++t) {
       short8 a0, a1;
 #pragma unroll
@@ -1727,8 +1731,8 @@ kernel void hc_upmix_x4(global const ushort *ACT, global const ushort *W, global
         const int m = t * 8 + r;
         const bool live = m < M;
         const long xo = (long)(live ? m : 0) * Q4_HC_LOW + k0 + lane;
-        a0[r] = live ? as_short(ACT[xo]) : (short)0;
-        a1[r] = live ? as_short(ACT[xo + 16]) : (short)0;
+        a0[r] = live ? as_short(x2d ? u0[m] : ACT[xo]) : (short)0;
+        a1[r] = live ? as_short(x2d ? u1[m] : ACT[xo + 16]) : (short)0;
       }
       acc[t] = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, wl, acc[t]);
       acc[t] = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, wh, acc[t]);
