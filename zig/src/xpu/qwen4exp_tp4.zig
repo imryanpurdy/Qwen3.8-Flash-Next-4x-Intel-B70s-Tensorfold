@@ -1160,7 +1160,16 @@ fn sendBuf(g: *Gen4, r: usize) *anyopaque {
 /// out[r] = the four slots in rank order (rounded once to bf16 when `round_bf`).
 /// Whether the writeback after an exchange sums the slots itself (hc_wb_pss4), so the exchange stops at the waits.
 fn sumInWriteback(g: *Gen4, rows: usize) bool {
-    return rows <= 16 and g.hdump == null and !g.xcheck and std.c.getenv("Q4_TP_SUMK") == null and std.c.getenv("Q4_WB_OLD") == null;
+    return rows <= 16 and !decRsAg(rows) and g.hdump == null and !g.xcheck and std.c.getenv("Q4_TP_SUMK") == null and std.c.getenv("Q4_WB_OLD") == null;
+}
+
+/// Q4_DEC_RSAG=n (0 or unset: off): decode steps of n or more rows exchange as a prompt chunk does (reduce-scatter +
+/// bf16 all-gather: about 3/8 of the 3-way push's bytes; ar_sum4q's rank-order sum rounded once is hc_wb_pss4's, so
+/// the same bits), the writeback reading the summed plane.
+fn decRsAg(rows: usize) bool {
+    const v = std.c.getenv("Q4_DEC_RSAG") orelse return false;
+    const n = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return false;
+    return n > 0 and rows >= n;
 }
 
 /// The slots of the exchange round just run (exchange with out = null), for hcWritebackSum.
@@ -1325,7 +1334,10 @@ fn shardOk(g: *Gen4, rows: usize, batch: ?[]const Row) bool {
 pub var seq_shard = false;
 
 fn exchange(g: *Gen4, rows: usize, round_bf: bool, out_: ?[R]*anyopaque) !void {
-    if (rows > 32 and round_bf and !g.nofence and out_ != null and std.c.getenv("Q4_EX_PUSH") == null) return exchangeRsAg(g, rows, out_.?);
+    if ((rows > 32 or decRsAg(rows)) and round_bf and !g.nofence and out_ != null and std.c.getenv("Q4_EX_PUSH") == null) {
+        if (rows <= 32) dv.ran("dec_rsag");
+        return exchangeRsAg(g, rows, out_.?);
+    }
     const i = g.xr;
     if (i >= NEX) return error.TooManyExchanges;
     g.xr += 1;
