@@ -32,6 +32,9 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         .{ "drafter", "zig/kernels/xpu/qwen27/drafter.cl", "" },
         // qwen4_exp: the HC kernels, and the 27B attention glue/decode recompiled at 2560/24q/2kv/6qpg
         .{ "hc_q4", "zig/kernels/xpu/qwen4exp/hc.cl", " -I zig/kernels/xpu/qwen4exp -DQ27_D=2560 -DQ27_D512=5 -DQ27_AQ=24 -DQ27_AKV=2 -DQ27_GQA=12 -DQ27_QPG=6 -DQ27_QPARTS=2" },
+        // the same at 128 registers a thread: the decode HC kernels only (Q4_HC_G128), the fused readout with fewer
+        // loads in flight so that none spills (Q4_UPMIXF_PF / Q4_PMX_APF: the same values)
+        .{ "rows_hc_q4", "zig/kernels/xpu/qwen4exp/hc.cl", " -I zig/kernels/xpu/qwen4exp -DQ27_D=2560 -DQ27_D512=5 -DQ27_AQ=24 -DQ27_AKV=2 -DQ27_GQA=12 -DQ27_QPG=6 -DQ27_QPARTS=2 -DQ4_UPMIXF_PF=2 -DQ4_PMX_APF=0" },
         .{ "ple_q4", "zig/kernels/xpu/qwen4exp/ple.cl", " -I zig/kernels/xpu/qwen4exp -DQ27_D=2560 -DQ27_D512=5 -DQ27_AQ=24 -DQ27_AKV=2 -DQ27_GQA=12 -DQ27_QPG=6 -DQ27_QPARTS=2" },
         .{ "glue_q4", "zig/kernels/xpu/qwen27/glue.cl", " -DQ27_GATE_SIGMOID -DQ27_D=2560 -DQ27_D512=5 -DQ27_AQ=24 -DQ27_AKV=2 -DQ27_GQA=12 -DQ27_QPG=6 -DQ27_QPARTS=2" },
         .{ "vision_q4", "zig/kernels/xpu/qwen4exp/vision.cl", "" },
@@ -123,6 +126,7 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     // originals the S4 parity test compares against
     const embedded_q4 = b.createModule(.{ .root_source_file = files.add("xpu_qwen4_kernels.zig",
         \\pub const hc align(8) = @embedFile("hc_q4.bin").*;
+        \\pub const hc128 align(8) = @embedFile("rows_hc_q4.bin").*; // hc.cl at 128 registers: the decode HC kernels (Q4_HC_G128)
         \\pub const glue align(8) = @embedFile("glue_q4.bin").*;
         \\pub const decode align(8) = @embedFile("decode_q4.bin").*;
         \\pub const gdn align(8) = @embedFile("gdn.bin").*;
