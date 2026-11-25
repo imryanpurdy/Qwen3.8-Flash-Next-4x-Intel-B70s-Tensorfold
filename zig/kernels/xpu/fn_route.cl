@@ -560,3 +560,62 @@ kernel void moe_plan_rank(__global const ushort *pick, __global const float *wts
     obd[i] = 0;
   }
 }
+
+// moe_plan_rank_s (Q4_PLAN_SCAN=1): moe_plan_rank with its serial 512-expert prefix scan (thread 0 alone, 512
+// dependent SLM steps) as two work-group scans; every output the same integers (the same base, nz, items).
+__attribute__((intel_reqd_sub_group_size(SGL))) __attribute__((reqd_work_group_size(512, 1, 1)))
+kernel void moe_plan_rank_s(__global const ushort *pick, __global const float *wts, uint rows, uint topk,
+                          uint slots, uint e0, uint nloc, uint maxitems, __global uint *items,
+                          __global uint *members, __global uint *obd, __global uint *rs,
+                          __global float *rw) {
+  // Counts and slots by local atomics: a prompt chunk has rows * topk = 10,240 pairs, and the
+  // stable rank scan was O(pairs^2). The order of an expert's rows then varies run to run, but every
+  // row's result does not depend on it (each DPAS row and each k order is the row's own), and rs/rw
+  // follow each pair to wherever it landed.
+  __local uint cnt[MAXE];
+  __local uint base[MAXE];
+  __local uint nz[MAXE];
+  __local uint cur[MAXE];
+  __local uint nloc_items;
+  const uint tid = get_local_id(0);
+  const uint pairs = rows * topk;
+  cnt[tid] = 0;
+  cur[tid] = 0;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (uint p = tid; p < pairs; p += get_local_size(0)) atomic_inc(&cnt[(uint)pick[(p / topk) * slots + p % topk]]);
+  barrier(CLK_LOCAL_MEM_FENCE);
+  {
+    // the same exclusive prefix sums as moe_plan_rank's thread-0 loop, as work-group scans (one expert a
+    // work-item: the local size is MAXE); integer sums, so the same base / nz / nloc_items
+    const uint c = cnt[tid];
+    const uint f = (c != 0u && tid >= e0 && tid < e0 + nloc) ? 1u : 0u;
+    const uint b = work_group_scan_exclusive_add(c);
+    const uint z = work_group_scan_exclusive_add(f);
+    base[tid] = b;
+    nz[tid] = z;
+    if (tid == MAXE - 1u) nloc_items = z + f;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (uint p = tid; p < pairs; p += get_local_size(0)) {
+    const uint row = p / topk, kk = p % topk;
+    const uint e = (uint)pick[row * slots + kk];
+    const uint gs = base[e] + atomic_inc(&cur[e]);
+    members[gs] = row;
+    const bool mine = e >= e0 && e < e0 + nloc;
+    rs[p] = mine ? gs : 0xffffffffu;
+    rw[p] = mine ? wts[row * slots + kk] : 0.0f;
+  }
+  if (tid >= e0 && tid < e0 + nloc && cnt[tid] != 0) {
+    const uint at = nz[tid];
+    items[at * 3u] = tid - e0;
+    items[at * 3u + 1u] = base[tid];
+    items[at * 3u + 2u] = cnt[tid];
+    obd[at] = base[tid];
+  }
+  for (uint i = nloc_items + tid; i < maxitems; i += get_local_size(0)) {
+    items[i * 3u] = 0;
+    items[i * 3u + 1u] = 0;
+    items[i * 3u + 2u] = 0;
+    obd[i] = 0;
+  }
+}

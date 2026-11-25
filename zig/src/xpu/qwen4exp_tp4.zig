@@ -321,6 +321,7 @@ pub const Gen4 = struct {
                 return error.BadKxv;
             }
         }
+        l1.plan_scan = std.c.getenv("Q4_PLAN_SCAN") != null;
         kxv_g = if (std.c.getenv("Q4_KXV_G")) |v| std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0 else 0;
         g.unfused_moe = std.c.getenv("Q4_MOE_UNFUSED") != null;
         g.mx_x16 = std.c.getenv("Q4_MX_X16") != null;
@@ -1660,6 +1661,7 @@ fn moeCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
         });
     } else {
         try d.launch(cd.ktop, .{ .x = @intCast(rows) }, .{ cd.logits, @as(u32, NEP), @as(u32, NE), @as(u32, TOPK), @as(u32, SLOTS), cd.pick, cd.wts, @as(u32, 1) });
+        if (l1.plan_scan) dv.ran("plan_scan");
         try d.launch(dr.plan[r], .{ .x = 1 }, .{
             cd.pick, cd.wts, @as(u32, @intCast(rows)), @as(u32, TOPK), @as(u32, SLOTS), @as(u32, @intCast(r * NLOC512)), @as(u32, NLOC512), maxitems,
             tp.items[r], tp.members[r], tp.obd[r], dr.rs[r], dr.rw[r],
