@@ -24,10 +24,12 @@ fn keyOf(s: *const lanes.Stream) []const u32 {
 /// by the exact prefix (never another prompt's rows).
 pub const Kept = struct { snap: xq.Runner.Snap, ctx: ?*anyopaque = null, range: [2]u32 = .{ 0, 0 }, id: u32 = 0, key: u64 = 0 };
 
-/// The shared round width from which the head drafts nothing (TF_FLASH_PLAIN_STREAMS, 0: never; default 3).
+/// The shared round width from which the head drafts nothing (TF_FLASH_PLAIN_STREAMS, 0: never; default MAX_SLOTS:
+/// drafts at every stream count). Was 3 (Nov 23, when rows cost near-linearly); Nov 25 a 16-row verify is 38.5 ms
+/// against 20 ms for 4, and drafting raised 4 / 8 streams 176 -> 204 / 238 -> 279 tok/s (replies identical to solo).
 fn plainStreams() u32 {
-    const v = std.c.getenv("TF_FLASH_PLAIN_STREAMS") orelse return 3;
-    return std.fmt.parseInt(u32, std.mem.span(v), 10) catch 3;
+    const v = std.c.getenv("TF_FLASH_PLAIN_STREAMS") orelse return xq.MAX_SLOTS;
+    return std.fmt.parseInt(u32, std.mem.span(v), 10) catch xq.MAX_SLOTS;
 }
 
 pub const Lanes = struct {
@@ -117,8 +119,8 @@ pub const Lanes = struct {
     pub fn facts(b: *const Lanes) lanes.Model {
         const head = b.drafter != null;
         // the MTP head: verify windows of up to MTP_DRAFTS + 1 rows, each row's bits a one-row step's (gate A,
-        // Q4_WIN_GATE), a shared forward of at most 8 rows; drafts stop at 3 streams (2026-11-23, 4 x 64K: 104.8
-        // tok/s drafted vs 121.4 plain, rows cost near-linearly); without it one row a stream a round, no copy drafts
+        // Q4_WIN_GATE), a shared forward of at most MAX_SLOTS rows, drafts at every stream count that leaves room
+        // (plainStreams); without it one row a stream a round, no copy drafts
         if (b.runner.hasHead()) return .{ .exact_width = xq.MTP_DRAFTS + 1, .copy_drafts = false, .plain_share = true, .mtp = true, .speculate = true, .speculate_early = false, .drafts = xq.MTP_DRAFTS, .mtp_step_ms = b.head_ms, .draft_streams = true, .plain_streams = plainStreams(), .window_costs = b.costs[0..b.timed], .hidden_rows = true, .streams_exact = true, .batch_rows = xq.MAX_SLOTS, .max_streams = b.slots, .lone_copies = false };
         return .{ .exact_width = 1, .copy_drafts = false, .plain_share = true, .mtp = head, .speculate = head, .speculate_early = false, .drafts = if (head) b.block - 1 else 0, .mtp_step_ms = if (head) draft_step_ms else 0, .draft_streams = head, .window_costs = b.costs[0..b.timed], .hidden_rows = true, .streams_exact = true, .batch_rows = 16, .max_streams = b.slots, .lone_copies = false };
     }
