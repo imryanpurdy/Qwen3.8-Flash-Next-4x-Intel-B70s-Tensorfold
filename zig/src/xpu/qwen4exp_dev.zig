@@ -33,6 +33,9 @@ pub const Kernels = struct {
     // v3: the XMX decode family gemm_mx_x{MT}k{KS} for 1..32 rows: [variant][x fp16]
     mxx: [MXX_NAMES.len][2]ze.H = @splat(@splat(null)),
     w16x: [MXX_NAMES.len][2]ze.H = @splat(@splat(null)), // the 16-bit-weight XMX family: [variant][fp16 weights]
+    // gemm_mx_v / gemm_w16_v (gemm_*_x's per-row sums at every row count): [config][KS class][x fp16 / fp16 weights]
+    mxv: [MXV_CFGS.len][MXV_KS.len][2]ze.H = @splat(@splat(@splat(null))),
+    w16v: [W16V_CFGS.len][W16V_KS.len][2]ze.H = @splat(@splat(@splat(null))),
     hc_act324: ze.H = null,
     tile_w16: [2]ze.H = @splat(null), // prompt-chunk XMX GEMMs: [fp16 weights]
     tile_mx: [2]ze.H = @splat(null), // [fp16 activations]
@@ -183,6 +186,22 @@ pub const Dev = struct {
                     t[a][0] = try d.kern(mhc, "gemm_w16_" ++ nm ++ "_bf16", MXX_KS[a] * 16);
                     t[a][1] = try d.kern(mhc, "gemm_w16_" ++ nm ++ "_f16", MXX_KS[a] * 16);
                 }
+                break :blk t;
+            },
+            .mxv = blk: {
+                var t: [MXV_CFGS.len][MXV_KS.len][2]ze.H = undefined;
+                inline for (MXV_CFGS, 0..) |c, a| inline for (MXV_KS, 0..) |ks, b| {
+                    t[a][b][0] = try d.kern(mhc, comptime vName("mx", c, ks, "bf16"), 16 * ks / c.j);
+                    t[a][b][1] = try d.kern(mhc, comptime vName("mx", c, ks, "f16"), 16 * ks / c.j);
+                };
+                break :blk t;
+            },
+            .w16v = blk: {
+                var t: [W16V_CFGS.len][W16V_KS.len][2]ze.H = undefined;
+                inline for (W16V_CFGS, 0..) |c, a| inline for (W16V_KS, 0..) |ks, b| {
+                    t[a][b][0] = try d.kern(mhc, comptime vName("w16", c, ks, "bf16"), 16 * ks / c.j);
+                    t[a][b][1] = try d.kern(mhc, comptime vName("w16", c, ks, "f16"), 16 * ks / c.j);
+                };
                 break :blk t;
             },
             .r16_bf = .{ try d.kern(mhc, "gemv_r2c8d1_bf16", 256), try d.kern(mhc, "gemv_r4c4d1_bf16", 256), try d.kern(mhc, "gemv_r8c2d1_bf16", 256) },
@@ -408,6 +427,13 @@ pub fn kprofBegin(d: *Dev) !void {
 /// Stop attaching events to new launches, keeping the ones already attached (a recorded graph's) for kprofEnd.
 pub fn kprofPause() void {
     kp.dev = null;
+}
+
+/// The profile's launch i (since kprofBegin, after the device drained), in microseconds: the probes' per-launch times.
+pub fn kprofUs(d: *Dev, i: usize) !f64 {
+    var r: ze.KernelTimestampResult = .{};
+    try ze.check(d.g.api.zeEventQueryKernelTimestamp(kp.ev[i], &r));
+    return @as(f64, @floatFromInt(r.global_end -% r.global_start)) / @as(f64, @floatFromInt(d.g.props.timerResolution)) * 1e6;
 }
 
 /// After the device drained: busy (sum of kernel durations), span (first start to last end), the
@@ -739,6 +765,14 @@ fn tileArgs(x: *anyopaque, k: usize, rows: usize, n: usize, out_mode: i32, yld: 
 }
 
 fn w16x(d: *Dev, f16w: bool, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize) !bool {
+    if (vPick(&W16V_CFGS, &W16V_KS, w16v_wide, w16v_narrow, x, w, rows, n, k, 2)) |p| {
+        ran("w16v");
+        const c = W16V_CFGS[p.c];
+        try d.launch(d.k.w16v[p.c][p.s][@intFromBool(f16w)], .{ .x = @intCast((n + 16 * c.nc - 1) / (16 * c.nc)), .y = @intCast((rows + 8 * c.mt - 1) / (8 * c.mt)) }, .{
+            x, @as(i32, @intCast(k)), w, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)), v_flags,
+        });
+        return true;
+    }
     const v = xmxPick(rows, k) orelse return false;
     try d.launch(d.k.w16x[v][@intFromBool(f16w)], .{ .x = @intCast((n + 15) / 16) }, .{
         x, @as(i32, @intCast(k)), w, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)),
@@ -783,6 +817,13 @@ pub const MxW = struct { v: *anyopaque, s: *anyopaque };
 pub fn gemmMx(d: *Dev, x: *anyopaque, w: MxW, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize, x_f16: bool) !void {
     kp_shape = .{ @intCast(rows), @intCast(n), @intCast(k) };
     const args = .{ x, @as(i32, @intCast(k)), w.v, w.s, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)) };
+    if (vPick(&MXV_CFGS, &MXV_KS, mxv_wide, mxv_narrow, x, w.v, rows, n, k, 1)) |p| {
+        ran("mxv");
+        const c = MXV_CFGS[p.c];
+        return d.launch(d.k.mxv[p.c][p.s][@intFromBool(x_f16)], .{ .x = @intCast((n + 16 * c.nc - 1) / (16 * c.nc)), .y = @intCast((rows + 8 * c.mt - 1) / (8 * c.mt)) }, .{
+            x, @as(i32, @intCast(k)), w.v, w.s, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)), v_flags,
+        });
+    }
     if (xmxPick(rows, k)) |v| return d.launch(d.k.mxx[v][@intFromBool(x_f16)], .{ .x = @intCast((n + 15) / 16) }, args);
     if (tile_mx and rows > 32 and k % 32 == 0 and tile3Ok(x, null, k, n)) {
         ran("tile3_mx");
@@ -865,6 +906,81 @@ fn xmxPick(rows: usize, k: usize) ?usize {
     if (rows <= 16) return if (k < 1024) 5 else if (k < 8192) 6 else 7;
     if (rows <= 32) return 3;
     return null;
+}
+
+/// The gemm_*_v decode families (hc.cl Q4_MXV_KS / Q4_W16V_KS instantiate exactly these): gemm_*_x's sums for every
+/// row and column, so a row's bits depend on K's slice count alone, not on the row count or the config. A config:
+/// MT 8-row tiles a work-group (grid y splits the rows), NC 16-column blocks a sub-group, J of the KS slices a
+/// sub-group, the weights by vload (w) or transposed 2D block reads (t); each built at every KS of its family.
+pub const VCfg = struct { mt: usize, nc: usize, j: usize, wt: u8 };
+pub const MXV_CFGS = [_]VCfg{
+    .{ .mt = 1, .nc = 1, .j = 1, .wt = 'w' }, .{ .mt = 1, .nc = 1, .j = 1, .wt = 't' }, .{ .mt = 2, .nc = 1, .j = 1, .wt = 't' },
+    .{ .mt = 4, .nc = 1, .j = 1, .wt = 'w' }, .{ .mt = 4, .nc = 1, .j = 1, .wt = 't' }, .{ .mt = 2, .nc = 2, .j = 1, .wt = 't' },
+    .{ .mt = 4, .nc = 2, .j = 1, .wt = 't' }, .{ .mt = 4, .nc = 2, .j = 2, .wt = 't' }, .{ .mt = 8, .nc = 1, .j = 1, .wt = 't' },
+};
+pub const MXV_KS = [_]usize{ 4, 16 }; // MX: the shared down (K 160) and every other dense shape
+pub const W16V_CFGS = [_]VCfg{
+    .{ .mt = 1, .nc = 1, .j = 1, .wt = 'w' }, .{ .mt = 1, .nc = 1, .j = 1, .wt = 't' }, .{ .mt = 2, .nc = 1, .j = 1, .wt = 't' },
+    .{ .mt = 4, .nc = 1, .j = 1, .wt = 't' }, .{ .mt = 2, .nc = 2, .j = 1, .wt = 't' }, .{ .mt = 2, .nc = 2, .j = 2, .wt = 't' },
+};
+pub const W16V_KS = [_]usize{ 4, 16, 32 }; // 16-bit: the HC up (K 320), router / lm_head / PLE, the HC down (10,240)
+pub fn vName(comptime fam: []const u8, comptime c: VCfg, comptime ks: usize, comptime sfx: []const u8) [:0]const u8 {
+    @setEvalBranchQuota(100000);
+    return std.fmt.comptimePrint("gemm_{s}_{s}_{s}", .{ fam, vShort(c, ks), sfx });
+}
+/// "v4k16c1j1t": a config at a KS, as the probe prints it
+pub fn vShort(comptime c: VCfg, comptime ks: usize) [:0]const u8 {
+    @setEvalBranchQuota(100000);
+    return std.fmt.comptimePrint("v{d}k{d}c{d}j{d}{c}", .{ c.mt, ks, c.nc, c.j, c.wt });
+}
+/// "v4c1j1t" -> its index in `cfgs` (null: unknown or empty)
+pub fn vCfgByName(cfgs: []const VCfg, name: []const u8) ?usize {
+    for (cfgs, 0..) |c, i| {
+        var buf: [16]u8 = undefined;
+        const nm = std.fmt.bufPrint(&buf, "v{d}c{d}j{d}{c}", .{ c.mt, c.nc, c.j, c.wt }) catch continue;
+        if (std.mem.eql(u8, nm, name)) return i;
+    }
+    return null;
+}
+/// Off by default (null): Q4_MXV / Q4_W16V name the config for every shape, Q4_MXV_NARROW / Q4_W16V_NARROW one for
+/// outputs under 1,024 columns (default: the same); Q4_MXV_MAX=n the row ceiling (32: the decode steps; 64 for
+/// 16 streams x 4-row windows, which today take the prompt tiles); Q4_MXV_PF=1 the weight-range cache prefetch.
+pub var mxv_wide: ?usize = null;
+pub var mxv_narrow: ?usize = null;
+pub var w16v_wide: ?usize = null;
+pub var w16v_narrow: ?usize = null;
+pub var v_max_rows: usize = 32;
+pub var v_flags: i32 = 0;
+pub fn vInitEnv() void {
+    const get = struct {
+        fn f(cfgs: []const VCfg, key: [*:0]const u8) ?usize {
+            const v = std.c.getenv(key) orelse return null;
+            const i = vCfgByName(cfgs, std.mem.span(v));
+            if (i == null) std.debug.print("{s}={s}: no such config (v{{MT}}c{{NC}}j{{J}}{{w|t}} of qwen4exp_dev.zig's list); off\n", .{ key, v });
+            return i;
+        }
+    }.f;
+    mxv_wide = get(&MXV_CFGS, "Q4_MXV");
+    mxv_narrow = get(&MXV_CFGS, "Q4_MXV_NARROW") orelse mxv_wide;
+    w16v_wide = get(&W16V_CFGS, "Q4_W16V");
+    w16v_narrow = get(&W16V_CFGS, "Q4_W16V_NARROW") orelse w16v_wide;
+    if (std.c.getenv("Q4_MXV_MAX")) |v| v_max_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 32;
+    v_flags = if (std.c.getenv("Q4_MXV_PF") != null) 1 else 0;
+}
+/// The v config and KS class for a launch, or null for today's path. A pure function of (rows, n, k, the operands'
+/// alignment, the switches), as a recorded graph needs. KS by K as xmxPick (4 under 1,024, 16 to 8,191, 32 past),
+/// so rows <= 16 keep today's bits exactly; the activations must allow 2D block reads (X2D_OK), and the 2D weight
+/// reads and prefetch a 64-byte aligned weight base with a 16-byte multiple pitch. `wb` bytes a weight.
+fn vPick(comptime cfgs: []const VCfg, comptime kss: []const usize, wide: ?usize, narrow: ?usize, x: *anyopaque, w: *anyopaque, rows: usize, n: usize, k: usize, wb: usize) ?struct { c: usize, s: usize } {
+    if (!xmx_on or k % 32 != 0 or rows == 0 or rows > v_max_rows) return null;
+    const c = (if (n < 1024) narrow else wide) orelse return null;
+    const ks: usize = if (k < 1024) 4 else if (k < 8192) 16 else 32;
+    const s = for (kss, 0..) |v, i| {
+        if (v == ks) break i;
+    } else return null;
+    if (@intFromPtr(x) % 64 != 0 or (k * 2) % 16 != 0 or k * 2 < 64) return null;
+    if ((cfgs[c].wt == 't' or v_flags != 0) and (@intFromPtr(w) % 64 != 0 or (k * wb) % 16 != 0 or k * wb < 64)) return null;
+    return .{ .c = c, .s = s };
 }
 
 pub var mxr_wide: usize = 0; // Q4_MXR_WIDE=1: the wide shapes at the mid kernel

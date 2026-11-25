@@ -287,6 +287,9 @@ pub const Gen4 = struct {
         dv.mx_m4 = std.c.getenv("Q4_MX_M2") == null;
         dv.mxr_on = std.c.getenv("Q4_MXR_OFF") == null;
         dv.xmx_on = if (std.c.getenv("Q4_XMX")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+        // the gemm_*_v decode GEMMs (gemm_*_x's per-row sums at every row count, so batched rows keep the solo bits
+        // past 16 rows too): off until the probe picks configs; Q4_MXV / Q4_W16V (+ _NARROW, Q4_MXV_MAX, Q4_MXV_PF)
+        dv.vInitEnv();
         // prompt tile GEMMs, on by default: the 16-bit tiles and the MXFP8 tile (rewritten to gemm_mx's arithmetic,
         // 2026-11-23) both give the plain path's bits (the 1,024-step gate's logits byte for byte), a prompt chunk
         // 803 -> 620 ms. The first MXFP8 tile (activations bf16 -> fp16, block-scaled DPAS sums) failed the gate.
@@ -4035,74 +4038,206 @@ fn runSyncProbe(g: *Gen4) !void {
     }
 }
 
-/// Q4_XMX_PROBE=1 (card 0): the v3 decode floors (notes/flash-v3-design.md §7.1). Each per-card dense shape at
-/// 1..64 rows through today's path (gemmMx) and the XMX family (gemm_mx_x*), 20 launches each under the kernel
-/// profiler, and each XMX result's largest difference from today's, relative to the largest output.
-fn runXmxProbe(g: *Gen4) !void {
-    const d = g.dev(0);
+/// Q4_XMX_PROBE=1 (card 0 alone, no model loaded): the dense decode GEMMs, every variant against the solo rows.
+/// Each per-card dense shape (the MXFP8 planes, and the 16-bit HC / router / PLE planes) at 1..64 rows, activations
+/// bf16 and fp16, through today's path (gemmMx / gemmBf16 / gemmF16 as the engine dispatches them), every gemm_*_x
+/// variant with room for the rows, and every gemm_*_v config at the shape's KS, without and with the weight-range
+/// prefetch (+pf). Per variant: the median of 20 launches warm (one weight region, L2-resident where it fits) and
+/// cold (up to 20 regions in turn, each past the last: weights from memory, as in a decode step), and whether every
+/// row's bits equal the solo rows' (today's kernel 8 rows at a time: what a lone stream gets). Then a summary per
+/// shape and activation type: today's cold time and the fastest solo-identical variant's at each row count.
+/// Q4_XMX_PROBE_FAM=mx / w16: one family; Q4_XMX_PROBE_REPS=n launches a timing (20).
+fn runXmxProbe() !void {
+    var dev = try dv.Dev.open();
+    defer dev.deinit();
+    const d = &dev;
+    // the TP4 engine's dispatch switches (initOpts' defaults): XMX decode, prompt tiles past 32 rows
+    dv.xmx_on = true;
+    dv.tile_on = true;
+    dv.tile_mx = true;
     const m = try d.module(img.hc[0..]);
+    const fam_only: []const u8 = if (std.c.getenv("Q4_XMX_PROBE_FAM")) |v| std.mem.span(v) else "";
+    const reps: usize = if (std.c.getenv("Q4_XMX_PROBE_REPS")) |v| @min(64, std.fmt.parseInt(usize, std.mem.span(v), 10) catch 20) else 20;
     const Shape = struct { n: usize, k: usize, name: []const u8 };
-    const shapes = [_]Shape{
-        .{ .n = 4120, .k = 2560, .name = "GDN in" },        .{ .n = 2560, .k = 1536, .name = "GDN/attn out" },
-        .{ .n = 3584, .k = 2560, .name = "attn qkv" },      .{ .n = 640, .k = 2560, .name = "indexer" },
-        .{ .n = 160, .k = 2560, .name = "shared g/u" },     .{ .n = 2560, .k = 160, .name = "shared down" },
-        .{ .n = 324, .k = 10240, .name = "HC down (as MX)" }, .{ .n = 10240, .k = 320, .name = "HC up (as MX)" },
+    const mx_shapes = [_]Shape{
+        .{ .n = 4120, .k = 2560, .name = "GDN in" },     .{ .n = 2560, .k = 1536, .name = "GDN/attn out" },
+        .{ .n = 3584, .k = 2560, .name = "attn qkv" },   .{ .n = 3072, .k = 2560, .name = "attn q" },
+        .{ .n = 256, .k = 2560, .name = "attn k/v" },    .{ .n = 640, .k = 2560, .name = "indexer" },
+        .{ .n = 320, .k = 2560, .name = "shared g/u" },  .{ .n = 160, .k = 2560, .name = "shared g|u" },
+        .{ .n = 2560, .k = 160, .name = "shared down" }, .{ .n = 2560, .k = 2560, .name = "MTP fc" },
         .{ .n = 62080, .k = 2560, .name = "lm_head (as MX)" },
     };
-    const variants = [_]struct { name: [:0]const u8, mt: usize, ks: u32 }{
-        .{ .name = "gemm_mx_x1k4_bf16", .mt = 1, .ks = 4 },  .{ .name = "gemm_mx_x1k8_bf16", .mt = 1, .ks = 8 },
-        .{ .name = "gemm_mx_x1k16_bf16", .mt = 1, .ks = 16 }, .{ .name = "gemm_mx_x2k8_bf16", .mt = 2, .ks = 8 },
-        .{ .name = "gemm_mx_x4k8_bf16", .mt = 4, .ks = 8 },  .{ .name = "gemm_mx_x8k8_bf16", .mt = 8, .ks = 8 },
+    const w16_shapes = [_]Shape{
+        .{ .n = 324, .k = 10240, .name = "HC down" }, .{ .n = 10240, .k = 320, .name = "HC up" },
+        .{ .n = 576, .k = 2560, .name = "router" },   .{ .n = 10240, .k = 2560, .name = "PLE key" },
+        .{ .n = 2560, .k = 2560, .name = "PLE value" },
     };
-    var kh: [variants.len]ze.H = undefined;
-    for (variants, 0..) |v, i| kh[i] = try d.kernel(m, v.name, 16 * v.ks);
+    const Xv = struct { nm: [:0]const u8, mt: usize, ks: usize };
+    const mx_x = [_]Xv{
+        .{ .nm = "x1k4", .mt = 1, .ks = 4 },   .{ .nm = "x1k8", .mt = 1, .ks = 8 },   .{ .nm = "x1k16", .mt = 1, .ks = 16 },
+        .{ .nm = "x1k32", .mt = 1, .ks = 32 }, .{ .nm = "x2k4", .mt = 2, .ks = 4 },   .{ .nm = "x2k8", .mt = 2, .ks = 8 },
+        .{ .nm = "x2k16", .mt = 2, .ks = 16 }, .{ .nm = "x2k32", .mt = 2, .ks = 32 }, .{ .nm = "x4k8", .mt = 4, .ks = 8 },
+        .{ .nm = "x8k8", .mt = 8, .ks = 8 },
+    };
+    const w16_x = [_]Xv{
+        .{ .nm = "x1k4", .mt = 1, .ks = 4 },   .{ .nm = "x1k16", .mt = 1, .ks = 16 }, .{ .nm = "x1k32", .mt = 1, .ks = 32 },
+        .{ .nm = "x2k4", .mt = 2, .ks = 4 },   .{ .nm = "x2k8", .mt = 2, .ks = 8 },   .{ .nm = "x2k16", .mt = 2, .ks = 16 },
+        .{ .nm = "x2k32", .mt = 2, .ks = 32 }, .{ .nm = "x4k8", .mt = 4, .ks = 8 },
+    };
+    // every variant's handle, [family][x type]
+    var mxh: [mx_x.len][2]ze.H = undefined;
+    inline for (mx_x, 0..) |v, i| {
+        mxh[i][0] = try d.kernel(m, "gemm_mx_" ++ v.nm ++ "_bf16", @intCast(16 * v.ks));
+        mxh[i][1] = try d.kernel(m, "gemm_mx_" ++ v.nm ++ "_f16", @intCast(16 * v.ks));
+    }
+    var w16h: [w16_x.len][2]ze.H = undefined;
+    inline for (w16_x, 0..) |v, i| {
+        w16h[i][0] = try d.kernel(m, "gemm_w16_" ++ v.nm ++ "_bf16", @intCast(16 * v.ks));
+        w16h[i][1] = try d.kernel(m, "gemm_w16_" ++ v.nm ++ "_f16", @intCast(16 * v.ks));
+    }
+    // operands: random e4m3 (finite) and e8m0 near 2^-6; 16-bit weights |w| < 0.06 as bf16 bits (as fp16 bits: 1..2);
+    // activations bf16 of [-2, 2] (as fp16 bits: 1..8)
     var rng = std.Random.DefaultPrng.init(7);
     const R_ = rng.random();
-    const maxn: usize = 62080 * 2560;
-    const wv = try gpa.alloc(u8, maxn);
+    const mx_bytes: usize = 62080 * 2560;
+    const w16_elems: usize = 64 << 20;
+    const wv = try gpa.alloc(u8, mx_bytes);
     defer gpa.free(wv);
     for (wv) |*b| b.* = @intCast(R_.intRangeAtMost(u8, 0, 0x7E) | (if (R_.boolean()) @as(u8, 0x80) else 0));
-    const ws = try gpa.alloc(u8, maxn / 32);
+    const ws = try gpa.alloc(u8, mx_bytes / 32);
     defer gpa.free(ws);
     for (ws) |*b| b.* = R_.intRangeAtMost(u8, 118, 124);
+    const w16 = try gpa.alloc(u16, w16_elems);
+    defer gpa.free(w16);
+    for (w16) |*x| x.* = ck.toBf16((R_.float(f32) - 0.5) * 0.12);
     const xs = try gpa.alloc(u16, 64 * 10240);
     defer gpa.free(xs);
     for (xs) |*x| x.* = ck.toBf16((R_.float(f32) - 0.5) * 4.0);
     const W = try d.upload(wv);
     const S = try d.upload(ws);
+    const W16 = try d.upload(std.mem.sliceAsBytes(w16));
     const Xd = try d.upload(std.mem.sliceAsBytes(xs));
-    const Ya = try d.alloc(64 * 62080 * 4);
-    const Yb = try d.alloc(64 * 62080 * 4);
-    const ya = try gpa.alloc(f32, 64 * 62080);
-    defer gpa.free(ya);
-    const yb = try gpa.alloc(f32, 64 * 62080);
+    const ymax_n: usize = 64 * 62080;
+    const Yb = try d.alloc(ymax_n * 4);
+    const Yr = try d.alloc(ymax_n * 4);
+    const yb = try gpa.alloc(u32, ymax_n);
     defer gpa.free(yb);
-    for (shapes) |sh| for ([_]usize{ 1, 2, 4, 8, 16, 32, 64 }) |M| {
-        const w: dv.MxW = .{ .v = W, .s = S };
-        try dv.gemmMx(d, Xd, w, Ya, M, sh.n, sh.k, 0, sh.n, false);
-        try d.sync();
-        try d.read(Ya, std.mem.sliceAsBytes(ya[0 .. M * sh.n]));
-        var ymax: f32 = 0;
-        for (ya[0 .. M * sh.n]) |v| ymax = @max(ymax, @abs(v));
-        std.debug.print("xmxprobe: {s} N {d} K {d}, {d} rows ({d:.1} MB of weights)\n", .{ sh.name, sh.n, sh.k, M, @as(f64, @floatFromInt(sh.n * sh.k)) / 1e6 });
-        for (variants, 0..) |v, i| {
-            if (v.mt * 8 < M or (M <= 8 and v.mt > 1) or (M > 8 and v.ks != 8)) continue;
-            try d.launch(kh[i], .{ .x = @intCast((sh.n + 15) / 16) }, .{ Xd, @as(i32, @intCast(sh.k)), W, S, Yb, @as(i32, @intCast(M)), @as(i32, @intCast(sh.n)), @as(i32, @intCast(sh.k)), @as(i32, 0), @as(i32, @intCast(sh.n)) });
-            try d.sync();
-            try d.read(Yb, std.mem.sliceAsBytes(yb[0 .. M * sh.n]));
-            var dmax: f32 = 0;
-            for (ya[0 .. M * sh.n], yb[0 .. M * sh.n]) |a, b| dmax = @max(dmax, @abs(a - b));
-            std.debug.print("xmxprobe:   {s}: max |diff| / max |y| = {e:.2}\n", .{ v.name, dmax / @max(ymax, 1e-30) });
+    const yr = try gpa.alloc(u32, ymax_n);
+    defer gpa.free(yr);
+    const ROWS = [_]usize{ 1, 2, 4, 8, 16, 32, 64 };
+    // one launch of a variant: kind 'T' today's dispatch, 'x' a gemm_*_x, 'v' a gemm_*_v (cfg, KS class index)
+    const Var = struct { kind: u8, h: ze.H = null, mt: usize = 1, nc: usize = 1, flags: i32 = 0, name: []const u8 };
+    const L = struct {
+        fn go(dd: *dv.Dev, mx: bool, v: Var, xf16: bool, x: *anyopaque, w: *anyopaque, s: *anyopaque, y: *anyopaque, rows: usize, n: usize, k: usize) !void {
+            const ki: i32 = @intCast(k);
+            const ni: i32 = @intCast(n);
+            const ri: i32 = @intCast(rows);
+            switch (v.kind) {
+                'T' => if (mx) try dv.gemmMx(dd, x, .{ .v = w, .s = s }, y, rows, n, k, 0, n, xf16) else if (xf16) try dv.gemmF16(dd, x, w, y, rows, n, k, 0, n) else try dv.gemmBf16(dd, x, w, y, rows, n, k, 0, n),
+                'x' => if (mx) try dd.launch(v.h, .{ .x = @intCast((n + 15) / 16) }, .{ x, ki, w, s, y, ri, ni, ki, @as(i32, 0), ni }) else try dd.launch(v.h, .{ .x = @intCast((n + 15) / 16) }, .{ x, ki, w, y, ri, ni, ki, @as(i32, 0), ni }),
+                else => {
+                    const g: ze.GroupCount = .{ .x = @intCast((n + 16 * v.nc - 1) / (16 * v.nc)), .y = @intCast((rows + 8 * v.mt - 1) / (8 * v.mt)) };
+                    if (mx) try dd.launch(v.h, g, .{ x, ki, w, s, y, ri, ni, ki, @as(i32, 0), ni, v.flags }) else try dd.launch(v.h, g, .{ x, ki, w, y, ri, ni, ki, @as(i32, 0), ni, v.flags });
+                },
+            }
         }
-        try dv.kprofBegin(d);
-        for (0..20) |_| try dv.gemmMx(d, Xd, w, Ya, M, sh.n, sh.k, 0, sh.n, false);
-        for (variants, 0..) |v, i| {
-            if (v.mt * 8 < M or (M <= 8 and v.mt > 1) or (M > 8 and v.ks != 8)) continue;
-            for (0..20) |_| try d.launch(kh[i], .{ .x = @intCast((sh.n + 15) / 16) }, .{ Xd, @as(i32, @intCast(sh.k)), W, S, Yb, @as(i32, @intCast(M)), @as(i32, @intCast(sh.n)), @as(i32, @intCast(sh.k)), @as(i32, 0), @as(i32, @intCast(sh.n)) });
+        fn median(dd: *dv.Dev, n: usize) !f64 {
+            var t: [64]f64 = undefined;
+            for (0..n) |i| t[i] = try dv.kprofUs(dd, i);
+            std.mem.sort(f64, t[0..n], {}, std.sort.asc(f64));
+            return t[n / 2];
         }
-        try d.sync();
-        try dv.kprofEnd(d);
     };
+    for ([_]bool{ true, false }) |mx| {
+        if (fam_only.len > 0 and !std.mem.eql(u8, fam_only, if (mx) "mx" else "w16")) continue;
+        const shapes: []const Shape = if (mx) &mx_shapes else &w16_shapes;
+        for (shapes) |sh| for ([_]bool{ false, true }) |xf16| {
+            const n = sh.n;
+            const k = sh.k;
+            const wb: usize = if (mx) 1 else 2;
+            const ks_cls: usize = if (k < 1024) 4 else if (k < 8192) 16 else 32;
+            const wbase: *anyopaque = if (mx) W else W16;
+            const wtotal: usize = if (mx) mx_bytes else w16_elems * 2;
+            const stride = std.mem.alignForward(usize, n * k * wb, 1 << 16);
+            const nr: usize = @max(1, @min(reps, wtotal / stride));
+            const fam: []const u8 = if (mx) "mx" else "w16";
+            const xt: []const u8 = if (xf16) "f16" else "bf16";
+            // the solo rows: today's path 8 rows at a time (rows independent: a lone stream's bits)
+            var r0: usize = 0;
+            while (r0 < 64) : (r0 += 8) try L.go(d, mx, .{ .kind = 'T', .name = "today" }, xf16, dv.off(Xd, r0 * k * 2), wbase, S, dv.off(Yr, r0 * n * 4), 8, n, k);
+            try d.sync();
+            try d.read(Yr, std.mem.sliceAsBytes(yr[0 .. 64 * n]));
+            std.debug.print("xmxprobe: {s} {s} N {d} K {d} x {s}: {d:.2} MB of weights, KS {d}, {d} cold regions\n", .{ fam, sh.name, n, k, xt, @as(f64, @floatFromInt(n * k * wb)) / 1e6, ks_cls, nr });
+            const Best = struct { today: f64 = 0, today_same: bool = false, best: f64 = 1e30, name: []const u8 = "-", flags: i32 = 0 };
+            var best: [ROWS.len]Best = @splat(.{});
+            for (ROWS, 0..) |M, ri| {
+                var vars: [64]Var = undefined;
+                var nv: usize = 0;
+                vars[nv] = .{ .kind = 'T', .name = "today" };
+                nv += 1;
+                if (mx) {
+                    for (mx_x, 0..) |v, i| if (v.mt * 8 >= M) {
+                        vars[nv] = .{ .kind = 'x', .h = mxh[i][@intFromBool(xf16)], .mt = v.mt, .name = v.nm };
+                        nv += 1;
+                    };
+                    inline for (dv.MXV_CFGS, 0..) |c, ci| inline for (dv.MXV_KS, 0..) |ks, si| if (ks == ks_cls) for ([_]i32{ 0, 1 }) |f| {
+                        vars[nv] = .{ .kind = 'v', .h = d.k.mxv[ci][si][@intFromBool(xf16)], .mt = c.mt, .nc = c.nc, .flags = f, .name = comptime dv.vShort(c, ks) };
+                        nv += 1;
+                    };
+                } else {
+                    for (w16_x, 0..) |v, i| if (v.mt * 8 >= M) {
+                        vars[nv] = .{ .kind = 'x', .h = w16h[i][@intFromBool(xf16)], .mt = v.mt, .name = v.nm };
+                        nv += 1;
+                    };
+                    inline for (dv.W16V_CFGS, 0..) |c, ci| inline for (dv.W16V_KS, 0..) |ks, si| if (ks == ks_cls) for ([_]i32{ 0, 1 }) |f| {
+                        vars[nv] = .{ .kind = 'v', .h = d.k.w16v[ci][si][@intFromBool(xf16)], .mt = c.mt, .nc = c.nc, .flags = f, .name = comptime dv.vShort(c, ks) };
+                        nv += 1;
+                    };
+                }
+                for (vars[0..nv]) |v| {
+                    // bits: region 0 against the solo rows
+                    try L.go(d, mx, v, xf16, Xd, wbase, S, Yb, M, n, k);
+                    try d.sync();
+                    try d.read(Yb, std.mem.sliceAsBytes(yb[0 .. M * n]));
+                    var ndiff: usize = 0;
+                    var dmax: f32 = 0;
+                    var ymax: f32 = 0;
+                    for (yb[0 .. M * n], yr[0 .. M * n]) |a, b| {
+                        ymax = @max(ymax, @abs(@as(f32, @bitCast(b))));
+                        if (a != b) {
+                            ndiff += 1;
+                            dmax = @max(dmax, @abs(@as(f32, @bitCast(a)) - @as(f32, @bitCast(b))));
+                        }
+                    }
+                    // warm: region 0 every launch; cold: the regions in turn
+                    try dv.kprofBegin(d);
+                    for (0..reps) |_| try L.go(d, mx, v, xf16, Xd, wbase, S, Yb, M, n, k);
+                    try d.sync();
+                    const warm = try L.median(d, reps);
+                    try dv.kprofBegin(d);
+                    for (0..reps) |i| {
+                        const o = (i % nr) * stride;
+                        try L.go(d, mx, v, xf16, Xd, dv.off(wbase, o), dv.off(S, o / 32), Yb, M, n, k);
+                    }
+                    try d.sync();
+                    const cold = try L.median(d, reps);
+                    dv.kprofPause();
+                    const bytes: f64 = @floatFromInt(n * k * wb + (if (mx) n * k / 32 else 0));
+                    std.debug.print("xmxprobe:   {s} {s} x {s} M {d:>2} {s:<12}{s}: warm {d:>7.1} us  cold {d:>7.1} us ({d:>4.0} GB/s)  solo bits: ", .{ fam, sh.name, xt, M, v.name, if (v.flags != 0) " +pf" else "    ", warm, cold, bytes / cold / 1e3 });
+                    if (ndiff == 0) std.debug.print("same\n", .{}) else std.debug.print("DIFF {d} of {d}, max |d| / max |y| {e:.2}\n", .{ ndiff, M * n, dmax / @max(ymax, 1e-30) });
+                    if (v.kind == 'T') {
+                        best[ri].today = cold;
+                        best[ri].today_same = ndiff == 0;
+                    } else if (ndiff == 0 and cold < best[ri].best) best[ri] = .{ .today = best[ri].today, .today_same = best[ri].today_same, .best = cold, .name = v.name, .flags = v.flags };
+                }
+            }
+            std.debug.print("xmxprobe-summary: {s} {s} N {d} K {d} x {s} (cold us; best = fastest with the solo bits)\n", .{ fam, sh.name, n, k, xt });
+            for (ROWS, 0..) |M, ri| {
+                const b = best[ri];
+                std.debug.print("xmxprobe-summary:   M {d:>2}: today {d:>7.1}{s}  best {s}{s} {d:>7.1}  ({d:.2}x)\n", .{ M, b.today, if (b.today_same) "      " else " (DIFF)", b.name, if (b.flags != 0) " +pf" else "", b.best, b.today / b.best });
+            }
+        };
+    }
 }
 
 pub fn runGen4() !void {
@@ -4110,6 +4245,8 @@ pub fn runGen4() !void {
         std.debug.print("gen4: the :8022 server (pid {d}) holds the cards; stop it first (flash-stop.sh)\n", .{pid});
         return error.CardsBusy;
     }
+    // the dense GEMM probe opens card 0 alone: no model, no pool
+    if (std.c.getenv("Q4_XMX_PROBE") != null) return runXmxProbe();
     if (std.c.getenv("Q4_CTX")) |v| l1.setContext(std.fmt.parseInt(usize, std.mem.span(v), 10) catch 4096);
     const t0 = l1.nowNs();
     var c = try ck.Ck.open(gpa, l1.MODEL);
@@ -4134,7 +4271,6 @@ pub fn runGen4() !void {
     if (std.c.getenv("Q4_CHUNK")) |v| chunk = @min(TMAX, std.fmt.parseInt(usize, std.mem.span(v), 10) catch TMAX);
     if (std.c.getenv("Q4_POOL_TEST") != null) return runPoolTest(g);
     if (std.c.getenv("Q4_SYNC_PROBE") != null) return runSyncProbe(g);
-    if (std.c.getenv("Q4_XMX_PROBE") != null) return runXmxProbe(g);
     if (std.c.getenv("Q4_MTP_GEN")) |v| return runMtp(g, &tok, ptxt, std.fmt.parseInt(usize, std.mem.span(v), 10) catch 1, ngen);
     if (std.c.getenv("Q4_WIN_GATE")) |v| return runWinGate(g, &tok, ptxt, std.fmt.parseInt(usize, std.mem.span(v), 10) catch 2, ngen);
     if (std.c.getenv("Q4_MULTI")) |v| return runMulti(g, &tok, ptxt, @min(64, std.fmt.parseInt(usize, std.mem.span(v), 10) catch 16));
