@@ -1519,6 +1519,13 @@ fn pfCheck(d: *dv.Dev, a: dv.AttnA, q: *const l1.Qsa, mtl: *anyopaque, li: usize
     try d.read(a.y, std.mem.sliceAsBytes(ref));
     try attnSlicesRun(d, a, q, mtl, rows, ns, sparse, true);
     try d.read(a.y, std.mem.sliceAsBytes(got));
+    var nsp: usize = 0; // rows that attend to their indexer's selection (SPR set); the rest are dense
+    if (sparse) {
+        const spr = try gpa.alloc(i32, rows);
+        defer gpa.free(spr);
+        try d.read(q.spr, std.mem.sliceAsBytes(spr));
+        for (spr) |v| nsp += @intFromBool(v != 0);
+    }
     var ndiff: usize = 0;
     var nonfin: usize = 0;
     var dmax: f64 = 0;
@@ -1545,8 +1552,8 @@ fn pfCheck(d: *dv.Dev, a: dv.AttnA, q: *const l1.Qsa, mtl: *anyopaque, li: usize
         sg += y * y;
         dot += x * y;
     }
-    std.debug.print("pf_attn check: layer {d}, {d} rows at {d}, sparse {}: {d} of {d} values differ, max |d| {e:.3} (row {d}), rel L2 {e:.3}, cos {d:.8}, non-finite {d}\n", .{
-        li, rows, pos0, sparse, ndiff, n, dmax, pos0 + dmax_row, @sqrt(se / @max(sr, 1e-30)), dot / @max(@sqrt(sr * sg), 1e-30), nonfin,
+    std.debug.print("pf_attn check: layer {d}, {d} rows at {d} ({d} sparse): {d} of {d} values differ, max |d| {e:.3} (row {d}), rel L2 {e:.3}, cos {d:.8}, non-finite {d}\n", .{
+        li, rows, pos0, nsp, ndiff, n, dmax, pos0 + dmax_row, @sqrt(se / @max(sr, 1e-30)), dot / @max(@sqrt(sr * sg), 1e-30), nonfin,
     });
 }
 
