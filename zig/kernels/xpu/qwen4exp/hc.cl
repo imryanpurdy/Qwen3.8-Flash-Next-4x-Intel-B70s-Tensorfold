@@ -2048,6 +2048,269 @@ kernel void hc_upmix_x4w(global const ushort *ACT, global const ushort *W, globa
   }
 }
 
+// ---- the decode HC readout, fused (Q4_HC_PMX; dv.hcReadoutX at <= 16 rows). Every value is the one the default
+// kernels (gemm_w16_x{1,2}k32 over the stacked 324-row plane, hc_act324, hc_upmix_x4, hc_wb_norm) give it:
+// - hc_pmx_slice: K slice q of gemm_w16_x{MT}k32 (its 10 blocks, k ascending, two DPAS a block into the slice's
+//   accumulator), each block's weights and activation rows issued a block ahead (the same values).
+// - hc_premix_x{MT}: the 32 slices as gemm_w16_x{MT}k32's work-group (the slices summed in SLM from 0 in slice order)
+//   with hc_act324's activation and inject gates in the epilogue: both are elementwise in the column's sum.
+// - hc_premix_s{KQ}x{MT}: the same slices over KQ work-groups a 16-column block (32 / KQ sub-groups each), so the
+//   21 blocks spread over every Xe core; each slice's tile goes to PART[slice][row][324] and hc_act324s sums the
+//   32 in slice order from 0 (the SLM sum's order), then runs hc_act324.
+// - hc_upmix_x4f: hc_upmix_x4 (the same sums and epilogue) with the five weight blocks of its K half and its epilogue
+//   inputs issued before any math, and (XS set) hc_act324's 32-group sums of the activation in work-group 0.
+// - PSS set (Q4_HC_NORMF): the readout normalizes on the fly and the writeback stops at hc_wb_pss4. X is the streams
+//   H, and each normed bf16 is rebuilt where it is read exactly as hc_wb_norm stores it: rinv = rsqrt(the ten slice
+//   sums in slice order / D + eps), f2bf(h * rinv * scale).
+#define Q4_HC_PMX_KS 32
+#define Q4_HC_PMX_ROWS 16
+#ifndef Q4_PMX_APF
+#define Q4_PMX_APF 1 // the activation rows a block ahead too (the 128-register image reads them at use: no spill)
+#endif
+// rinv of stream s for row `lane` (hc_wb_norm's), each lane its row
+static inline float hc_rinv_row(global const float *PSS, int m, int s, int M, float eps) {
+  float rv = 0.0f;
+  if (m < M) {
+    float all = 0.0f;
+#pragma unroll
+    for (int cc = 0; cc < Q4_HC_NC; ++cc) all += PSS[((long)m * Q4_HC_NC + cc) * Q4_HC_S + s];
+    rv = rsqrt(all / (float)Q4_HC_D + eps);
+  }
+  return rv;
+}
+// hc_act324's arithmetic for one column of one row's down / inject sum y (and y itself into Y); the activation back
+static inline float hc_act_col(global float *Y, global ushort *ACT, global ushort *INJ, int HAS_INJ, int m, int c, float y) {
+  Y[(long)m * Q4_HC_NDN + c] = y;
+  const float v = rbf(rbf(y) / (float)Q4_HC_S);
+  float a = 0.0f;
+  if (c < Q4_HC_LOW) {
+    a = rbf(silu_f(v));
+    ACT[(long)m * Q4_HC_LOW + c] = f2bf(a);
+  } else if (HAS_INJ) {
+    INJ[(long)m * Q4_HC_S + c - Q4_HC_LOW] = f2bf(2.0f * rbf(sigmoid_f(v)));
+  }
+  return a;
+}
+#define Q4_HC_PMX_SLICE(MT)                                                                         \
+  static inline void hc_pmx_slice##MT(global const ushort *X, global const ushort *W, int M, int q, int n,          \
+                                      global const float *PSS, global const float *SCALE, float eps, float8 *acc) {  \
+    const int K = Q4_HC_WIDE, lane = get_sub_group_local_id();                                     \
+    const int per = Q4_HC_WIDE / 32 / Q4_HC_PMX_KS, b0 = q * per;                                  \
+    const bool x2d = X2D_ON && X2D_OK(X, K, K);                                                     \
+    const bool fold = PSS != 0;                                                                     \
+    global const ushort *wr = W + (long)n * K;                                                      \
+    uint16 wn = vload16(0, (global const uint *)(wr + b0 * 32));                                    \
+    ushort p0[8 * MT], p1[8 * MT];                                                                  \
+    if (Q4_PMX_APF && x2d) { X2D_ROWS(MT, X, K, M, K, b0 * 32, p0) X2D_ROWS(MT, X, K, M, K, b0 * 32 + 16, p1) } \
+    float xr = 0.0f; /* lane m: row m's rinv for stream cs */                                       \
+    int cs = -1;                                                                                    \
+    for (int j = 0; j < per; ++j) {                                                                 \
+      const int k0 = (b0 + j) * 32;                                                                 \
+      const uint16 w = wn;                                                                          \
+      ushort u0[8 * MT], u1[8 * MT];                                                                \
+      if (Q4_PMX_APF) {                                                                             \
+        _Pragma("unroll") for (int m = 0; m < 8 * MT; ++m) { u0[m] = p0[m]; u1[m] = p1[m]; }        \
+      } else if (x2d) { X2D_ROWS(MT, X, K, M, K, k0, u0) X2D_ROWS(MT, X, K, M, K, k0 + 16, u1) }    \
+      if (j + 1 < per) {                                                                            \
+        wn = vload16(0, (global const uint *)(wr + k0 + 32));                                       \
+        if (Q4_PMX_APF && x2d) { X2D_ROWS(MT, X, K, M, K, k0 + 32, p0) X2D_ROWS(MT, X, K, M, K, k0 + 48, p1) } \
+      }                                                                                             \
+      const int8 blo = as_int8(w.lo), bhi = as_int8(w.hi);                                          \
+      float sc0 = 0.0f, sc1 = 0.0f;                                                                 \
+      if (fold) {                                                                                   \
+        const int s = k0 / Q4_HC_D;                                                                 \
+        if (s != cs) {                                                                              \
+          cs = s;                                                                                   \
+          xr = hc_rinv_row(PSS, lane, s, min(M, 8 * MT), eps);                                      \
+        }                                                                                           \
+        sc0 = SCALE[k0 + lane];                                                                     \
+        sc1 = SCALE[k0 + 16 + lane];                                                                \
+      }                                                                                             \
+      _Pragma("unroll") for (int t = 0; t < MT; ++t) {                                              \
+        short8 a0, a1;                                                                              \
+        _Pragma("unroll") for (int r = 0; r < 8; ++r) {                                             \
+          const int m = t * 8 + r;                                                                  \
+          const bool live = m < M;                                                                  \
+          const long xo = (long)(live ? m : 0) * K + k0 + lane;                                     \
+          ushort x0 = x2d ? u0[m] : X[xo], x1 = x2d ? u1[m] : X[xo + 16];                           \
+          if (fold) {                                                                               \
+            const float rv = sub_group_broadcast(xr, m);                                            \
+            x0 = f2bf(bf2f(x0) * rv * sc0);                                                         \
+            x1 = f2bf(bf2f(x1) * rv * sc1);                                                         \
+          }                                                                                         \
+          a0[r] = live ? as_short(x0) : (short)0;                                                   \
+          a1[r] = live ? as_short(x1) : (short)0;                                                   \
+        }                                                                                           \
+        acc[t] = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, blo, acc[t]);                         \
+        acc[t] = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, bhi, acc[t]);                         \
+      }                                                                                             \
+    }                                                                                               \
+  }
+Q4_HC_PMX_SLICE(1)
+Q4_HC_PMX_SLICE(2)
+
+#define Q4_HC_PREMIX(MT)                                                                            \
+  __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(16 * Q4_HC_PMX_KS, 1, 1)))      \
+  kernel void hc_premix_x##MT(global const ushort *X, global const ushort *W, global float *Y, global ushort *ACT,    \
+                              global ushort *INJ, int HAS_INJ, int M, global const float *PSS,                      \
+                              global const float *SCALE, float eps) {                                               \
+    local float part[Q4_HC_PMX_KS][8 * MT][16];                                                     \
+    const int lane = get_sub_group_local_id(), sg = get_sub_group_id();                             \
+    const int n0 = get_group_id(0) * 16, n = min(n0 + lane, Q4_HC_NDN - 1);                         \
+    float8 acc[MT];                                                                                 \
+    _Pragma("unroll") for (int t = 0; t < MT; ++t) acc[t] = (float8)(0.0f);                         \
+    hc_pmx_slice##MT(X, W, M, sg, n, PSS, SCALE, eps, acc);                                         \
+    _Pragma("unroll") for (int t = 0; t < MT; ++t)                                                  \
+      _Pragma("unroll") for (int r = 0; r < 8; ++r) part[sg][t * 8 + r][lane] = acc[t][r];           \
+    barrier(CLK_LOCAL_MEM_FENCE);                                                                   \
+    for (int m = sg; m < M && m < 8 * MT; m += Q4_HC_PMX_KS) {                                      \
+      float s = 0.0f;                                                                               \
+      _Pragma("unroll") for (int q = 0; q < Q4_HC_PMX_KS; ++q) s += part[q][m][lane];                \
+      if (n0 + lane >= Q4_HC_NDN) continue;                                                         \
+      hc_act_col(Y, ACT, INJ, HAS_INJ, m, n0 + lane, s);                                            \
+    }                                                                                               \
+  }
+Q4_HC_PREMIX(1)
+Q4_HC_PREMIX(2)
+
+#define Q4_HC_PREMIX_S(KQ, MT)                                                                      \
+  __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(16 * (Q4_HC_PMX_KS / KQ), 1, 1))) \
+  kernel void hc_premix_s##KQ##x##MT(global const ushort *X, global const ushort *W, global float *PART, int M,      \
+                                     global const float *PSS, global const float *SCALE, float eps) {               \
+    const int lane = get_sub_group_local_id(), q = get_group_id(1) * (Q4_HC_PMX_KS / KQ) + get_sub_group_id();      \
+    const int n0 = get_group_id(0) * 16, n = min(n0 + lane, Q4_HC_NDN - 1);                         \
+    float8 acc[MT];                                                                                 \
+    _Pragma("unroll") for (int t = 0; t < MT; ++t) acc[t] = (float8)(0.0f);                         \
+    hc_pmx_slice##MT(X, W, M, q, n, PSS, SCALE, eps, acc);                                          \
+    if (n0 + lane >= Q4_HC_NDN) return;                                                             \
+    _Pragma("unroll") for (int t = 0; t < MT; ++t)                                                  \
+      _Pragma("unroll") for (int r = 0; r < 8; ++r) {                                               \
+        const int m = t * 8 + r;                                                                    \
+        if (m < M) PART[((long)q * Q4_HC_PMX_ROWS + m) * Q4_HC_NDN + n0 + lane] = acc[t][r];         \
+      }                                                                                             \
+  }
+Q4_HC_PREMIX_S(2, 1)
+Q4_HC_PREMIX_S(2, 2)
+Q4_HC_PREMIX_S(4, 1)
+Q4_HC_PREMIX_S(4, 2)
+
+// hc_act324s: hc_act324 over the sum of hc_premix_s's 32 slice planes (from 0, in slice order), the sum kept in Y.
+KERNEL(256) void hc_act324s(global const float *PART, global float *Y, global ushort *ACT, global float *XS, global ushort *INJ, int HAS_INJ) {
+  local float a_s[Q4_HC_LOW];
+  const int r = get_group_id(0), i = get_local_id(0);
+  for (int c = i; c < Q4_HC_NDN; c += 256) {
+    float y = 0.0f;
+#pragma unroll
+    for (int q = 0; q < Q4_HC_PMX_KS; ++q) y += PART[((long)q * Q4_HC_PMX_ROWS + r) * Q4_HC_NDN + c];
+    const float a = hc_act_col(Y, ACT, INJ, HAS_INJ, r, c, y);
+    if (c < Q4_HC_LOW) a_s[c] = a;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (i < Q4_HC_XS) {
+    float sum = 0.0f;
+    for (int k = 0; k < 32; ++k) { const float a2 = a_s[i * 32 + k]; sum += a2 * a2; }
+    XS[(long)r * Q4_HC_XS + i] = sum;
+  }
+}
+
+#define Q4_UPMIX_NB (Q4_HC_LOW / 32 / KSU) // 5 blocks a K half
+#ifndef Q4_UPMIXF_PF
+#define Q4_UPMIXF_PF Q4_UPMIX_NB // weight blocks in flight (all five; the 128-register image takes 2)
+#endif
+__attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(16 * KSU * Q4_HC_S, 1, 1)))
+kernel void hc_upmix_x4f(global const ushort *ACT, global const ushort *W, global const ushort *NORMED, global ushort *MIXED,
+                         global half *X16, int M, global const ushort *H, global const float *PSS, global const float *SCALE,
+                         float eps, global float *XS) {
+  local float part[KSU][Q4_HC_S][16][16];
+  const int lane = get_sub_group_local_id(), sg = get_sub_group_id(), kq = sg % KSU, s = sg / KSU, tid = get_local_id(0);
+  const int d = get_group_id(0) * 16 + lane;
+  const int b0 = kq * Q4_UPMIX_NB;
+  const int MT = M > 8 ? 2 : 1;
+  const bool fold = PSS != 0;
+  // the K half's weight blocks, Q4_UPMIXF_PF of them in flight before any math
+  global const uint *wr = (global const uint *)(W + (long)(s * Q4_HC_D + d) * Q4_HC_LOW + b0 * 32);
+  uint16 wv[Q4_UPMIXF_PF];
+#pragma unroll
+  for (int j = 0; j < Q4_UPMIXF_PF; ++j) wv[j] = vload16(0, wr + j * 16);
+  // the epilogue's inputs for this sub-group's rows (sg, sg + 8): the normed values, or the streams and their scales
+  ushort nvr[2][Q4_HC_S];
+  float rvr[2][Q4_HC_S], scl[Q4_HC_S];
+#pragma unroll
+  for (int s2 = 0; s2 < Q4_HC_S; ++s2) scl[s2] = fold ? SCALE[s2 * Q4_HC_D + d] : 0.0f;
+#pragma unroll
+  for (int e = 0; e < 2; ++e) {
+    const int r = sg + e * KSU * Q4_HC_S;
+#pragma unroll
+    for (int s2 = 0; s2 < Q4_HC_S; ++s2) {
+      nvr[e][s2] = 0;
+      rvr[e][s2] = 0.0f;
+    }
+    if (r < M) {
+      const float x = fold && lane < Q4_HC_S ? hc_rinv_row(PSS, r, lane, M, eps) : 0.0f;
+#pragma unroll
+      for (int s2 = 0; s2 < Q4_HC_S; ++s2) {
+        const long at = ((long)r * Q4_HC_S + s2) * Q4_HC_D + d;
+        nvr[e][s2] = fold ? H[at] : NORMED[at];
+        rvr[e][s2] = sub_group_broadcast(x, s2);
+      }
+    }
+  }
+  float8 acc[2] = {(float8)(0.0f), (float8)(0.0f)};
+  const bool x2d = X2D_ON && X2D_OK(ACT, Q4_HC_LOW, Q4_HC_LOW);
+#pragma unroll
+  for (int j = 0; j < Q4_UPMIX_NB; ++j) {
+    const int k0 = (b0 + j) * 32;
+    const uint16 w = wv[j % Q4_UPMIXF_PF];
+    if (j + Q4_UPMIXF_PF < Q4_UPMIX_NB) wv[j % Q4_UPMIXF_PF] = vload16(0, wr + (j + Q4_UPMIXF_PF) * 16);
+    const int8 wl = as_int8(w.lo), wh = as_int8(w.hi);
+    ushort u0[16], u1[16];
+    if (x2d) { X2D_ROWS(2, ACT, Q4_HC_LOW, M, Q4_HC_LOW, k0, u0) X2D_ROWS(2, ACT, Q4_HC_LOW, M, Q4_HC_LOW, k0 + 16, u1) }
+    for (int t = 0; t < MT; ++t) {
+      short8 a0, a1;
+#pragma unroll
+      for (int r = 0; r < 8; ++r) {
+        const int m = t * 8 + r;
+        const bool live = m < M;
+        const long xo = (long)(live ? m : 0) * Q4_HC_LOW + k0 + lane;
+        a0[r] = live ? as_short((ushort)(x2d ? u0[m] : ACT[xo])) : (short)0;
+        a1[r] = live ? as_short((ushort)(x2d ? u1[m] : ACT[xo + 16])) : (short)0;
+      }
+      acc[t] = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, wl, acc[t]);
+      acc[t] = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, wh, acc[t]);
+    }
+  }
+#pragma unroll
+  for (int t = 0; t < 2; ++t)
+#pragma unroll
+    for (int r = 0; r < 8; ++r) part[kq][s][t * 8 + r][lane] = acc[t][r];
+  barrier(CLK_LOCAL_MEM_FENCE);
+#pragma unroll
+  for (int e = 0; e < 2; ++e) {
+    const int r = sg + e * KSU * Q4_HC_S;
+    if (r >= M) break;
+    float total = 0.0f;
+#pragma unroll
+    for (int s2 = 0; s2 < Q4_HC_S; ++s2) {
+      float g = part[0][s2][r][lane];
+#pragma unroll
+      for (int q = 1; q < KSU; ++q) g += part[q][s2][r][lane];
+      const float gated = rbf(sigmoid_f(rbf(g)));
+      const float nv = fold ? bf2f(f2bf(bf2f(nvr[e][s2]) * rvr[e][s2] * scl[s2])) : bf2f(nvr[e][s2]);
+      total += rbf(gated * nv);
+    }
+    const float m = rbf(total / (float)Q4_HC_S);
+    MIXED[(long)r * Q4_HC_D + d] = f2bf(m);
+    if (X16) X16[(long)r * Q4_HC_D + d] = convert_half(m);
+  }
+  if (XS != 0 && get_group_id(0) == 0)
+    for (int t = tid; t < M * Q4_HC_XS; t += 16 * KSU * Q4_HC_S) {
+      const int r = t / Q4_HC_XS, i = t % Q4_HC_XS;
+      float sum = 0.0f;
+      for (int k = 0; k < 32; ++k) { const float a2 = bf2f(ACT[(long)r * Q4_HC_LOW + i * 32 + k]); sum += a2 * a2; }
+      XS[(long)r * Q4_HC_XS + i] = sum;
+    }
+}
+
 // ---- keepWindows in two launches a card: every (window, GDN layer) entry of TAB (10 u64 each: Q, K, V, G, BETA, S,
 // CIN, P, kept rows, 0) at once. gdn_keep_step: gdn_step's recurrence over the entry's kept rows, the stream's state
 // in place (grid 16, GV, entries); gdn_keep_conv: the conv window moved over them (grid n / 256, entries).

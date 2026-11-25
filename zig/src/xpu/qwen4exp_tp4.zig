@@ -310,6 +310,9 @@ pub const Gen4 = struct {
         // under the single-card control's); XMX decode with plain experts and 256-key slices passes. Q4_ATTN_S64=1 /
         // Q4_EXP_KS=1 bring the failed forms back for A/B work.
         dv.attn_split64 = std.c.getenv("Q4_ATTN_S64") != null;
+        // the decode HC kernels from hc.cl's 128-register image (twice the threads an EU, the same source: the same
+        // bits), read when the cards open: Q4_HC_G128=1
+        dv.hc_g128 = envOn("Q4_HC_G128");
         const g = try gpa.create(Gen4);
         g.* = .{ .c = c, .tp = undefined, .dr = undefined, .vs = undefined, .layers = undefined, .mixW = undefined, .cd = undefined, .evs = undefined };
         g.xcheck = std.c.getenv("Q4_TP_XCHECK") != null;
@@ -347,6 +350,12 @@ pub const Gen4 = struct {
         dv.hc_up2 = std.c.getenv("Q4_HC_UP1") == null;
         dv.hc_fuse = std.c.getenv("Q4_HC_UNFUSED") == null;
         dv.upmix1 = std.c.getenv("Q4_HC_UPMIX1") != null;
+        // the decode HC readout in fewer launches, the default kernels' values (dv.HcPmx): Q4_HC_PMX=u (the up-mix's
+        // weights in flight first), =1 (the pre-mix with hc_act324 in its epilogue + that up-mix), =s2 / =s4 (the
+        // pre-mix's K slices over 2 / 4 work-groups a column block, then hc_act324s); Q4_HC_NORMF=1 with 1 / s2 / s4:
+        // the readout normalizes on the fly and the writeback stops at hc_wb_pss4. Off until measured
+        dv.hc_pmx = if (std.c.getenv("Q4_HC_PMX")) |v| (if (std.mem.eql(u8, std.mem.span(v), "1")) .fused else std.meta.stringToEnum(dv.HcPmx, std.mem.span(v)) orelse .off) else .off;
+        dv.hc_normf = envOn("Q4_HC_NORMF") and (dv.hc_pmx == .fused or dv.hc_pmx == .s2 or dv.hc_pmx == .s4);
         // batched decode rows past 16 keep their one-row bits (dv.dec_rows): on, Q4_ROWS_OLD=1 the old picks; their
         // A/Bs: Q4_ROWS_SLM64=1 (x4k32 / x8k16 in one launch), Q4_HC_UPMIX_SLAB=1 (hc_upmix_x4 a 16-row slab)
         dv.dec_rows_on = std.c.getenv("Q4_ROWS_OLD") == null;
