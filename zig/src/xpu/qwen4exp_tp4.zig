@@ -1495,8 +1495,10 @@ fn attnCard(g: *Gen4, r: usize, li: usize, rows: usize, pos0: usize) !void {
     });
     const ns = attnSlices(q);
     const mtl = cd.mt[li] orelse return error.NotLoaded;
-    // a prompt chunk (more than T rows: never a decode step, a verify window or a recorded graph) on the XMX
-    const pf = pf_attn > 0 and rows > T and d.k.attn_pf != null;
+    // a prompt chunk (more than T rows: never a decode step, a verify window or a recorded graph) on the XMX; not in
+    // a prompt with images (g.vis): the image path's gates ran on attn_decode, and attn_pf failed the image set
+    // (Nov 25: the price image "19.99" read "10.99"; fp32 reads "19.99", its margin 0.18 at the flipped digit)
+    const pf = pf_attn > 0 and rows > T and d.k.attn_pf != null and g.vis == null;
     if (pf and r == 0 and pf_check != null and pf_check.? == pos0) {
         try pfCheck(d, a, q, mtl, li, rows, pos0, ns, sparse);
     } else try attnSlicesRun(d, a, q, mtl, rows, ns, sparse, pf);
