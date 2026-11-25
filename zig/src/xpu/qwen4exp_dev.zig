@@ -849,6 +849,9 @@ fn tileArgs(x: *anyopaque, k: usize, rows: usize, n: usize, out_mode: i32, yld: 
 ///  - Q4_TF_SMALL=<MT><NC> (e.g. 21): the shapes whose tile2 grid holds fewer than Q4_TF_SG sub-groups (default 512,
 ///    half a 256-GRF wave of 1,024): the HC pre-mix (M 256, N 324, K 10240: 96), 320 x 2560 (384), 256 x 2560 (256);
 ///  - Q4_TF_BIG=<MT><NC> (e.g. 82: 64-row tiles, an MXFP8 B tile decoded once for 8 DPAS): every other tile shape;
+///  - Q4_TF_SMALL_MX / Q4_TF_BIG_MX: the same for the MXFP8 GEMMs alone (default: Q4_TF_SMALL / Q4_TF_BIG);
+///  - Q4_TF_PF=<steps> (e.g. 8): small shapes' tf launches prefetch their operands that many 16-k steps ahead (2D cache
+///    prefetches; Q4_TF_PF_BIG the same for the others);
 ///  - Q4_TF_MXT=1: the MXFP8 weights by transposed 2D reads (gemm_mx_tf*t; tf82t_f16 spills, so f16 at MT 8 keeps w);
 ///  - Q4_TF_ST2D=1: the outputs by 2D block writes where Y allows (64-byte base, 16-byte multiple pitch and width);
 ///  - Q4_SPLITK=S (2..16; CPU-gated: S partial sums added in order, not one chain): small grids at K >= Q4_SPLITK_KMIN
@@ -862,6 +865,10 @@ pub fn tfName(comptime fam: []const u8, comptime c: TfCfg, comptime wt: []const 
 }
 pub var tf_small: ?usize = null;
 pub var tf_big: ?usize = null;
+pub var tf_small_mx: ?usize = null;
+pub var tf_big_mx: ?usize = null;
+pub var tf_pf: usize = 0;
+pub var tf_pf_big: usize = 0;
 pub var tf_sg: usize = 512;
 pub var tf_mxt = false;
 pub var tf_st2d = false;
@@ -894,6 +901,10 @@ pub fn tfInitEnv() void {
     }.f;
     tf_small = cfg("Q4_TF_SMALL");
     tf_big = cfg("Q4_TF_BIG");
+    tf_small_mx = if (std.c.getenv("Q4_TF_SMALL_MX") != null) cfg("Q4_TF_SMALL_MX") else tf_small;
+    tf_big_mx = if (std.c.getenv("Q4_TF_BIG_MX") != null) cfg("Q4_TF_BIG_MX") else tf_big;
+    tf_pf = @min(1 << 20, num("Q4_TF_PF", 0));
+    tf_pf_big = @min(1 << 20, num("Q4_TF_PF_BIG", 0));
     tf_sg = num("Q4_TF_SG", 512);
     tf_mxt = num("Q4_TF_MXT", 0) == 1;
     tf_st2d = num("Q4_TF_ST2D", 0) == 1;
@@ -920,7 +931,8 @@ fn tfScratch(d: *Dev, p: *?*anyopaque, len: *usize, want: usize, cap: usize) ?*a
 fn tfTry(d: *Dev, wf16: bool, x: *anyopaque, w: *anyopaque, s: ?*anyopaque, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize) !bool {
     const small = ((rows + 63) / 64) * ((n + 127) / 128) * 8 < tf_sg;
     const nz: usize = if (small and splitk > 1 and k >= splitk_kmin and k % 32 == 0) splitk else 1;
-    const ci = (if (small) tf_small else tf_big) orelse (if (nz > 1) TF_SPLIT_DEFAULT else return false);
+    const pick = if (s == null) (if (small) tf_small else tf_big) else (if (small) tf_small_mx else tf_big_mx);
+    const ci = pick orelse (if (nz > 1) TF_SPLIT_DEFAULT else return false);
     const c = TF_CFGS[ci];
     // the 2D reads: X as tile2 (64-byte base, pitch k * 2 a 16-byte multiple of >= 64); 16-bit or 't' weights the same
     if (@intFromPtr(x) % 64 != 0 or (k * 2) % 16 != 0 or k * 2 < 64) return false;
@@ -944,8 +956,10 @@ fn tfTry(d: *Dev, wf16: bool, x: *anyopaque, w: *anyopaque, s: ?*anyopaque, y: *
         ld = n;
         ran("splitk");
     }
-    const flags: i32 = @intFromBool(st2d(yy, om, ld, n));
-    if (flags != 0) ran("tf_st2d");
+    const pf = if (small) tf_pf else tf_pf_big;
+    const flags: i32 = @as(i32, @intFromBool(st2d(yy, om, ld, n))) | (if (pf > 0) @as(i32, @intCast(2 | (pf << 8))) else 0);
+    if (flags & 1 != 0) ran("tf_st2d");
+    if (flags & 2 != 0) ran("tf_pf");
     if (s == null) ran("tf_w16") else if (mxt) ran("tf_mxt") else ran("tf_mx");
     const ki: i32 = @intCast(k);
     const ri: i32 = @intCast(rows);
