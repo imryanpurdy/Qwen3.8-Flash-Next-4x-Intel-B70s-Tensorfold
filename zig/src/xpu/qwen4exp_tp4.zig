@@ -408,19 +408,22 @@ pub const Gen4 = struct {
         l1.qsa_x = if (std.c.getenv("Q4_QSA_X")) |v| (std.fmt.parseInt(u8, std.mem.span(v), 10) catch 0) else if (dv.xmx_on) 2 else 0;
         // the indexer's selection without a serial section (qsa_select2) and the decode / verify scores a sub-group a
         // block, a window's rows sharing each key read (qsa_scores_tw / _w): the same ids and sums by construction,
-        // off until their byte-compares; Q4_QSA_SEL=1, Q4_QSA_WIN=1 (Q4_QSA_WIN_Y=n: their grid's y size)
-        l1.qsa_sel = if (envOn("Q4_QSA_SEL")) 1 else 0;
-        l1.qsa_win = envOn("Q4_QSA_WIN");
+        // on by default: byte-identical on the 1,024-step, MTP-window, 16-stream and 64K-prompt compares (Nov 25), 64K
+        // chunk 310.2 -> 301.4 ms, 16-row step 31.0 -> 30.2 ms; Q4_QSA_SEL=0 / Q4_QSA_WIN=0 the old kernels
+        // (Q4_QSA_WIN_Y=n: their grid's y size)
+        l1.qsa_sel = if (envDef("Q4_QSA_SEL", true)) 1 else 0;
+        l1.qsa_win = envDef("Q4_QSA_WIN", true);
         l1.qsa_win_y = if (std.c.getenv("Q4_QSA_WIN_Y")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0 else 0;
         // prompt chunks' attention slices on the XMX (attn_pf, P exact) by default: the 4K gate PASS and the 64K
         // 1,024-step gate SHIP (Nov 25), 64K prefill 2,585 -> 2,876 tok/s; Q4_PF_ATTN=0 attn_decode, =2 / =1 P in
         // fewer bf16 pieces (not gated). Q4_PF_ATTN_CHECK=pos: both paths compared
         pf_attn = if (std.c.getenv("Q4_PF_ATTN")) |v| @min(3, std.fmt.parseInt(u8, std.mem.span(v), 10) catch 0) else if (dv.xmx_on) 3 else 0;
-        // the prompt chunk's GDN A/Bs (fn-pgdn), off by default: Q4_GDN_ROWS=1 gdn_pre_rows, Q4_GDN_STATE=<variant>,
-        // Q4_GDN_OUT=u gdn_out_u, Q4_GDN_PREP=u gdn_prep_u
-        gdn_rows = envOn("Q4_GDN_ROWS");
-        gdn_out_u = if (std.c.getenv("Q4_GDN_OUT")) |v| std.mem.eql(u8, std.mem.span(v), "u") else false;
-        gdn_prep_u = if (std.c.getenv("Q4_GDN_PREP")) |v| std.mem.eql(u8, std.mem.span(v), "u") else false;
+        // the prompt chunk's GDN (fn-pgdn): gdn_pre_rows, gdn_out_u and gdn_prep_u by default (each byte-identical on the
+        // 1,024-step compare, Nov 25; 64K chunk -6.3 ms, kernels 2.96 -> 2.62 / 2.40 -> 1.84 ms); Q4_GDN_ROWS=0,
+        // Q4_GDN_OUT=0, Q4_GDN_PREP=0 the old kernels. Q4_GDN_STATE=<variant> off (no gain)
+        gdn_rows = envDef("Q4_GDN_ROWS", true);
+        gdn_out_u = if (std.c.getenv("Q4_GDN_OUT")) |v| std.mem.eql(u8, std.mem.span(v), "u") else true;
+        gdn_prep_u = if (std.c.getenv("Q4_GDN_PREP")) |v| std.mem.eql(u8, std.mem.span(v), "u") else true;
         gdn_state_x = null;
         if (std.c.getenv("Q4_GDN_STATE")) |v| if (!std.mem.eql(u8, std.mem.span(v), "0")) {
             for (dv.GDN_STATE_X, 0..) |x, i| if (std.mem.eql(u8, std.mem.span(v), x.name)) {
