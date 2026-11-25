@@ -46,14 +46,14 @@ on the server. Greedy chats, thinking off, 256 tokens a reply.
 
 | Concurrent streams | Aggregate | Per stream | Each reply identical to the same request alone |
 | ---: | ---: | ---: | ---: |
-| 1 | 139.0 tok/s | 142.5 tok/s | 1/1 |
-| 4 | 176.7 tok/s | 45.9 tok/s | 4/4 |
-| 8 | 239.7 tok/s | 31.1 tok/s | 8/8 |
-| 16 | 363.4 tok/s | 23.9 tok/s | 16/16 |
+| 1 | 138.8 tok/s | 142.3 tok/s | 1/1 |
+| 4 | 220.0 tok/s | 63.6 tok/s | 4/4 |
+| 8 | 279.8 tok/s | 40.6 tok/s | 8/8 |
+| 16 | 368.2 tok/s | 24.2 tok/s | 16/16 |
 
-Single stream, 12 different chats one after another: 127.8 tok/s mean greedy; 120.4 tok/s sampled at the server's
-default sampling (temperature 1.0, top_k 20, top_p 0.95). MTP drafting runs up to 3 tokens ahead for one or two
-streams; from 3 streams it decodes plain. Sampled drafts are drawn from the MTP head's own distribution and kept by
+Single stream, 12 different chats one after another: 127.6 tok/s mean greedy; 121.3 tok/s sampled at the server's
+default sampling (temperature 1.0, top_k 20, top_p 0.95). MTP drafting runs up to 3 tokens ahead at every stream
+count whose windows fit one 16-row forward (at 16 streams each stream gets one plain row a round). Sampled drafts are drawn from the MTP head's own distribution and kept by
 speculative rejection sampling (min(1, p/q), the residual on a rejection), so sampled replies follow the model's
 distribution exactly (checked against MTP off on 1,000-seed samples a case); a seed's reply can differ with load.
 
