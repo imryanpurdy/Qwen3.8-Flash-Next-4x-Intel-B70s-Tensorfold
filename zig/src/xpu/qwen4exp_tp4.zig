@@ -323,16 +323,16 @@ pub const Gen4 = struct {
         if (xmx_env) for (kxv_vars, 0..) |kv, i| if (std.mem.eql(u8, kv.name, "b1")) {
             kxv_sel = i;
         };
-        if (std.c.getenv("Q4_KXV")) |v| if (std.mem.eql(u8, std.mem.span(v), "0")) {
+        if (std.c.getenv("Q4_KXV")) |v| {
             kxv_sel = null;
-        } else {
-            kxv_sel = null;
-            for (kxv_vars, 0..) |kv, i| if (std.mem.eql(u8, std.mem.span(v), kv.name)) {
-                kxv_sel = i;
-            };
-            if (kxv_sel == null) {
-                std.debug.print("Q4_KXV={s}: no such variant\n", .{std.mem.span(v)});
-                return error.BadKxv;
+            if (!std.mem.eql(u8, std.mem.span(v), "0")) {
+                for (kxv_vars, 0..) |kv, i| if (std.mem.eql(u8, std.mem.span(v), kv.name)) {
+                    kxv_sel = i;
+                };
+                if (kxv_sel == null) {
+                    std.debug.print("Q4_KXV={s}: no such variant\n", .{std.mem.span(v)});
+                    return error.BadKxv;
+                }
             }
         }
         l1.plan_scan = std.c.getenv("Q4_PLAN_SCAN") != null;
