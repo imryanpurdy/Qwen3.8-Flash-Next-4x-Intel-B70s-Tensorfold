@@ -321,9 +321,10 @@ pub const Gen4 = struct {
         // prompt chunks' indexer scores on the XMX (qsa_scores_x2) by default: the 64K 1,024-step gate SHIP (Nov 24),
         // 64K prefill 1,756 -> 2,588 tok/s; Q4_QSA_X=0 the scalar scores
         l1.qsa_x = if (std.c.getenv("Q4_QSA_X")) |v| (std.fmt.parseInt(u8, std.mem.span(v), 10) catch 0) else if (dv.xmx_on) 2 else 0;
-        // prompt chunks' attention slices on the XMX (attn_pf): off by default, a different summation order (CPU-gated);
-        // Q4_PF_ATTN=3 / 2 / 1: P in that many bf16 pieces (3 is P exactly). Q4_PF_ATTN_CHECK=pos: both paths compared
-        pf_attn = if (std.c.getenv("Q4_PF_ATTN")) |v| @min(3, std.fmt.parseInt(u8, std.mem.span(v), 10) catch 0) else 0;
+        // prompt chunks' attention slices on the XMX (attn_pf, P exact) by default: the 4K gate PASS and the 64K
+        // 1,024-step gate SHIP (Nov 25), 64K prefill 2,585 -> 2,876 tok/s; Q4_PF_ATTN=0 attn_decode, =2 / =1 P in
+        // fewer bf16 pieces (not gated). Q4_PF_ATTN_CHECK=pos: both paths compared
+        pf_attn = if (std.c.getenv("Q4_PF_ATTN")) |v| @min(3, std.fmt.parseInt(u8, std.mem.span(v), 10) catch 0) else if (dv.xmx_on) 3 else 0;
         pf_check = if (std.c.getenv("Q4_PF_ATTN_CHECK")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch null else null;
         dv.mxr_wide = if (std.c.getenv("Q4_MXR_WIDE") != null) 1 else 0;
         dv.mx_dpas = if (std.c.getenv("Q4_MX_DPAS")) |v| std.fmt.parseInt(u8, std.mem.span(v), 10) catch 1 else 0;
@@ -1503,7 +1504,7 @@ fn attnCard(g: *Gen4, r: usize, li: usize, rows: usize, pos0: usize) !void {
     try dv.gemmMx(d, a.h, (L.awo orelse return error.NotLoaded), sendBuf(g, r), rows, D, OD_L, 0, D, true);
 }
 
-/// Q4_PF_ATTN=n (0, off, the default): a prompt chunk's attention slices through attn_pf (decode.cl) instead of
+/// Q4_PF_ATTN=n (3 the default with the XMX; 0 off): a prompt chunk's attention slices through attn_pf (decode.cl) instead of
 /// attn_decode, P in n bf16 pieces (3: P exactly, 2: ~16 bits, 1: bf16). The same slices, PM / PL / PO and merge;
 /// each key's K/V read once a row instead of once a query part, DPAS for S and P V. A different summation order
 /// than attn_decode's key-serial chain, so it is gated on the CPU reference, not on bits.
