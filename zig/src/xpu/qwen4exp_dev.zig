@@ -937,7 +937,7 @@ fn tfTry(d: *Dev, wf16: bool, x: *anyopaque, w: *anyopaque, s: ?*anyopaque, y: *
     const c = TF_CFGS[ci];
     // the 2D reads: X as tile2 (64-byte base, pitch k * 2 a 16-byte multiple of >= 64); 16-bit or 't' weights the same
     if (@intFromPtr(x) % 64 != 0 or (k * 2) % 16 != 0 or k * 2 < 64) return false;
-    const mxt = s != null and tf_mxt and @intFromPtr(w) % 64 == 0;
+    const mxt = s != null and tf_mxt and @intFromPtr(w) % 64 == 0 and k >= 64; // the 2D read: width and pitch k bytes
     if (s == null and @intFromPtr(w) % 64 != 0) return false;
     const kern = if (s == null) d.k.tf_w16[ci][@intFromBool(wf16)] else d.k.tf_mx[ci][@intFromBool(mxt)][@intFromBool(wf16)];
     const groups: ze.GroupCount = .{ .x = @intCast(((rows + 8 * c.mt - 1) / (8 * c.mt) * ((n + 16 * c.nc - 1) / (16 * c.nc)) + 7) / 8), .y = @intCast(nz) };
