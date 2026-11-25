@@ -3542,6 +3542,13 @@ fn streamPrompt(base: []const u8, sl: usize) ![]u8 {
     return std.fmt.allocPrint(gpa, "{s}{s} (Reader {d}.)", .{ base, w, sl });
 }
 
+/// Q4_MTP_DUMP: each of `n` rows' logits as one u64 (FNV-1a of its bytes).
+fn mtpDumpRows(fd: std.c.fd_t, pl: []const f32, n: usize) !void {
+    var h: [MAXR]u64 = undefined;
+    for (0..n) |w| h[w] = std.hash.Fnv1a_64.hash(std.mem.sliceAsBytes(pl[w * VOCAB ..][0..VOCAB]));
+    try writeAll(fd, std.mem.sliceAsBytes(h[0..n]));
+}
+
 /// Q4_MTP_GEN=k (with Q4_MTP=1, Q4_SLOTS=N, Q4_GEN_TOKENS=steps): N prompts decoded greedily one row a step (the
 /// reference), then again with the head drafting k tokens a round into verify windows of k + 1 rows. The
 /// drafted run's tokens must be the reference's (losslessness end to end); prints acceptance by depth and tok/s.
@@ -3571,6 +3578,13 @@ fn runMtp(g: *Gen4, tok: anytype, base: []const u8, k: usize, steps: usize) !voi
     var acc_depth: [8]usize = @splat(0);
     var rounds: usize = 0;
     var bad: usize = 0;
+    // Q4_MTP_DUMP=path: every batched forward's rows (the plain 16-row steps, then the drafted verify windows) as a
+    // 64-bit FNV-1a of each row's logits, in order: two builds' files compare byte for byte (the verify windows run
+    // with their logits copied out, which their graphs do anyway; the picks still come from best_rows)
+    const mdump: ?std.c.fd_t = if (std.c.getenv("Q4_MTP_DUMP")) |v| try openOut(std.mem.span(v)) else null;
+    defer if (mdump) |fd| {
+        _ = std.c.close(fd);
+    };
     for (0..2) |phase| {
         for (0..N) |sl| {
             try g.select(sl);
@@ -3611,6 +3625,7 @@ fn runMtp(g: *Gen4, tok: anytype, base: []const u8, k: usize, steps: usize) !voi
                 const t0 = l1.nowNs();
                 try forwardMulti(g, rows[0..N], pl[0 .. N * VOCAB]);
                 ns_plain += l1.nowNs() - t0;
+                if (mdump) |fd| try mtpDumpRows(fd, pl, N);
                 for (0..N) |sl| ref[sl * (steps + 1) + st + 1] = l1.argmaxRow(pl[sl * VOCAB ..][0..VOCAB], 0, VOCAB);
             }
             continue;
@@ -3650,10 +3665,11 @@ fn runMtp(g: *Gen4, tok: anytype, base: []const u8, k: usize, steps: usize) !voi
                 nr += k + 1;
             }
             const t0 = l1.nowNs();
-            g.full_logits = false;
+            g.full_logits = mdump != null;
             defer g.full_logits = true;
             try forwardMulti(g, rows[0..nr], pl[0 .. nr * VOCAB]);
             ns_fwd += l1.nowNs() - t0;
+            if (mdump) |fd| try mtpDumpRows(fd, pl, nr);
             var keep: [MAXS]usize = undefined;
             var hr: [MAXR]Row = undefined;
             var nh: usize = 0;
