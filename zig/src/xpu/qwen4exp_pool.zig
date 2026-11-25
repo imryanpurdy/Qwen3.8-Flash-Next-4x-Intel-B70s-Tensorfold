@@ -89,6 +89,10 @@ pub const Pool = struct {
     held: [MAXS][MAXL][KINDS]usize = @splat(@splat(@splat(0))), // pages each buffer had when it spilled
     spill_pages: [MAXS]usize = @splat(0), // their total a card
     resume_need: [MAXS]usize = @splat(0), // the hard need it resumes with
+    // pinned host the spills may hold over the four cards (the server's spill budget; a spill past it is refused
+    // before any page leaves), and what they hold now (the mapper's; atomics)
+    host_cap: usize = std.math.maxInt(usize),
+    host_held: usize = 0,
     spills: u64 = 0,
     spill_ns: u64 = 0,
     resumes: u64 = 0,
@@ -100,6 +104,8 @@ pub const Pool = struct {
     maps: u64 = 0,
     map_ns: u64 = 0,
     delay_ns: u64 = 0, // TF_FLASH_SPILL_DELAY_MS (tests only): a held working state, so cancels land inside it
+    resume_old: bool = false, // TF_FLASH_RESUME_OLD=1: a resume takes pages as it maps them, a shortfall loses it
+    spill_all: bool = false, // TF_FLASH_SPILL_ALL=1: a spill copies every mapped page, not only its stream's need
     gpa: std.mem.Allocator,
 
     pub fn init(gpa: std.mem.Allocator, devs: [R]*dv.Dev, ctx: usize, nslots: usize, nlayers: usize) !Pool {
@@ -219,6 +225,14 @@ pub const Pool = struct {
             p.delay_ns = (std.fmt.parseInt(u64, std.mem.span(v), 10) catch 0) * std.time.ns_per_ms;
             std.log.warn("kv pool: TF_FLASH_SPILL_DELAY_MS: every spill and resume holds its working state {d} ms (tests only)", .{p.delay_ns / std.time.ns_per_ms});
         }
+        if (std.c.getenv("TF_FLASH_RESUME_OLD")) |v| if (std.mem.eql(u8, std.mem.span(v), "1")) {
+            p.resume_old = true;
+            std.log.warn("kv pool: TF_FLASH_RESUME_OLD=1: a resume that finds the pool short loses its stream (the old path)", .{});
+        };
+        if (std.c.getenv("TF_FLASH_SPILL_ALL")) |v| if (std.mem.eql(u8, std.mem.span(v), "1")) {
+            p.spill_all = true;
+            std.log.warn("kv pool: TF_FLASH_SPILL_ALL=1: a spill copies every page its slot maps (the old size)", .{});
+        };
         for (0..R) |r| p.lists[r] = try p.devs[r].g.immediate(1, 0); // the copy engine: fills beside the rounds
         p.thread = try std.Thread.spawn(.{}, run, .{p});
     }
@@ -241,12 +255,14 @@ pub const Pool = struct {
 
     /// One page mapped for the neediest slot below its target; false: nothing to do (or no page to be had).
     fn step(p: *Pool) !bool {
-        for (0..p.nslots) |sl| switch (@atomicLoad(Spill, &p.spill[sl], .seq_cst)) {
+        // spills before resumes: a spill frees the pages a resume takes (one tried first would count them held);
+        // TF_FLASH_RESUME_OLD keeps one pass in slot order
+        for ([_]bool{ true, false }) |spills_only| for (0..p.nslots) |sl| switch (@atomicLoad(Spill, &p.spill[sl], .seq_cst)) {
             .out_req => if (@cmpxchgStrong(Spill, &p.spill[sl], .out_req, .out_working, .seq_cst, .seq_cst) == null) {
                 p.spillOut(sl);
                 return true;
             },
-            .in_req => if (@cmpxchgStrong(Spill, &p.spill[sl], .in_req, .in_working, .seq_cst, .seq_cst) == null) {
+            .in_req => if (spills_only == p.resume_old and @cmpxchgStrong(Spill, &p.spill[sl], .in_req, .in_working, .seq_cst, .seq_cst) == null) {
                 const ok = p.resumeIn(sl) catch |e| blk: {
                     std.log.err("kv pool: slot {d}'s resume failed ({s}): the stream is lost", .{ sl, @errorName(e) });
                     p.freeHost(sl);
@@ -410,8 +426,14 @@ pub const Pool = struct {
     fn freeHost(p: *Pool, sl: usize) void {
         for (0..R) |r| if (p.host[sl][r]) |h| {
             _ = p.devs[r].g.api.zeMemFree(p.devs[r].g.context, h);
+            _ = @atomicRmw(usize, &p.host_held, .Sub, p.spill_pages[sl] * PAGE, .seq_cst);
         };
         p.host[sl] = @splat(null);
+    }
+
+    /// Pinned host bytes the spills hold now, over the four cards.
+    pub fn hostHeld(p: *const Pool) usize {
+        return @atomicLoad(usize, &p.host_held, .seq_cst);
     }
 
     /// spillOutPages, with its failures turned into states: refused (failed) while every page is still in place,
@@ -424,6 +446,9 @@ pub const Pool = struct {
                 std.log.err("kv pool: slot {d}'s spill broke while unmapping ({s}): the stream is lost", .{ sl, @errorName(e) });
                 @atomicStore(usize, &p.extent[sl], p.listExtent(sl), .seq_cst);
                 @atomicStore(Spill, &p.spill[sl], .lost, .seq_cst);
+            } else if (e == error.HostBudgetFull) {
+                std.log.warn("kv pool: slot {d}'s spill refused: the host spill budget is full ({d} of {d} MiB held): it stays on the cards", .{ sl, p.hostHeld() >> 20, @atomicLoad(usize, &p.host_cap, .seq_cst) >> 20 });
+                @atomicStore(Spill, &p.spill[sl], .failed, .seq_cst);
             } else {
                 std.log.err("kv pool: slot {d}'s spill refused ({s}): it stays on the cards", .{ sl, @errorName(e) });
                 @atomicStore(Spill, &p.spill[sl], .failed, .seq_cst);
@@ -434,13 +459,20 @@ pub const Pool = struct {
     fn spillOutPages(p: *Pool, sl: usize, unmapping: *bool) !void {
         const t0 = nowNs();
         var n: usize = 0;
+        // the pages under its hard need (every row a forward touched; pages above it are what steal takes from a
+        // running stream, so none holds its state): the mapper's pages ahead and an earlier stream's surplus are
+        // freed, not copied
+        const keep = p.resume_need[sl];
         for (0..p.nlayers) |pl| for (0..KINDS) |k| {
-            p.held[sl][pl][k] = p.pages[sl][pl][k][0].items.len;
+            const len = p.pages[sl][pl][k][0].items.len;
+            p.held[sl][pl][k] = if (p.spill_all) len else @min(len, pagesOf(k, keep));
             n += p.held[sl][pl][k];
         };
+        if (@atomicLoad(usize, &p.host_held, .seq_cst) + n * PAGE * R > @atomicLoad(usize, &p.host_cap, .seq_cst)) return error.HostBudgetFull;
         p.spill_pages[sl] = n;
         if (n > 0) for (0..R) |r| {
             p.host[sl][r] = try p.hostAlloc(r, n * PAGE); // every card's buffer before any copy
+            _ = @atomicRmw(usize, &p.host_held, .Add, n * PAGE, .seq_cst);
         };
         if (n > 0) for (0..R) |r| {
             const d = p.devs[r];
@@ -479,14 +511,33 @@ pub const Pool = struct {
         @atomicStore(Spill, &p.spill[sl], .out, .seq_cst);
     }
 
-    /// The spilled slot's pages back (false: not enough pages yet; the decode thread asked too early).
+    /// Pages steal may take from slot `o` now: every page above its hard need while its pages cover that need,
+    /// none while they do not (a page gone would lower its extent further below it, which steal refuses).
+    fn stealable(p: *const Pool, o: usize) usize {
+        if (@atomicLoad(Spill, &p.spill[o], .seq_cst) != .none) return 0;
+        const h = @atomicLoad(usize, &p.hard[o], .seq_cst);
+        if (p.listExtent(o) < h) return 0;
+        var n: usize = 0;
+        for (0..p.nlayers) |pl| for (0..KINDS) |k| {
+            n += p.pages[o][pl][k][0].items.len -| pagesOf(k, h);
+        };
+        return n;
+    }
+
+    /// The spilled slot's pages back (false: not enough pages yet; the decode thread asked too early, or a slot's
+    /// need grew while the pages were gathered: the stream stays on the host tier, its copy whole, and asks again).
     fn resumeIn(p: *Pool, sl: usize) !bool {
         const n = p.spill_pages[sl];
         // pages to be had: free, unmade, other slots' pages above their hard needs (what steal takes)
         var have = p.free[0].items.len + (p.capacity -| p.created);
         if (have < n) {
             for (0..p.nslots) |o| {
-                if (o == sl or @atomicLoad(Spill, &p.spill[o], .seq_cst) != .none) continue;
+                if (o == sl) continue;
+                if (!p.resume_old) {
+                    have += p.stealable(o);
+                    continue;
+                }
+                if (@atomicLoad(Spill, &p.spill[o], .seq_cst) != .none) continue;
                 const h = @atomicLoad(usize, &p.hard[o], .seq_cst); // what steal may take: above the hard need
                 for (0..p.nlayers) |pl| for (0..KINDS) |k| {
                     have += p.pages[o][pl][k][0].items.len -| pagesOf(k, h);
@@ -499,6 +550,21 @@ pub const Pool = struct {
             std.log.info("kv pool: slot {d} resuming (held {d} ms)", .{ sl, p.delay_ns / std.time.ns_per_ms });
             sleepNs(p.delay_ns);
         }
+        // every page in the free list before any is mapped: the decode thread raises other slots' hard needs
+        // meanwhile (a prompt's pass, a decode step), so the count above can fall short; then the pages taken stay
+        // free (surplus to whoever needs them), nothing of this slot has moved, and the resume waits
+        if (!p.resume_old) for (0..R) |r| try p.free[r].ensureTotalCapacity(p.gpa, n);
+        if (!p.resume_old) while (p.free[0].items.len < n) {
+            var hs: [R]ze.H = undefined;
+            if (p.created < p.capacity) {
+                for (0..R) |r| hs[r] = try p.devs[r].g.physicalPage(&p.vm, PAGE);
+                p.created += 1;
+            } else if (!try p.steal(sl, &hs)) {
+                std.log.warn("kv pool: slot {d}'s resume is {d} pages short (a stream's need grew): it stays on the host tier", .{ sl, n - p.free[0].items.len });
+                return false;
+            }
+            for (0..R) |r| p.free[r].appendAssumeCapacity(hs[r]);
+        };
         for (0..p.nlayers) |pl| for (0..KINDS) |k| {
             for (0..p.held[sl][pl][k]) |i| {
                 var hs: [R]ze.H = undefined;
@@ -507,7 +573,7 @@ pub const Pool = struct {
                 } else if (p.created < p.capacity) {
                     for (0..R) |r| hs[r] = try p.devs[r].g.physicalPage(&p.vm, PAGE);
                     p.created += 1;
-                } else if (!try p.steal(sl, &hs)) return error.PoolFull; // counted above: cannot happen
+                } else if (!try p.steal(sl, &hs)) return error.PoolFull; // TF_FLASH_RESUME_OLD only: gathered above
                 for (0..R) |r| {
                     try ze.check(p.vm.zeVirtualMemMap(p.devs[r].g.context, dv.off(p.buf(r, sl, pl, k), i * PAGE), PAGE, hs[r], 0, 1));
                     try p.pages[sl][pl][k][r].append(p.gpa, hs[r]);

@@ -266,8 +266,12 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
             return null;
         }
         h.back.spill_budget = spill;
+        // the pool refuses a spill past it before any page leaves (the lanes' admission and victims are priced
+        // against the same budget first, so a refusal is a backstop)
+        if (runner.kvPool()) |p| @atomicStore(usize, &p.host_cap, spill, .seq_cst);
+        const long = @as(u64, runner.poolStreamPages(125_000 + fq.pool.SLACK)) * fq.pool.PAGE * 4;
+        std.log.info("flash-next-xpu: pinned host at boot: {d:.1} GiB available, less the {d:.1} GiB prompt-cache tier and a 20 GiB floor: KV spills up to {d:.1} GiB (four cards; a 125K stream spills {d:.2} GiB)", .{ @as(f64, @floatFromInt(avail)) / (1 << 30), @as(f64, @floatFromInt(host_budget)) / (1 << 30), @as(f64, @floatFromInt(spill)) / (1 << 30), @as(f64, @floatFromInt(long)) / (1 << 30) });
     }
-    std.log.info("flash-next-xpu: KV spills to pinned host up to {d:.1} GiB (four cards)", .{@as(f64, @floatFromInt(h.back.spill_budget)) / (1 << 30)});
     if (runner.hasHead()) {
         try h.back.measure(); // the depth rule prices drafts against the windows' and the head's measured ms
         std.log.info("flash-next-xpu: MTP head, a pass {d:.2} ms; windows 1-{d} rows {d:.1}-{d:.1} ms", .{ h.back.head_ms, h.back.timed, h.back.costs[0].ms, h.back.costs[h.back.timed - 1].ms });

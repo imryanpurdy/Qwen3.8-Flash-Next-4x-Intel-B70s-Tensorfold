@@ -53,9 +53,16 @@ fn poolChecks(b: *std.Build, target: std.Build.ResolvedTarget, test_step: *std.B
     const lanes = b.createModule(.{ .root_source_file = b.path("zig/src/core/lanes/lanes.zig"), .target = target, .optimize = .Debug, .link_libc = true });
     const api = b.createModule(.{ .root_source_file = b.path("zig/src/core/engine_api.zig"), .target = target, .optimize = .Debug, .link_libc = true, .imports = &.{.{ .name = "lanes", .module = lanes }} });
     const checks = b.createModule(.{ .root_source_file = b.path("zig/src/core/kv_pool_checks.zig"), .target = target, .optimize = .Debug, .link_libc = true, .imports = &.{ .{ .name = "kv_pool", .module = pool }, .{ .name = "engine_api", .module = api }, .{ .name = "lanes", .module = lanes } } });
-    const step = b.step("test-kv-pool", "The KV page pool: layout, leases, injected failures, the paged store and lane-host admission");
+    const step = b.step("test-kv-pool", "The KV page pool: layout, leases, injected failures, the paged store and lane-host admission; the TP4 pool's resumes");
     step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = pool })).step);
     step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = checks })).step);
+    // the TP4 engine's pool (qwen4exp_pool.zig) over fake cards: its resumes under a short pool
+    const ze = b.createModule(.{ .root_source_file = b.path("zig/src/xpu/ze.zig"), .target = target, .optimize = .Debug, .link_libc = true });
+    const flash = b.createModule(.{ .root_source_file = b.path("zig/src/xpu/qwen4exp_pool_test.zig"), .target = target, .optimize = .Debug, .link_libc = true, .imports = &.{.{ .name = "ze", .module = ze }} });
+    step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = flash })).step);
+    // the prompt cache's host-tier ledger (its drops must name what the caller frees)
+    const tier = b.createModule(.{ .root_source_file = b.path("zig/src/xpu/snap_host.zig"), .target = target, .optimize = .Debug });
+    step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = tier })).step);
     test_step.dependOn(step);
 }
 
