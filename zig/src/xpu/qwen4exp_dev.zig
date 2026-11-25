@@ -943,13 +943,15 @@ pub fn vCfgByName(cfgs: []const VCfg, name: []const u8) ?usize {
     return null;
 }
 /// Off by default (null): Q4_MXV / Q4_W16V name the config for every shape, Q4_MXV_NARROW / Q4_W16V_NARROW one for
-/// outputs under 1,024 columns (default: the same); Q4_MXV_MAX=n the row ceiling (32: the decode steps; 64 for
-/// 16 streams x 4-row windows, which today take the prompt tiles); Q4_MXV_PF=1 the weight-range cache prefetch.
+/// outputs under 1,024 columns (default: the same); Q4_MXV_PF=1 the weight-range cache prefetch. Q4_MXV_MAX=n the
+/// row ceiling, 16 by default: every step the server forms today (MAXS 16), where the v path gives today's bits
+/// exactly. 32 / 64 (16 streams x 4-row windows) also take 17..n-row launches, prompt tails among them, from x4k8 /
+/// the prompt tiles to the solo bits: a sum-order change against today there (the CPU-reference gate).
 pub var mxv_wide: ?usize = null;
 pub var mxv_narrow: ?usize = null;
 pub var w16v_wide: ?usize = null;
 pub var w16v_narrow: ?usize = null;
-pub var v_max_rows: usize = 32;
+pub var v_max_rows: usize = 16;
 pub var v_flags: i32 = 0;
 pub fn vInitEnv() void {
     const get = struct {
@@ -964,13 +966,14 @@ pub fn vInitEnv() void {
     mxv_narrow = get(&MXV_CFGS, "Q4_MXV_NARROW") orelse mxv_wide;
     w16v_wide = get(&W16V_CFGS, "Q4_W16V");
     w16v_narrow = get(&W16V_CFGS, "Q4_W16V_NARROW") orelse w16v_wide;
-    if (std.c.getenv("Q4_MXV_MAX")) |v| v_max_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 32;
+    if (std.c.getenv("Q4_MXV_MAX")) |v| v_max_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 16;
     v_flags = if (std.c.getenv("Q4_MXV_PF") != null) 1 else 0;
 }
 /// The v config and KS class for a launch, or null for today's path. A pure function of (rows, n, k, the operands'
 /// alignment, the switches), as a recorded graph needs. KS by K as xmxPick (4 under 1,024, 16 to 8,191, 32 past),
-/// so rows <= 16 keep today's bits exactly; the activations must allow 2D block reads (X2D_OK), and the 2D weight
-/// reads and prefetch a 64-byte aligned weight base with a 16-byte multiple pitch. `wb` bytes a weight.
+/// so rows <= 16 keep today's bits exactly (past 16: the solo bits); the activations must allow 2D block reads
+/// (X2D_OK), and the 2D weight reads and prefetch a 64-byte aligned weight base with a 16-byte multiple pitch.
+/// `wb` bytes a weight.
 fn vPick(comptime cfgs: []const VCfg, comptime kss: []const usize, wide: ?usize, narrow: ?usize, x: *anyopaque, w: *anyopaque, rows: usize, n: usize, k: usize, wb: usize) ?struct { c: usize, s: usize } {
     if (!xmx_on or k % 32 != 0 or rows == 0 or rows > v_max_rows) return null;
     const c = (if (n < 1024) narrow else wide) orelse return null;

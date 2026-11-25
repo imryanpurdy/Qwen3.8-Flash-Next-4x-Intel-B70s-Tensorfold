@@ -290,8 +290,8 @@ pub const Gen4 = struct {
         dv.mx_m4 = std.c.getenv("Q4_MX_M2") == null;
         dv.mxr_on = std.c.getenv("Q4_MXR_OFF") == null;
         dv.xmx_on = if (std.c.getenv("Q4_XMX")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
-        // the gemm_*_v decode GEMMs (gemm_*_x's per-row sums at every row count, so batched rows keep the solo bits
-        // past 16 rows too): off until the probe picks configs; Q4_MXV / Q4_W16V (+ _NARROW, Q4_MXV_MAX, Q4_MXV_PF)
+        // the gemm_*_v decode GEMMs (gemm_*_x's per-row sums at every row count: today's bits to 16 rows, the solo
+        // bits past them with Q4_MXV_MAX): off until the probe picks configs; Q4_MXV / Q4_W16V (+ _NARROW, Q4_MXV_PF)
         dv.vInitEnv();
         // prompt tile GEMMs, on by default: the 16-bit tiles and the MXFP8 tile (rewritten to gemm_mx's arithmetic,
         // 2026-11-23) both give the plain path's bits (the 1,024-step gate's logits byte for byte), a prompt chunk
