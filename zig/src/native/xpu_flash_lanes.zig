@@ -559,6 +559,10 @@ pub const Lanes = struct {
             b.keepFree(old);
         }
         at.* = k;
+        var held: usize = 0;
+        for (b.host_kept) |x| held += @intFromBool(x != null);
+        const st = b.ledger.stats;
+        std.log.info("flash: prompt cache host tier: {d} states, {d} MiB of {d} MiB (demoted {d}, dropped and freed {d})", .{ held, st.host_bytes >> 20, b.ledger.host_budget >> 20, st.demotions, st.host_evictions });
         return true;
     }
 
