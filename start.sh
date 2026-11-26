@@ -174,9 +174,7 @@ fi
 # ---------------------------------------------------------------- 4. the server
 echo "== server"
 LOG=$STATE/serve.log
-# Q4_POVL=0: the prompt chunk's card-to-card exchanges stay on the push kernels; their copy-engine form (faster prefill)
-# is on in the engine by default but has not finished its mixed-load soak yet
-Q4_POVL=${Q4_POVL:-0} nohup "$BIN" serve "$CK" --tp 4 --host "$HOST" --port "$PORT" --name "$NAME" --context "$CONTEXT" --parallel "$PARALLEL" \
+nohup "$BIN" serve "$CK" --tp 4 --host "$HOST" --port "$PORT" --name "$NAME" --context "$CONTEXT" --parallel "$PARALLEL" \
   --prompt-cache-gib 2 --prompt-cache-host-gib "$HOST_CACHE" --no-update-check "${VISION[@]}" > "$LOG" 2>&1 &
 echo $! > "$STATE/serve.pid"
 echo "  pid $(cat "$STATE/serve.pid"), log .state/serve.log; loading (1-3 min, longer on the first start while the page cache fills)"
