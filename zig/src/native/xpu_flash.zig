@@ -216,6 +216,17 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     // (~5 GiB) to stay available beside it, or it streams from the checkpoint (TF_FLASH_PLE_HOST=0: always streams).
     fq.ple.host_table = if (std.c.getenv("TF_FLASH_PLE_HOST")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
     fq.ple.host_reserve = gib(o.prompt_cache_host_gib, 0.0) + (25 << 30);
+    // fn-hostmt (off by default): TF_SRV_LOGITS=view a sampled verify's logits rows read in place from the recorded
+    // step's pinned plane (no host copy); =mt the copy on four threads. Before load: every graph records its layout
+    if (std.c.getenv("TF_SRV_LOGITS")) |v| {
+        const m = std.mem.span(v);
+        const mode: fq.Runner.SrvLogits = if (std.mem.eql(u8, m, "view")) .view else if (std.mem.eql(u8, m, "mt")) .mt else if (std.mem.eql(u8, m, "0") or std.mem.eql(u8, m, "off")) .off else {
+            problem.* = try std.fmt.allocPrint(a, "TF_SRV_LOGITS is view, mt or off, not {s}", .{m});
+            return null;
+        };
+        fq.Runner.srvLogits(mode);
+        std.log.info("flash: fn-hostmt: TF_SRV_LOGITS {s}", .{@tagName(mode)});
+    }
     const runner = fq.Runner.initFlashSlots(o.dir, context, 4, !resident, slots) catch |err| {
         problem.* = try std.fmt.allocPrint(a, "the XPU engine could not load {s}: {s}", .{ o.dir, @errorName(err) });
         return null;

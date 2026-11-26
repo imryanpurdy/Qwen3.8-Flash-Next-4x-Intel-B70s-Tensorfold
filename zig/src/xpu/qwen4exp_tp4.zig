@@ -202,6 +202,84 @@ pub var srv_on = false;
 pub var srv_ns: [@typeInfo(SrvPart).@"enum".field_names.len]i64 = @splat(0);
 pub var srv_records: u64 = 0; // batched graphs recorded (a slot set seen for the first time, or evicted and back)
 
+/// fn-hostmt, TF_SRV_LOGITS (server only: the server sets it from its env before load, the harness never does, so
+/// the harness's graphs and dumps are the base's): how a replayed batched step's logits rows reach the host draws.
+///   off   each card's B rows land in its own pinned [hcap][VOCAB_PER] plane, the engine thread copies the wanted rows
+///         into `out` row-major (today's; the sampled 16-row round's `out` lap 1.24-1.69 ms, window 9)
+///   view  the recorded step lands card r's quarter of row w at [w][r * VOCAB_PER] of one pinned [hcap][VOCAB] plane
+///         (B copies a card instead of one, the same bytes from logq): the host draws read that plane in place
+///         (Gen4.logit_view), no host copy. PATH-RAN srv_logits_view
+///   mt    today's planes, the wanted rows copied into `out` by four threads, a card's quarter each (cards 1-3 on the
+///         copy crew, card 0 on the engine thread): disjoint bytes of `out`, the same bytes. PATH-RAN srv_logits_mt
+/// Fixed before the first graph is recorded (each graph keeps the layout it was recorded with).
+pub const SrvLogits = enum { off, view, mt };
+pub var srv_logits: SrvLogits = .off;
+
+/// TF_SRV_LOGITS=mt: three host threads, one each for cards 1-3, that copy their card's quarter of a replay's wanted
+/// rows while the engine thread copies card 0's. They sleep on futexes between replays (go: the job's generation;
+/// done: the workers finished) and live as long as the process. (fn-dgap's crew, as fn-sync ported it.)
+const Crew = struct {
+    go: std.atomic.Value(u32) = .init(0),
+    done: std.atomic.Value(u32) = .init(0),
+    job: *const fn (*anyopaque, usize) void = undefined,
+    ctx: *anyopaque = undefined,
+    started: bool = false,
+
+    fn wait(v: *const std.atomic.Value(u32), seen: u32) void {
+        while (v.load(.acquire) == seen) _ = std.os.linux.futex_4arg(&v.raw, .{ .cmd = .WAIT, .private = true }, seen, null);
+    }
+
+    fn wake(v: *const std.atomic.Value(u32)) void {
+        _ = std.os.linux.futex_3arg(&v.raw, .{ .cmd = .WAKE, .private = true }, std.math.maxInt(i32));
+    }
+
+    fn worker(c: *Crew, i: usize) void {
+        var seen: u32 = 0;
+        while (true) {
+            wait(&c.go, seen);
+            seen = c.go.load(.acquire);
+            c.job(c.ctx, i + 1);
+            _ = c.done.fetchAdd(1, .acq_rel);
+            wake(&c.done);
+        }
+    }
+
+    /// job(ctx, r) for every card r at once: cards 1-3 on the crew, card 0 on this thread; returns when all are done.
+    fn run(c: *Crew, job: *const fn (*anyopaque, usize) void, ctx: *anyopaque) !void {
+        if (!c.started) {
+            for (0..R - 1) |i| {
+                const t = try std.Thread.spawn(.{}, worker, .{ c, i });
+                t.detach();
+            }
+            c.started = true;
+        }
+        c.job = job;
+        c.ctx = ctx;
+        c.done.store(0, .release);
+        _ = c.go.fetchAdd(1, .acq_rel);
+        wake(&c.go);
+        job(ctx, 0);
+        while (true) {
+            const d = c.done.load(.acquire);
+            if (d == R - 1) break;
+            wait(&c.done, d);
+        }
+    }
+};
+var crew: Crew = .{};
+
+/// One replay's copy: card r's quarter of every wanted row (mask bit w set, or every row with no mask).
+const CopyCtx = struct { G: *const GraphB, out: []f32, B: usize, mask: ?u64 };
+
+fn copyJob(p: *anyopaque, r: usize) void {
+    const x: *const CopyCtx = @ptrCast(@alignCast(p));
+    const q: [*]const f32 = @ptrCast(@alignCast(x.G.hout[r]));
+    for (0..x.B) |w| {
+        if (x.mask) |m| if ((m >> @intCast(w)) & 1 == 0) continue;
+        @memcpy(x.out[w * VOCAB + r * VOCAB_PER ..][0..VOCAB_PER], q[w * VOCAB_PER ..][0..VOCAB_PER]);
+    }
+}
+
 fn srvLap(part: SrvPart, t: *i64) void {
     const n = l1.nowNs();
     srv_ns[@intFromEnum(part)] += n - t.*;
@@ -315,6 +393,9 @@ pub const Gen4 = struct {
     hgraphs: [NBG]?GraphH = @splat(null), // the head's recorded passes, keyed by their rows' slots in order
     full_logits: bool = true, // false: a replayed batched step leaves the logits on the cards (best_rows only)
     logit_rows: ?u64 = null, // with full_logits, the rows a replayed batched step copies out (bit b: row b; null: all)
+    // TF_SRV_LOGITS=view: the last forwardMulti's logits rows in place, [B][VOCAB] in its graph's pinned plane (null:
+    // in `out`). Valid until the next forwardMulti (which clears it first) or the graph's re-recording
+    logit_view: ?[*]const f32 = null,
     best_rows: [MAXR]u32 = undefined, // a replayed batched step's greedy pick a row (row_argmax, cards combined)
     kargmax: [R]ze.H = @splat(null),
     best_dev: [R]?*anyopaque = @splat(null),
@@ -2897,6 +2978,7 @@ pub fn forwardMulti(g: *Gen4, rows: []const Row, out: []f32) !void {
     if (g.nwins != 0) return error.WindowsNotKept;
     if (B > 16) if (dv.dec_rows_on) dv.ran("rows64") else dv.ran("rows64_old");
     g.nwins = 0;
+    g.logit_view = null;
     var st: i64 = if (srv_on) l1.nowNs() else 0;
     for (rows, 0..) |row, i| {
         if (row.slot >= g.nslots or row.pos + 1 > l1.ctx_len) return error.ContextFull;
@@ -3111,7 +3193,16 @@ fn replayB(g: *Gen4, rows: []const Row, ids: []const i32, pos: []const i32, out:
     }
     // TF_FLASH_LOGIT_ROWS: only the rows a host draw reads (the same bytes; the runner refuses the others)
     if (g.full_logits and g.logit_rows != null) dv.ran("srv_logit_rows");
-    if (g.full_logits) for (0..R) |r| {
+    if (g.full_logits and G.view) {
+        // TF_SRV_LOGITS=view: the rows are already row-major in the graph's plane (the runner reads them there and
+        // still refuses the rows the mask left out)
+        dv.ran("srv_logits_view");
+        g.logit_view = @ptrCast(@alignCast(G.hview.?));
+    } else if (g.full_logits and srv_logits == .mt) {
+        dv.ran("srv_logits_mt");
+        var cx: CopyCtx = .{ .G = G, .out = out, .B = B, .mask = g.logit_rows };
+        try crew.run(copyJob, &cx);
+    } else if (g.full_logits) for (0..R) |r| {
         const q: [*]const f32 = @ptrCast(@alignCast(G.hout[r]));
         for (0..B) |w| {
             if (g.logit_rows) |m| if ((m >> @intCast(w)) & 1 == 0) continue;
@@ -3137,7 +3228,9 @@ const GraphB = struct {
     regs: [R]ze.H,
     mtab: [R]*anyopaque,
     hin: [R]*anyopaque, // pinned: B ids then B positions (i32)
-    hout: [R]*anyopaque, // pinned: f32 [hcap][VOCAB_PER] (B rows used)
+    hout: [R]*anyopaque, // pinned: f32 [hcap][VOCAB_PER] (B rows used); not allocated for a view graph
+    hview: ?*anyopaque = null, // TF_SRV_LOGITS=view: pinned f32 [hcap][VOCAB], row-major (card r's quarter at r * VOCAB_PER)
+    view: bool = false, // recorded with the view's layout (hview, no hout)
     hcap: usize = 0, // hout's rows: 16 for a graph of up to 16 rows (today's bytes), else MAXR (15.9 MB a card)
     hbest: [R]*anyopaque, // pinned: each row's (max, column) over the card's quarter
     used: usize,
@@ -3224,6 +3317,12 @@ fn recordB(g: *Gen4, rows: []const Row, key: [MAXR]u8, logits: bool) !*GraphB {
     }
     var gr: GraphB = if (g.bgraphs[at]) |old| old else undefined;
     const fresh = g.bgraphs[at] == null;
+    if (fresh) {
+        gr.hview = null;
+        gr.view = false;
+    }
+    // TF_SRV_LOGITS=view: one row-major plane for the four cards' quarters instead of a plane a card (the same bytes)
+    const view = srv_logits == .view;
     const tab = try gpa.alloc(u64, NLH * MAXR * 8);
     defer gpa.free(tab);
     const B = rows.len;
@@ -3239,8 +3338,8 @@ fn recordB(g: *Gen4, rows: []const Row, key: [MAXR]u8, logits: bool) !*GraphB {
         // the logits rows down: sized by the widest graph the entry has held (32 graphs x 4 cards of MAXR rows would
         // pin 2 GB of host memory; graphs of up to 16 rows keep today's 4 MB)
         const hcap: usize = if (B <= 16) 16 else MAXR;
-        if (fresh or gr.hcap < hcap) {
-            if (!fresh) d.g.free(gr.hout[r]);
+        if (!view and (fresh or gr.hcap < hcap)) {
+            if (!fresh and !gr.view) d.g.free(gr.hout[r]);
             gr.hout[r] = try d.g.hostAlloc(hcap * VOCAB_PER * 4);
         }
         try fillTables(g, r, rows, tab);
@@ -3248,7 +3347,16 @@ fn recordB(g: *Gen4, rows: []const Row, key: [MAXR]u8, logits: bool) !*GraphB {
         imms[r] = d.list;
         d.list = gr.regs[r];
     }
+    if (view) {
+        const hcap: usize = if (B <= 16) 16 else MAXR;
+        if (fresh or gr.hcap < hcap or gr.hview == null) {
+            if (gr.hview) |p| g.dev(0).g.free(p);
+            gr.hview = null;
+            gr.hview = try g.dev(0).g.hostAlloc(hcap * VOCAB * 4); // one shared context: every card's list writes it
+        }
+    }
     gr.hcap = if (fresh) (if (B <= 16) 16 else MAXR) else @max(gr.hcap, if (B <= 16) @as(usize, 16) else MAXR);
+    gr.view = view;
     gr.words = @splat(0);
     for (rows, 0..) |rw, i| gr.words[i] = g.rope_word[rw.slot];
     defer for (0..R) |r| {
@@ -3272,7 +3380,10 @@ fn recordB(g: *Gen4, rows: []const Row, key: [MAXR]u8, logits: bool) !*GraphB {
         const d = g.dev(r);
         try d.launch(g.kargmax[r], .{ .x = @intCast(B) }, .{ g.cd[r].logq, g.best_dev[r].?, @as(i32, VOCAB_PER), @as(i32, VOCAB_PER) });
         try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, gr.hbest[r], g.best_dev[r].?, B * 8, null, 0, null));
-        if (logits) {
+        if (logits and view) {
+            // row w's quarter to [w][r * VOCAB_PER] of the shared plane: B copies of VOCAB_PER floats
+            for (0..B) |w| try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, dv.off(gr.hview.?, (w * VOCAB + r * VOCAB_PER) * 4), dv.off(g.cd[r].logq, w * VOCAB_PER * 4), VOCAB_PER * 4, null, 0, null));
+        } else if (logits) {
             try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, gr.hout[r], g.cd[r].logq, B * VOCAB_PER * 4, null, 0, null));
         } else dv.ran("graph_nologits");
         try ze.check(d.g.api.zeCommandListClose(gr.regs[r]));

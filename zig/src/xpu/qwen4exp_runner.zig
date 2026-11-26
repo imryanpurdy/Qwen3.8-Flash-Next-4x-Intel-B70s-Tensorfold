@@ -140,6 +140,9 @@ pub const Runner = struct {
     want_logits: bool = true, // the next verify's rows' logits to the host (a sampled or structured stream wants them)
     logit_mask: ?u64 = null, // TF_FLASH_LOGIT_ROWS: of those, only these rows (bit b: row b; null: every row)
     logit_have: ?u64 = null, // the last batched verify's copied rows when masked (rowLogits refuses the others)
+    // TF_SRV_LOGITS=view: the last batched verify's rows in its graph's pinned plane ([nlog][VOCAB], read in place);
+    // null: in logit_rows. Cleared by every forward before it runs (runNext, verifyMulti)
+    logit_view: ?[*]const f32 = null,
     // TF_FLASH_TIMING (diagnostic): one-row forwards' time inside the engine, logged every 256
     t_ns: i64 = 0,
     t_n: u64 = 0,
@@ -152,6 +155,12 @@ pub const Runner = struct {
     pub const srv_parts = @typeInfo(tp4.SrvPart).@"enum".field_names.len;
     pub fn srvTiming(on: bool) void {
         tp4.srv_on = on;
+    }
+    /// fn-hostmt: how a replayed batched step's logits reach the host draws (tp4.SrvLogits); the server sets it from
+    /// TF_SRV_LOGITS before load, the harness never does.
+    pub const SrvLogits = tp4.SrvLogits;
+    pub fn srvLogits(m: SrvLogits) void {
+        tp4.srv_logits = m;
     }
     pub fn srvTimes() struct { ns: [srv_parts]i64, records: u64 } {
         return .{ .ns = tp4.srv_ns, .records = tp4.srv_records };
@@ -389,6 +398,7 @@ pub const Runner = struct {
         };
         for (ids, 0..) |t, i| r.ids32[i] = @intCast(t);
         r.logit_have = null;
+        r.logit_view = null;
         if (r.gen4) |g4| {
             var nx: [l1.TMAX]i32 = undefined;
             const nxs: ?[]const i32 = if (next) |n| blk: {
@@ -478,6 +488,7 @@ pub const Runner = struct {
         r.nvwins = 0;
         r.vwide = false;
         r.logit_have = null;
+        r.logit_view = null;
         if (!wide and wins.len == 1) {
             try r.select(wins[0].slot);
             try r.step(wins[0].ids[0]);
@@ -509,6 +520,7 @@ pub const Runner = struct {
         try tp4.keepVerifyStreams(g4, total);
         r.nlog = if (r.want_logits) total else 0;
         r.logit_have = g4.logit_rows;
+        r.logit_view = if (r.want_logits) g4.logit_view else null;
         for (0..total) |i| r.block[i] = g4.best_rows[i];
         if (wide) {
             r.vwide = true;
@@ -628,6 +640,7 @@ pub const Runner = struct {
             dv.ran("srv_logit_rows_refused");
             return error.NoLogits;
         };
+        if (r.logit_view) |v| return @constCast(v[@as(usize, row) * VOCAB ..][0..VOCAB]);
         return r.logit_rows[@as(usize, row) * VOCAB ..][0..VOCAB];
     }
 
