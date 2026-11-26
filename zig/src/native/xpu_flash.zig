@@ -145,7 +145,9 @@ fn toGib(b: u64) f64 {
 
 /// Every card's VRAM by part (Runner.memParts: what each load phase allocated), the KV pool's capacity, the kept
 /// states' budget and the headroom against the core total, and Sysman's free with the gap it leaves past the engine's
-/// allocations: the driver's own memory and recorded command lists, which deviceBytes never counts.
+/// allocations: the driver's own memory and recorded command lists, which deviceBytes never counts. "since" is what
+/// was allocated after load: the pool's pages as made, kept states, recorded steps' tables, lazy scratch, and every
+/// image's tower planes, which deviceBytes keeps counting after they are freed (so after images the gap reads low).
 fn vramLines(runner: *fq.Runner, tag: []const u8, pool_pages: usize, budget: u64, headroom: u64) void {
     for (0..4) |k| {
         const m = runner.memParts(k) orelse return;
