@@ -338,7 +338,7 @@ pub const Lanes = struct {
         var marks: [xq.snap_host.MAX_ENTRIES]u32 = undefined;
         var n: usize = 0;
         for (b.ledger.entries[0..b.ledger.len]) |e| {
-            if (!e.host or e.at == 0 or e.at > ids.len) continue;
+            if (!e.host or e.at == 0 or e.at >= ids.len) continue; // at < ids.len, as the VRAM path: a state at the prompt's end leaves no chunk to run, and restoreSlot4 does not set the last token (the first draw would read 0)
             marks[n] = e.at;
             n += 1;
         }
