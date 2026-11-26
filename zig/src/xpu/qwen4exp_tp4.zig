@@ -530,7 +530,11 @@ pub const Gen4 = struct {
             for (0..R) |r| g.mixW[r] = try l1.uploadHc(g.dev(r), mh);
             freeHc(&mh);
         }
-        g.vs = try l1.uploadVocabShards(c, &g.tp.devs);
+        // TF_FLASH_EMBED_HOST=1 (off by default): the embedding quarters in pinned host memory (~303 MiB a card of
+        // VRAM, ~152 pages; the same rows: embed_gather4 reads them over PCIe instead of from the cards)
+        embed_host = envOn("TF_FLASH_EMBED_HOST");
+        g.vs = if (embed_host) try l1.uploadVocabShardsHost(c, &g.tp.devs) else try l1.uploadVocabShards(c, &g.tp.devs);
+        if (embed_host) std.debug.print("tp4: TF_FLASH_EMBED_HOST: the embedding's quarters in pinned host memory ({d:.2} GiB), lm_head on the cards\n", .{@as(f64, @floatFromInt(4 * VOCAB_PER * D * 2)) / (1 << 30)});
         g.memMark(.vocab);
         {
             var np: usize = 0;
@@ -565,7 +569,7 @@ pub const Gen4 = struct {
             if (q == r) continue;
             const dr = g.dev(r);
             for (0..2) |b| try dr.g.makeResident(g.cd[q].slot[b][r], TMAX * D * 4);
-            try dr.g.makeResident(g.vs.emb[q], VOCAB_PER * D * 2);
+            if (!embed_host) try dr.g.makeResident(g.vs.emb[q], VOCAB_PER * D * 2); // host memory: no residency
             if (r == 0) try dr.g.makeResident(g.cd[q].a.h, TMAX * WIDE * 2);
             try dr.g.makeResident(g.cd[q].a.branch, TMAX * D * 4); // the all-gather's destination
             try dr.g.makeResident(g.cd[q].agbf, TMAX * D * 2); // and its bf16 landing plane
@@ -1046,6 +1050,10 @@ fn loadLayer(g: *Gen4, li: usize) !void {
         }
     }
 }
+
+/// TF_FLASH_EMBED_HOST=1 (off by default): g.vs.emb in pinned host memory (l1.uploadVocabShardsHost). Set in
+/// initOpts before the vocab loads.
+var embed_host = false;
 
 /// TF_FLASH_GDN_TRIM=1 (off by default): the GDN scratch at a card's slice (4 key / 12 value heads) instead of
 /// dv.gdnAlloc's 48 heads. Every TP4 GDN kernel strides by the slice: gdn_prep / gdn_state / gdn_out by their HK, HV
@@ -2683,6 +2691,7 @@ fn bodyB(g: *Gen4, ids: []const i32, rows: usize, pos0: usize, want: usize, batc
         dv.dec_rows = was_rows;
     }
     // embed: each card gathers the rows from the vocab quarter that holds them
+    if (embed_host) dv.ran("embed_host");
     for (0..R) |r| {
         const d = g.dev(r);
         const cd = &g.cd[r];
@@ -3863,6 +3872,7 @@ fn headEntry(g: *Gen4, r: usize, n: usize) !void {
     const d = g.dev(r);
     const cd = &g.cd[r];
     const h = g.head.?;
+    if (embed_host) dv.ran("embed_host_head");
     try d.launch(cd.kgather, .{ .x = @intCast(D / 256), .y = @intCast(n) }, .{
         cd.ids, g.vs.emb[0], g.vs.emb[1], g.vs.emb[2], g.vs.emb[3], @as(i32, @intCast(VOCAB_PER)), cd.e, @as(i32, D),
     });

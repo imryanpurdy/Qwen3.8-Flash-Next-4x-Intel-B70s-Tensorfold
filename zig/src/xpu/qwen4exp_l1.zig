@@ -3351,6 +3351,26 @@ pub fn uploadVocabShards(c: *ck.Ck, devs: *[4]dv.Dev) !VocabShard {
     return vs;
 }
 
+/// TF_FLASH_EMBED_HOST (TP4): uploadVocabShards with the embedding quarters in pinned host memory of the cards'
+/// shared context (the same bf16 rows; embed_gather4 reads them over PCIe, as it reads three quarters in four from
+/// the peer cards on the device path) and the lm_head quarters on their cards. `bytes` counts the device part.
+pub fn uploadVocabShardsHost(c: *ck.Ck, devs: *[4]dv.Dev) !VocabShard {
+    var vs: VocabShard = .{ .emb = undefined, .lm = undefined, .bytes = 0 };
+    const per = VOCAB_PER;
+    for (0..4) |r| {
+        const e = try c.bf16Rows("model.language_model.embed_tokens.weight", @intCast(r * per), per);
+        defer gpa.free(e);
+        const m = try c.bf16Rows("lm_head.weight", @intCast(r * per), per);
+        defer gpa.free(m);
+        const h = try devs[0].g.hostAlloc(e.len * 2);
+        @memcpy(@as([*]u8, @ptrCast(h))[0 .. e.len * 2], std.mem.sliceAsBytes(e));
+        vs.emb[r] = h;
+        vs.lm[r] = try devs[r].upload(std.mem.sliceAsBytes(m));
+        vs.bytes += m.len * 2;
+    }
+    return vs;
+}
+
 /// The prompt's rows, each peer-copied out of the card that owns that vocab range.
 fn embedLookup(devs: *[4]dv.Dev, vs: *const VocabShard, ids: []const i32, e_dev: *anyopaque) !void {
     const d0 = &devs[0];
