@@ -646,6 +646,8 @@ pub const Lanes = struct {
         var marks: [snap_host.MAX_ENTRIES]u32 = undefined;
         var n: usize = 0;
         for (b.ledger.entries[0..b.ledger.len]) |e| {
+            // a host state at exactly this prompt's length: logged each time it is skipped (hashed only then)
+            if (e.host and e.at == ids.len and e.key == snap_host.prefixHash(ids, e.at)) std.log.info("flash: prompt cache host tier: a state at the prompt's full length ({d} tokens) is not restored (no chunk would run): the prompt prefills from a shorter state or from 0", .{ids.len});
             if (!e.host or e.at == 0 or e.at >= ids.len) continue; // at < ids.len, as the VRAM path: a state at the prompt's end leaves no chunk to run, and restoreSlot4 does not set the last token (the first draw would read 0)
             marks[n] = e.at;
             n += 1;
