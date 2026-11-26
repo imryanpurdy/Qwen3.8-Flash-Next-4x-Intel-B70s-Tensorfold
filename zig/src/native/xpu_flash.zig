@@ -201,8 +201,18 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         }
     }
     {
-        // the KV pool: what every card has left after load, less the kept states' budget and 1.5 GiB of headroom
-        const pool_bytes = free -| budget -| (3 << 29);
+        // the KV pool: what every card has left after load, less the kept states' budget and the headroom for
+        // transient peaks (1.5 GiB; TF_FLASH_POOL_HEADROOM_GIB, not below 0.5, sized from measured peaks)
+        var headroom: u64 = 3 << 29;
+        if (std.c.getenv("TF_FLASH_POOL_HEADROOM_GIB")) |v| {
+            const g = std.fmt.parseFloat(f64, std.mem.span(v)) catch {
+                problem.* = try std.fmt.allocPrint(a, "TF_FLASH_POOL_HEADROOM_GIB is not a number: {s}", .{std.mem.span(v)});
+                return null;
+            };
+            headroom = std.math.lossyCast(u64, @max(0.5, g) * (1 << 30));
+        }
+        const pool_bytes = free -| budget -| headroom;
+        std.log.info("flash-next-xpu: free VRAM after load {d:.2} GiB a card (the least card): KV pool = free - {d:.2} GiB of kept states - {d:.2} GiB of headroom", .{ @as(f64, @floatFromInt(free)) / (1 << 30), @as(f64, @floatFromInt(budget)) / (1 << 30), @as(f64, @floatFromInt(headroom)) / (1 << 30) });
         var pages = pool_bytes / fq.pool.PAGE;
         // TF_FLASH_POOL_GIB: a smaller pool (spill tests); never larger than what the cards have
         if (std.c.getenv("TF_FLASH_POOL_GIB")) |v| {
