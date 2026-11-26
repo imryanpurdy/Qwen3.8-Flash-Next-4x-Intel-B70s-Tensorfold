@@ -182,12 +182,18 @@ KERNEL(128) void qsa_iq(global const ushort *P, global const float *GQ, global c
 
 // IKC is the key head of the projection copied verbatim: no norm, no rope (spec 2.2).
 // Launch ceil(rows * 128 / 256) work-groups of 256: the guard covers an odd row count.
-// POS (nullable): IKC is the cache base and row r's key lands at cache row POS[r]; else IKC is already offset.
-KERNEL(256) void qsa_ikc(global const ushort *P, global ushort *IKC, int rows, global const int *POS) {
+// POS (nullable): IKC is the cache base and row r's key lands at cache row POS[r]; else at row P0 + r (P0 = 0 with
+// IKC already offset). RING (0: off): the cache holds RING rows (a power of 2) and a position's row is its index
+// mod RING. Only the block being completed is ever read back (qsa_pool), so a ring of 8,192 rows holds every key a
+// pooling reads (TF_FLASH_IKC_RING: one 2 MiB page a buffer instead of ctx / 8,192); the values are the same.
+KERNEL(256) void qsa_ikc(global const ushort *P, global ushort *IKC, int rows, global const int *POS, int P0,
+                         int RING) {
   const long g = (long)get_group_id(0) * 256 + get_local_id(0);
   if (g >= (long)rows * QSA_DI) return;
   const int r = (int)(g / QSA_DI), d = (int)(g % QSA_DI);
-  const long at = POS ? (long)POS[r] * QSA_DI + d : g;
+  int row = POS ? POS[r] : P0 + r;
+  if (RING) row &= RING - 1;
+  const long at = (long)row * QSA_DI + d;
   IKC[at] = P[(long)r * QSA_PW + QSA_HI * QSA_DI + d];
 }
 
@@ -201,9 +207,10 @@ KERNEL(256) void qsa_ikc(global const ushort *P, global ushort *IKC, int rows, g
 // that row completes, if any (POS[0] + 1 a multiple of 4); pos0 is then unused.
 // MT (with POS): the completing row's word 4 (a decode row's offsets are its stream's, every axis; its block starts
 // past the prompt's last image row). BOFF (prompt chunks, nullable): block b's first row's packed offsets, BOFF[b].
+// RING (0: off, qsa_ikc's): IKC is the cache base and the block's keys sit at rows (pos0 + 4b + j) mod RING.
 KERNEL(128) void qsa_pool(global const ushort *IKC, global const float *GK, global const float *INV,
                           global ushort *POOLED, int pos0, global const int *POS, global const ulong *MT,
-                          global const ulong *BOFF) {
+                          global const ulong *BOFF, int RING) {
   local float ssbuf[QSA_DI];
   local float xs[QSA_DI];
   local float total_l;
@@ -217,7 +224,8 @@ KERNEL(128) void qsa_pool(global const ushort *IKC, global const float *GK, glob
     ow = MT ? MT[(long)get_group_id(0) * 8 + 4] : 0;
   }
   const int tid = get_local_id(0), warp = tid >> 5, lane = tid & 31;
-  const global ushort *k0 = IKC + (long)(b * QSA_RATIO + 0) * QSA_DI;
+  const long kr = RING ? (long)((pos0 + b * QSA_RATIO) & (RING - 1)) : (long)(b * QSA_RATIO);
+  const global ushort *k0 = IKC + kr * QSA_DI;
   float acc = bf2f(k0[tid]);
   acc += bf2f(k0[QSA_DI + tid]);
   acc += bf2f(k0[2 * QSA_DI + tid]);
@@ -549,16 +557,17 @@ kernel void qsa_scores_x2(global const ushort *IQ, global const ushort *POOLED, 
 // ---- the same three kernels for a batched step's rows of different streams in one launch each: row r's key cache
 // and pooled plane from its stream table (TAB = the layer's mtab rows: word 2 the indexer key cache, word 3 the pooled
 // plane), each row's work exactly the per-window launch's (qsa_ikc / qsa_pool / qsa_scores with POS).
-KERNEL(256) void qsa_ikc_t(global const ushort *P, global const ulong *TAB, int rows, global const int *POS) {
+KERNEL(256) void qsa_ikc_t(global const ushort *P, global const ulong *TAB, int rows, global const int *POS,
+                           int RING) {
   const long g = (long)get_group_id(0) * 256 + get_local_id(0);
   if (g >= (long)rows * QSA_DI) return;
   const int r = (int)(g / QSA_DI), d = (int)(g % QSA_DI);
   global ushort *IKC = (global ushort *)TAB[(long)r * 8 + 2];
-  const long at = POS ? (long)POS[r] * QSA_DI + d : g;
+  const long at = POS ? (long)(RING ? (POS[r] & (RING - 1)) : POS[r]) * QSA_DI + d : g;
   IKC[at] = P[(long)r * QSA_PW + QSA_HI * QSA_DI + d];
 }
 KERNEL(128) void qsa_pool_t(global const ulong *TAB, global const float *GK, global const float *INV,
-                          int pos0, global const int *POS) {
+                          int pos0, global const int *POS, int RING) {
   global const ushort *IKC = (global const ushort *)TAB[(long)get_group_id(0) * 8 + 2];
   global ushort *POOLED = (global ushort *)TAB[(long)get_group_id(0) * 8 + 3];
   local float ssbuf[QSA_DI];
@@ -573,7 +582,8 @@ KERNEL(128) void qsa_pool_t(global const ulong *TAB, global const float *GK, glo
   }
   const ulong ow = TAB[(long)get_group_id(0) * 8 + 4]; // the row's packed rope offsets (its stream's, decode)
   const int tid = get_local_id(0), warp = tid >> 5, lane = tid & 31;
-  const global ushort *k0 = IKC + (long)(b * QSA_RATIO + 0) * QSA_DI;
+  const long kr = RING ? (long)((pos0 + b * QSA_RATIO) & (RING - 1)) : (long)(b * QSA_RATIO);
+  const global ushort *k0 = IKC + kr * QSA_DI;
   float acc = bf2f(k0[tid]);
   acc += bf2f(k0[QSA_DI + tid]);
   acc += bf2f(k0[2 * QSA_DI + tid]);

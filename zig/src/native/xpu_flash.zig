@@ -139,6 +139,56 @@ fn memAvailable() !u64 {
     return error.BadMeminfo;
 }
 
+fn toGib(b: u64) f64 {
+    return @as(f64, @floatFromInt(b)) / (1 << 30);
+}
+
+/// Every card's VRAM by part (Runner.memParts: what each load phase allocated), the KV pool's capacity, the kept
+/// states' budget and the headroom against the core total, and Sysman's free with the gap it leaves past the engine's
+/// allocations: the driver's own memory and recorded command lists, which deviceBytes never counts. "since" is what
+/// was allocated after load: the pool's pages as made, kept states, recorded steps' tables, lazy scratch, and every
+/// image's tower planes, which deviceBytes keeps counting after they are freed (so after images the gap reads low).
+fn vramLines(runner: *fq.Runner, tag: []const u8, pool_pages: usize, budget: u64, headroom: u64) void {
+    for (0..4) |k| {
+        const m = runner.memParts(k) orelse return;
+        const v = runner.vramNow(k) catch |err| {
+            std.log.warn("flash-next-xpu: card {d} VRAM {s}: unreadable ({s})", .{ k, tag, @errorName(err) });
+            continue;
+        };
+        const p = m.parts;
+        const P = fq.Runner.MemPart;
+        const pool_b: u64 = @as(u64, pool_pages) * fq.pool.PAGE;
+        // what the plan leaves: the core total less the load, the pool's capacity, the kept states' budget and the
+        // headroom (about 0 on the fullest card, which sized the pool; the others' surplus is what balancing gains)
+        const left = @as(f64, @floatFromInt(v.core)) - @as(f64, @floatFromInt(v.alloc -| m.since)) - @as(f64, @floatFromInt(pool_b + budget + headroom));
+        var sys_buf: [160]u8 = undefined;
+        const sys: []const u8 = if (v.sys) |x| std.fmt.bufPrint(&sys_buf, "Sysman free {d:.2} of {d:.2}, used past the engine's allocations {d:.2}", .{
+            toGib(x.free), toGib(x.size), (@as(f64, @floatFromInt(x.size - @min(x.free, x.size))) - @as(f64, @floatFromInt(v.alloc))) / (1 << 30),
+        }) catch "Sysman: ?" else "Sysman: unreadable";
+        std.log.info("flash-next-xpu: card {d} VRAM GiB {s}: experts {d:.2} moe {d:.2} dense {d:.2} head {d:.2} vocab {d:.2} work {d:.2} ple {d:.2} slots {d:.2} tower {d:.2} = load {d:.2}, since {d:.2} (pool pages made {d:.2}); KV pool {d:.2} ({d} pages), prompt cache {d:.2}, headroom {d:.2}, left {d:.2} of core {d:.2}; {s}", .{
+            k,                                    tag,
+            toGib(p[@intFromEnum(P.experts)]),   toGib(p[@intFromEnum(P.moe)]),
+            toGib(p[@intFromEnum(P.dense)]),     toGib(p[@intFromEnum(P.head)]),
+            toGib(p[@intFromEnum(P.vocab)]),     toGib(p[@intFromEnum(P.work)]),
+            toGib(p[@intFromEnum(P.ple)]),       toGib(p[@intFromEnum(P.slots)]),
+            toGib(p[@intFromEnum(P.tower)]),     toGib(v.alloc -| m.since),
+            toGib(m.since),                      toGib(runner.poolMade() * fq.pool.PAGE),
+            toGib(pool_b),                       pool_pages,
+            toGib(budget),                       toGib(headroom),
+            left / (1 << 30),                    toGib(v.core),
+            sys,
+        });
+    }
+}
+
+fn vramLog(runner: *fq.Runner, secs: u32, pool_pages: usize, budget: u64, headroom: u64) void {
+    while (true) {
+        var ts: std.c.timespec = .{ .sec = @intCast(secs), .nsec = 0 };
+        while (std.c.nanosleep(&ts, &ts) != 0) {}
+        vramLines(runner, "now", pool_pages, budget, headroom);
+    }
+}
+
 /// A request is admitted when its prompt's pages are free in the KV pool or can be made free by spilling running
 /// streams to the host tier within its budget (Lanes.admits).
 fn poolFits(ctx: *anyopaque, prompt: u32, _: u32) bool {
@@ -200,17 +250,26 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
             budget = room;
         }
     }
-    {
-        // the KV pool: what every card has left after load, less the kept states' budget and the headroom for
-        // transient peaks (1.5 GiB; TF_FLASH_POOL_HEADROOM_GIB, not below 0.5, sized from measured peaks)
-        var headroom: u64 = 3 << 29;
-        if (std.c.getenv("TF_FLASH_POOL_HEADROOM_GIB")) |v| {
-            const g = std.fmt.parseFloat(f64, std.mem.span(v)) catch {
-                problem.* = try std.fmt.allocPrint(a, "TF_FLASH_POOL_HEADROOM_GIB is not a number: {s}", .{std.mem.span(v)});
-                return null;
-            };
-            headroom = std.math.lossyCast(u64, @max(0.5, g) * (1 << 30));
+    // the headroom the KV pool leaves every card past the kept states' budget: 1.5 GiB (recorded lists, the driver's
+    // own memory, lazy scratch and an image's tower planes). TF_FLASH_POOL_HEADROOM_GIB (or TF_FLASH_HEADROOM_GIB):
+    // another, sized from measured peaks (Nov 26: 1.0 GiB, the heaviest soak peak ~0.9 GiB under the driver's 30.3);
+    // less than 0.5 GiB is refused
+    var headroom: u64 = 3 << 29;
+    if (std.c.getenv("TF_FLASH_POOL_HEADROOM_GIB") orelse std.c.getenv("TF_FLASH_HEADROOM_GIB")) |v| {
+        const h = std.fmt.parseFloat(f64, std.mem.span(v)) catch {
+            problem.* = try std.fmt.allocPrint(a, "TF_FLASH_HEADROOM_GIB is not a number: {s}", .{std.mem.span(v)});
+            return null;
+        };
+        if (!(h >= 0.5)) {
+            problem.* = try std.fmt.allocPrint(a, "TF_FLASH_HEADROOM_GIB {s} is below 0.5 GiB", .{std.mem.span(v)});
+            return null;
         }
+        headroom = std.math.lossyCast(u64, h * (1 << 30));
+        std.log.warn("flash-next-xpu: TF_FLASH_HEADROOM_GIB: the KV pool leaves {d:.2} GiB a card of headroom (default 1.5)", .{h});
+    }
+    var pool_pages: usize = 0;
+    {
+        // the KV pool: what every card has left after load, less the kept states' budget and the headroom
         const pool_bytes = free -| budget -| headroom;
         std.log.info("flash-next-xpu: free VRAM after load {d:.2} GiB a card (the least card): KV pool = free - {d:.2} GiB of kept states - {d:.2} GiB of headroom", .{ @as(f64, @floatFromInt(free)) / (1 << 30), @as(f64, @floatFromInt(budget)) / (1 << 30), @as(f64, @floatFromInt(headroom)) / (1 << 30) });
         var pages = pool_bytes / fq.pool.PAGE;
@@ -233,7 +292,9 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         };
         const per_tok = runner.poolStreamPages(65536);
         std.log.info("flash-next-xpu: KV pool {d:.1} GiB a card: ~{d}K tokens across {d} streams of up to {d} (pages mapped as streams grow)", .{ @as(f64, @floatFromInt(pages * fq.pool.PAGE)) / (1 << 30), pages * 64 / per_tok, slots, context });
+        pool_pages = pages;
     }
+    vramLines(runner, "at boot", pool_pages, budget, headroom);
     const host_budget = gib(o.prompt_cache_host_gib, 0.0);
     const h = try gpa.create(Served);
     errdefer gpa.destroy(h);
@@ -285,6 +346,16 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     if (runner.hasHead()) {
         try h.back.measure(); // the depth rule prices drafts against the windows' and the head's measured ms
         std.log.info("flash-next-xpu: MTP head, a pass {d:.2} ms; windows 1-{d} rows {d:.1}-{d:.1} ms", .{ h.back.head_ms, h.back.timed, h.back.costs[0].ms, h.back.costs[h.back.timed - 1].ms });
+        vramLines(runner, "after the measured windows", pool_pages, budget, headroom);
+    }
+    // TF_FLASH_VRAM_LOG=SECONDS: every card's line again every SECONDS (recorded steps, kept states and the pool's pages
+    // as they grow; Sysman reads only, the engine untouched)
+    if (std.c.getenv("TF_FLASH_VRAM_LOG")) |v| {
+        const secs = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0;
+        if (secs > 0) {
+            const t = try std.Thread.spawn(.{}, vramLog, .{ runner, secs, pool_pages, budget, headroom });
+            t.detach();
+        }
     }
     try h.back.initOptions(); // TF_FLASH_TIMING=2, TF_FLASH_LOGIT_ROWS, TF_FLASH_PICK_THREADS (after measure: no laps)
     h.cfg = try lanes.Config.init(gpa, h.back.facts(), 16, 15);

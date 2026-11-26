@@ -29,7 +29,43 @@ pub const Tower = struct {
     blocks: [DEPTH]Block,
     mnw: *anyopaque, mnb: *anyopaque, mfc1: Nv, mfc1b: *anyopaque, mfc2: Nv, mfc2b: *anyopaque,
     k_bf: ze.H, k_bfh: ze.H, k_embed: ze.H, k_ln: ze.H, k_rope: ze.H, k_attn: ze.H, k_res: ze.H, k_gelu: ze.H, k_out: ze.H,
+    spread: ?*const Spread = null, // TF_FLASH_TOWER_SPREAD (loadSpread): the blocks across cards; null: all on one card
 };
+
+/// TF_FLASH_TOWER_SPREAD=1 (off by default; or =a,b,c blocks a card, summing to 27): the tower across PARTS cards
+/// instead of one. Part p holds blocks [first[p], first[p + 1]) with its own kernels (its card's module, the same
+/// image) and inverse frequencies; the patch embedding and position table go with part 0, the merger with the last.
+/// The launches are forward's, in its order, each on the card that holds its weights: the same kernels and per-block
+/// math, the same bits. Default 10 / 10 / 7: with the patch embedding on part 0 and the merger on the last, 0.25 /
+/// 0.24 / 0.23 GiB a card instead of 0.71 GiB on one.
+pub const PARTS: usize = 3;
+pub const SPREAD_DEFAULT = [PARTS]usize{ 10, 10, 7 };
+pub const Kern = struct {
+    k_bf: ze.H, k_bfh: ze.H, k_embed: ze.H, k_ln: ze.H, k_rope: ze.H, k_attn: ze.H, k_res: ze.H, k_gelu: ze.H, k_out: ze.H,
+    inv: *anyopaque,
+};
+pub const Spread = struct {
+    devs: [PARTS]*dv.Dev,
+    first: [PARTS + 1]usize,
+    kern: [PARTS]Kern,
+};
+
+/// TF_FLASH_TOWER_SPREAD: null when unset or "0"; "1": SPREAD_DEFAULT; "a,b,c": those blocks a part.
+pub fn spreadCounts() !?[PARTS]usize {
+    const v = std.mem.span(std.c.getenv("TF_FLASH_TOWER_SPREAD") orelse return null);
+    if (std.mem.eql(u8, v, "0")) return null;
+    if (std.mem.eql(u8, v, "1")) return SPREAD_DEFAULT;
+    var out: [PARTS]usize = undefined;
+    var it = std.mem.splitScalar(u8, v, ',');
+    var sum: usize = 0;
+    for (&out) |*o| {
+        o.* = std.fmt.parseInt(usize, it.next() orelse return error.BadTowerSpread, 10) catch return error.BadTowerSpread;
+        if (o.* == 0) return error.BadTowerSpread;
+        sum += o.*;
+    }
+    if (it.next() != null or sum != DEPTH) return error.BadTowerSpread;
+    return out;
+}
 
 fn bfUp(c: *ck.Ck, d: *dv.Dev, name: []const u8) !*anyopaque {
     errdefer std.debug.print("vision: loading {s} failed\n", .{name});
@@ -99,27 +135,9 @@ pub fn load(c: *ck.Ck, d: *dv.Dev) !Tower {
     var inv: [18]f32 = undefined;
     for (&inv, 0..) |*v, i| v.* = @floatCast(1.0 / std.math.pow(f64, 10000.0, @as(f64, @floatFromInt(2 * i)) / 36.0));
     t.inv = try d.upload(std.mem.sliceAsBytes(&inv));
-    for (0..DEPTH) |b| {
-        const B = &t.blocks[b];
-        B.n1w = try bfUp(c, d, try nm("blocks.{d}.norm1.weight", .{b}));
-        B.n1b = try bfUp(c, d, try nm("blocks.{d}.norm1.bias", .{b}));
-        B.n2w = try bfUp(c, d, try nm("blocks.{d}.norm2.weight", .{b}));
-        B.n2b = try bfUp(c, d, try nm("blocks.{d}.norm2.bias", .{b}));
-        B.qkv = try mxUp(c, d, try nm("blocks.{d}.attn.qkv.weight", .{b}), 3 * VD, VD);
-        B.qkvb = try bfUp(c, d, try nm("blocks.{d}.attn.qkv.bias", .{b}));
-        B.proj = try mxUp(c, d, try nm("blocks.{d}.attn.proj.weight", .{b}), VD, VD);
-        B.projb = try bfUp(c, d, try nm("blocks.{d}.attn.proj.bias", .{b}));
-        B.fc1 = try nvUp(c, d, try nm("blocks.{d}.mlp.linear_fc1", .{b}), VI, VD);
-        B.fc1b = try bfUp(c, d, try nm("blocks.{d}.mlp.linear_fc1.bias", .{b}));
-        B.fc2 = try nvUp(c, d, try nm("blocks.{d}.mlp.linear_fc2", .{b}), VD, VI);
-        B.fc2b = try bfUp(c, d, try nm("blocks.{d}.mlp.linear_fc2.bias", .{b}));
-    }
-    t.mnw = try bfUp(c, d, P ++ "merger.norm.weight");
-    t.mnb = try bfUp(c, d, P ++ "merger.norm.bias");
-    t.mfc1 = try nvUp(c, d, P ++ "merger.linear_fc1", MRG, MRG);
-    t.mfc1b = try bfUp(c, d, P ++ "merger.linear_fc1.bias");
-    t.mfc2 = try nvUp(c, d, P ++ "merger.linear_fc2", OUT, MRG);
-    t.mfc2b = try bfUp(c, d, P ++ "merger.linear_fc2.bias");
+    for (0..DEPTH) |b| try loadBlock(c, d, &t.blocks[b], b);
+    try loadMerger(c, d, &t);
+    t.spread = null;
     const m = try d.module(img.vision[0..]);
     t.k_bf = try d.kernel(m, "vis_to_bf16", 256);
     t.k_bfh = try d.kernel(m, "vis_bf_to_h", 256);
@@ -138,6 +156,80 @@ pub fn load(c: *ck.Ck, d: *dv.Dev) !Tower {
     t.k_res = try d.kernel(m, "vis_bias_res", 256);
     t.k_gelu = try d.kernel(m, "vis_bias_gelu", 256);
     t.k_out = try d.kernel(m, "vis_bias_out", 256);
+    return t;
+}
+
+fn loadBlock(c: *ck.Ck, d: *dv.Dev, B: *Block, b: usize) !void {
+    B.n1w = try bfUp(c, d, try nm("blocks.{d}.norm1.weight", .{b}));
+    B.n1b = try bfUp(c, d, try nm("blocks.{d}.norm1.bias", .{b}));
+    B.n2w = try bfUp(c, d, try nm("blocks.{d}.norm2.weight", .{b}));
+    B.n2b = try bfUp(c, d, try nm("blocks.{d}.norm2.bias", .{b}));
+    B.qkv = try mxUp(c, d, try nm("blocks.{d}.attn.qkv.weight", .{b}), 3 * VD, VD);
+    B.qkvb = try bfUp(c, d, try nm("blocks.{d}.attn.qkv.bias", .{b}));
+    B.proj = try mxUp(c, d, try nm("blocks.{d}.attn.proj.weight", .{b}), VD, VD);
+    B.projb = try bfUp(c, d, try nm("blocks.{d}.attn.proj.bias", .{b}));
+    B.fc1 = try nvUp(c, d, try nm("blocks.{d}.mlp.linear_fc1", .{b}), VI, VD);
+    B.fc1b = try bfUp(c, d, try nm("blocks.{d}.mlp.linear_fc1.bias", .{b}));
+    B.fc2 = try nvUp(c, d, try nm("blocks.{d}.mlp.linear_fc2", .{b}), VD, VI);
+    B.fc2b = try bfUp(c, d, try nm("blocks.{d}.mlp.linear_fc2.bias", .{b}));
+}
+
+fn loadMerger(c: *ck.Ck, d: *dv.Dev, t: *Tower) !void {
+    t.mnw = try bfUp(c, d, P ++ "merger.norm.weight");
+    t.mnb = try bfUp(c, d, P ++ "merger.norm.bias");
+    t.mfc1 = try nvUp(c, d, P ++ "merger.linear_fc1", MRG, MRG);
+    t.mfc1b = try bfUp(c, d, P ++ "merger.linear_fc1.bias");
+    t.mfc2 = try nvUp(c, d, P ++ "merger.linear_fc2", OUT, MRG);
+    t.mfc2b = try bfUp(c, d, P ++ "merger.linear_fc2.bias");
+}
+
+/// A card's tower kernels (its own module of the vision image) and inverse frequencies, as load makes them.
+fn kernels(d: *dv.Dev) !Kern {
+    var inv: [18]f32 = undefined;
+    for (&inv, 0..) |*v, i| v.* = @floatCast(1.0 / std.math.pow(f64, 10000.0, @as(f64, @floatFromInt(2 * i)) / 36.0));
+    const m = try d.module(img.vision[0..]);
+    return .{
+        .k_bf = try d.kernel(m, "vis_to_bf16", 256),
+        .k_bfh = try d.kernel(m, "vis_bf_to_h", 256),
+        .k_embed = try d.kernel(m, "vis_embed", 256),
+        .k_ln = try d.kernel(m, "vis_ln", 256),
+        .k_rope = try d.kernel(m, "vis_qkv_rope", 128),
+        .k_attn = try d.kernel(m, "vis_attn", 16),
+        .k_res = try d.kernel(m, "vis_bias_res", 256),
+        .k_gelu = try d.kernel(m, "vis_bias_gelu", 256),
+        .k_out = try d.kernel(m, "vis_bias_out", 256),
+        .inv = try d.upload(std.mem.sliceAsBytes(&inv)),
+    };
+}
+
+/// TF_FLASH_TOWER_SPREAD: the tower over devs (part p's blocks per counts, the patch embedding and position table on
+/// part 0, the merger on the last), each part's weights read and widened exactly as load does on one card.
+pub fn loadSpread(c: *ck.Ck, devs: [PARTS]*dv.Dev, counts: [PARTS]usize) !Tower {
+    const s = try gpa.create(Spread);
+    s.devs = devs;
+    s.first[0] = 0;
+    for (0..PARTS) |p| s.first[p + 1] = s.first[p] + counts[p];
+    if (s.first[PARTS] != DEPTH) return error.BadTowerSpread;
+    for (0..PARTS) |p| s.kern[p] = try kernels(devs[p]);
+    var t: Tower = undefined;
+    const d0 = devs[0];
+    t.patch_w = try bfUp(c, d0, P ++ "patch_embed.proj.weight");
+    t.patch_b = try bfUp(c, d0, P ++ "patch_embed.proj.bias");
+    t.pos = try bfUp(c, d0, P ++ "pos_embed.weight");
+    {
+        const wb = t.patch_w;
+        t.patch_w = try d0.alloc(VD * PATCH * 2);
+        try d0.launch(s.kern[0].k_bfh, g1(VD * PATCH), .{ wb, t.patch_w, @as(i32, @intCast(VD * PATCH)) });
+        try d0.sync();
+        d0.g.free(wb);
+    }
+    for (0..PARTS) |p| for (s.first[p]..s.first[p + 1]) |b| try loadBlock(c, devs[p], &t.blocks[b], b);
+    try loadMerger(c, devs[PARTS - 1], &t);
+    // the tower's own handles: the last part's (spread towers run forwardSpread, which reads s.kern)
+    const kl = s.kern[PARTS - 1];
+    t.inv = kl.inv;
+    inline for (.{ "k_bf", "k_bfh", "k_embed", "k_ln", "k_rope", "k_attn", "k_res", "k_gelu", "k_out" }) |f| @field(t, f) = @field(kl, f);
+    t.spread = s;
     return t;
 }
 
@@ -196,6 +288,62 @@ fn stopAt(d: *dv.Dev, x: *anyopaque, rows: *anyopaque, n: usize) !void {
     try d.sync();
 }
 
+/// TF_FLASH_TOWER_SPREAD: forward's launches in its order (stop 0), each part's on its card with its kernels. The
+/// residual stream x is the only plane a block reads from the block before, so it alone crosses a part boundary:
+/// copied to one pinned host plane on the finishing card's list, which is drained, then from it on the next card's
+/// list ahead of its launches (n x 4,608 bytes a hop: 18.9 MB at 4,096 patches). Every other plane is the part's own,
+/// freed once its card is drained. pixels, taps and tapw are on part 0's card, pos[p] on part p's (vis_qkv_rope reads
+/// it every block), rows on the last part's.
+fn forwardSpread(t: *const Tower, s: *const Spread, pixels: *anyopaque, pos: [PARTS]*anyopaque, taps: *anyopaque, tapw: *anyopaque, n: usize, rows: *anyopaque) !void {
+    dv.ran("vis_split");
+    dv.ran("vis_spread");
+    const hx = try s.devs[0].g.hostAlloc(n * VD * 4); // the shared context's: every card copies through it
+    defer s.devs[0].g.free(hx);
+    const ni: i32 = @intCast(n);
+    const scale: f32 = 1.0 / @sqrt(72.0);
+    const nm4 = n / 4;
+    for (0..PARTS) |p| {
+        const d = s.devs[p];
+        const K = &s.kern[p];
+        const last = p == PARTS - 1;
+        const y = try d.alloc(2 * n * VI * 4); // the widest GEMM output (fc1)
+        const x = try d.alloc(n * VD * 4); // the residual stream
+        const xb = try d.alloc(2 * n * VI * 2);
+        const q = try d.alloc(n * VD * 4);
+        const k = try d.alloc(n * VD * 4);
+        const v = try d.alloc(n * VD * 4);
+        const pb: ?*anyopaque = if (p == 0) try d.alloc(2 * n * PATCH * 2) else null;
+        const xb2: ?*anyopaque = if (last) try d.alloc(2 * nm4 * MRG * 2) else null;
+        if (p == 0) {
+            try d.launch(K.k_bf, g1(n * PATCH), .{ pixels, pb.?, @as(i32, @intCast(n * PATCH)) });
+            try dv.gemmF16(d, pb.?, t.patch_w, y, 2 * n, VD, PATCH, 0, VD);
+            try d.launch(K.k_embed, .{ .x = @intCast(n) }, .{ y, t.patch_b, t.pos, taps, tapw, x });
+        } else try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, x, hx, n * VD * 4, null, 0, null));
+        for (t.blocks[s.first[p]..s.first[p + 1]]) |B| {
+            try d.launch(K.k_ln, .{ .x = @intCast(n) }, .{ x, B.n1w, B.n1b, xb, @as(i32, VD) });
+            try dv.gemmMx(d, xb, B.qkv, y, 2 * n, 3 * VD, VD, 0, 3 * VD, true);
+            try d.launch(K.k_rope, .{ .x = @intCast(n), .y = 16 }, .{ y, B.qkvb, pos[p], K.inv, q, k, v, ni });
+            try d.launch(K.k_attn, .{ .x = @intCast(n), .y = 16 }, .{ q, k, v, xb, ni, scale });
+            try dv.gemmMx(d, xb, B.proj, y, 2 * n, VD, VD, 0, VD, true);
+            try d.launch(K.k_res, g1(n * VD), .{ y, B.projb, @as(f32, 1.0), x, @as(i32, VD), @as(i32, @intCast(n * VD)) });
+            try d.launch(K.k_ln, .{ .x = @intCast(n) }, .{ x, B.n2w, B.n2b, xb, @as(i32, VD) });
+            try dv.gemmF16(d, xb, B.fc1.w, y, 2 * n, VI, VD, 0, VI);
+            try d.launch(K.k_gelu, g1(n * VI), .{ y, B.fc1b, B.fc1.g, xb, @as(i32, VI), @as(i32, @intCast(n * VI)), @as(i32, 0) });
+            try dv.gemmF16(d, xb, B.fc2.w, y, 2 * n, VD, VI, 0, VD);
+            try d.launch(K.k_res, g1(n * VD), .{ y, B.fc2b, B.fc2.g, x, @as(i32, VD), @as(i32, @intCast(n * VD)) });
+        }
+        if (last) {
+            try d.launch(K.k_ln, .{ .x = @intCast(n) }, .{ x, t.mnw, t.mnb, xb, @as(i32, VD) });
+            try dv.gemmF16(d, xb, t.mfc1.w, y, 2 * nm4, MRG, MRG, 0, MRG);
+            try d.launch(K.k_gelu, g1(nm4 * MRG), .{ y, t.mfc1b, t.mfc1.g, xb2.?, @as(i32, MRG), @as(i32, @intCast(nm4 * MRG)), @as(i32, 1) });
+            try dv.gemmF16(d, xb2.?, t.mfc2.w, y, 2 * nm4, OUT, MRG, 0, OUT);
+            try d.launch(K.k_out, g1(nm4 * OUT), .{ y, t.mfc2b, t.mfc2.g, rows, @as(i32, OUT), @as(i32, @intCast(nm4 * OUT)) });
+        } else try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, hx, x, n * VD * 4, null, 0, null));
+        try d.sync();
+        for ([_]?*anyopaque{ pb, y, x, xb, q, k, v, xb2 }) |o| if (o) |b| d.g.free(b);
+    }
+}
+
 fn readFile(path: []const u8) ![]u8 {
     const z = try std.fmt.allocPrintSentinel(gpa, "{s}", .{path}, 0);
     defer gpa.free(z);
@@ -218,6 +366,7 @@ fn readFile(path: []const u8) ![]u8 {
 /// One prepared image (core/qwen_vl/geometry's patches, a gh x gw grid in merge order) through the tower on `d`:
 /// its merged rows f32 [gh / 2 x gw / 2][2560] into `out` on the host.
 pub fn encodePixels(t: *const Tower, d: *dv.Dev, pixels: []const f32, gh: u32, gw: u32, out: []f32) !void {
+    if (t.spread) |s| return encodeSpread(t, s, pixels, gh, gw, out);
     const n: usize = @as(usize, gh) * gw;
     if (pixels.len != n * PATCH or out.len != n / 4 * OUT or gh % 2 != 0 or gw % 2 != 0) return error.BadImage;
     const tb = try tables(gh, gw, 48);
@@ -238,6 +387,34 @@ pub fn encodePixels(t: *const Tower, d: *dv.Dev, pixels: []const f32, gh: u32, g
     defer d.g.free(drows);
     try forward(t, d, dpx, dpos, dtaps, dtapw, n, drows, 0);
     try d.read(drows, std.mem.sliceAsBytes(out));
+}
+
+/// encodePixels on a spread tower (TF_FLASH_TOWER_SPREAD): the image's inputs on part 0's card, its positions on
+/// every part's, its rows read back from the last part's.
+fn encodeSpread(t: *const Tower, s: *const Spread, pixels: []const f32, gh: u32, gw: u32, out: []f32) !void {
+    const n: usize = @as(usize, gh) * gw;
+    if (pixels.len != n * PATCH or out.len != n / 4 * OUT or gh % 2 != 0 or gw % 2 != 0) return error.BadImage;
+    const tb = try tables(gh, gw, 48);
+    defer {
+        gpa.free(tb.pos);
+        gpa.free(tb.taps);
+        gpa.free(tb.tapw);
+    }
+    const d0 = s.devs[0];
+    const dl = s.devs[PARTS - 1];
+    const dpx = try d0.upload(std.mem.sliceAsBytes(pixels));
+    defer d0.g.free(dpx);
+    var dpos: [PARTS]*anyopaque = undefined;
+    for (0..PARTS) |p| dpos[p] = try s.devs[p].upload(std.mem.sliceAsBytes(tb.pos));
+    defer for (0..PARTS) |p| s.devs[p].g.free(dpos[p]);
+    const dtaps = try d0.upload(std.mem.sliceAsBytes(tb.taps));
+    defer d0.g.free(dtaps);
+    const dtapw = try d0.upload(std.mem.sliceAsBytes(tb.tapw));
+    defer d0.g.free(dtapw);
+    const drows = try dl.alloc(n * VD * 4);
+    defer dl.g.free(drows);
+    try forwardSpread(t, s, dpx, dpos, dtaps, dtapw, n, drows);
+    try dl.read(drows, std.mem.sliceAsBytes(out));
 }
 
 /// One image of tools/fn_ref/vision_ref.py's dump (`prefix`.pixels.f32 / .pos / .taps / .tapw / .grid) through the
