@@ -5,6 +5,7 @@
 const std = @import("std");
 const lanes = @import("lanes");
 const sampling = lanes.sampling;
+const topk = @import("xpu_flash_topk.zig");
 pub const Sampling = sampling.Sampling;
 
 extern "c" fn exp(x: f64) f64;
@@ -46,8 +47,16 @@ fn before(a: f64, ia: u32, b: f64, ib: u32) bool {
 /// (`below + 1` kept), the min_p floor. p is the softmax of the kept scaled logits.
 pub fn target(row: []const f32, s: Sampling, out: *Dist) !void {
     std.debug.assert(applies(s));
-    const k: usize = @min(s.top_k, row.len);
     var vals: [256]f64 = undefined;
+    const n = try scan(row, s, &vals, out);
+    return finish(&vals, n, s, out);
+}
+
+/// target's scan: the top_k largest of `row` into vals and out.ids (TF_SRV_SCAN_VEC: xpu_flash_topk's prefiltered
+/// form, the same vals, ids and count); the count kept.
+pub fn scan(row: []const f32, s: Sampling, vals: *[256]f64, out: *Dist) !usize {
+    const k: usize = @min(s.top_k, row.len);
+    if (topk.vec) return topk.scanVec(u32, row, k, vals, &out.ids);
     var n: usize = 0;
     for (row, 0..) |v32, i| {
         const v: f64 = v32;
@@ -62,6 +71,11 @@ pub fn target(row: []const f32, s: Sampling, out: *Dist) !void {
         vals[j] = v;
         out.ids[j] = @intCast(i);
     }
+    return n;
+}
+
+/// target after its scan: the n kept (vals, out.ids) cut and normalised into out (vals is read, not changed).
+pub fn finish(vals: *const [256]f64, n: usize, s: Sampling, out: *Dist) !void {
     // choose() sorts its candidates by value then id; the scan's order already is that (asserted)
     for (1..n) |j| std.debug.assert(before(vals[j - 1], out.ids[j - 1], vals[j], out.ids[j]));
     const t = @max(s.temperature, 1e-6);
@@ -240,4 +254,38 @@ test "decide: committed tokens follow p for any q (a small vocabulary, many keys
     // acceptance sum(min(p, q)) for a draft drawn from q (a chance draft hit counts too: d drawn and kept)
     const a = @as(f64, @floatFromInt(accepted)) / @as(f64, @floatFromInt(N));
     try std.testing.expect(a >= want_acc - 0.004);
+}
+
+test "target: TF_SRV_SCAN_VEC's scan gives the same Dist, bit for bit" {
+    const gpa = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(1126);
+    const rnd = prng.random();
+    const row = try gpa.alloc(f32, 248320);
+    defer gpa.free(row);
+    const sets = [_]Sampling{
+        .{ .seed = 0, .temperature = 1.0, .top_k = 20, .top_p = 0.95 },
+        .{ .seed = 0, .temperature = 0.6, .top_k = 20, .top_p = 0.95 },
+        .{ .seed = 0, .temperature = 1.0, .top_k = 256, .top_p = 0.9, .min_p = 0.05 },
+        .{ .seed = 0, .temperature = 0.7, .top_k = 1, .top_p = 0.0 },
+    };
+    defer topk.vec = false;
+    for (0..60) |trial| {
+        for (row) |*v| v.* = if (trial % 3 == 0) @floatFromInt(rnd.uintLessThan(u32, 16)) else rnd.floatNorm(f32) * 2.5;
+        if (trial % 7 == 0) row[rnd.uintLessThan(usize, row.len)] = std.math.nan(f32);
+        for (sets) |s| {
+            var a: Dist = .{};
+            var b: Dist = .{};
+            topk.vec = false;
+            const ea = target(row, s, &a);
+            topk.vec = true;
+            const eb = target(row, s, &b);
+            if (ea) |_| {
+                try eb;
+                try std.testing.expectEqual(a.n, b.n);
+                try std.testing.expectEqualSlices(u32, a.ids[0..a.n], b.ids[0..b.n]);
+                try std.testing.expectEqualSlices(u64, @as([]const u64, @ptrCast(a.p[0..a.n])), @as([]const u64, @ptrCast(b.p[0..b.n])));
+                try std.testing.expectEqualSlices(u64, @as([]const u64, @ptrCast(a.scaled[0..a.n])), @as([]const u64, @ptrCast(b.scaled[0..b.n])));
+            } else |e| try std.testing.expectError(e, eb);
+        }
+    }
 }

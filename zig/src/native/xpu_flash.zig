@@ -6,6 +6,7 @@ const lanes = @import("lanes");
 const fq = @import("xpu_flash");
 const FlashLanes = @import("xpu_flash_lanes.zig").Lanes;
 const sampling = lanes.sampling;
+const topk = @import("xpu_flash_topk.zig");
 const vl = fq.qwen_vl;
 // the tokens the chat template wraps an image in: vision_start, image_pad, vision_end (text that spells one stays text)
 const vis_markers = [3]u32{ 248053, 248056, 248054 };
@@ -32,7 +33,10 @@ fn pickRow(gpa: Allocator, row: []const f32, position: u64, s: api.Sampling) !u3
     var vals: [256]f64 = undefined;
     var ids: [256]u64 = undefined;
     var n: usize = 0;
-    for (row, 0..) |v32, i| {
+    // TF_SRV_SCAN_VEC: the same scan with xpu_flash_topk's 16-lane prefilter (the same vals, ids and count)
+    if (topk.vec) {
+        n = try topk.scanVec(u64, row, k, &vals, &ids);
+    } else for (row, 0..) |v32, i| {
         const v: f64 = v32;
         if (!std.math.isFinite(v)) return error.NonfiniteLogits;
         if (n == k and !(v > vals[k - 1])) continue; // equal values keep the lower id, already held
@@ -306,6 +310,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     h.io = io;
     h.vis_cfg = vis_cfg;
     h.back = .{ .gpa = gpa, .runner = runner, .drafter = null, .pick = pickCtx, .pick_ctx = gpa_box, .slots = slots };
+    h.back.pick_row = true; // fn-srvs1's TF_SRV_DRAW_PAR: `pick` is pickRow (its top-k draw is a scan, then choose)
     // TF_FLASH_PICK_THREADS's draws allocate from a thread-safe allocator (the values drawn do not depend on it)
     const mt_box = try gpa.create(Allocator);
     errdefer gpa.destroy(mt_box);

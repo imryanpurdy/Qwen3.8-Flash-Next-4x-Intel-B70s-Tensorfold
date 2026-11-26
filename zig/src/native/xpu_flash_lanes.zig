@@ -8,6 +8,7 @@ const snap_host = @import("xpu_qwen27").snap_host; // the host tier's bookkeepin
 const be = lanes.backend;
 const spec = @import("xpu_flash_spec.zig");
 const timing = @import("xpu_flash_timing.zig");
+const topk = @import("xpu_flash_topk.zig");
 const Drafter = xq.drafter.Drafter;
 const Allocator = std.mem.Allocator;
 
@@ -62,6 +63,60 @@ const Picker = struct {
         for (items) |it| {
             p.got[it.row] = if (b.runner.rowLogits(it.row)) |logits| b.pick(b.pick_ctx_mt.?, logits, it.position, it.sp) else |e| e;
             p.have[it.row] = true;
+        }
+    }
+};
+
+/// TF_SRV_DRAW_PAR (fn-srvs1): preDrawAll's rows. A row the rejection rule decides (a held draft with a record) is
+/// scanned once on a pool thread: its target (spec.scan then spec.finish, which is spec.target) into dists, and, when
+/// `pick` is pickRow, its keyed draw from the same scan (pickRow's top-k branch: the scan, then sampling.choose)
+/// into the picker's got for the loop's draw after a rejection. Every other row: `pick` as preDraw draws it. Each
+/// value is the one the loop computes in row order (pure functions of the row's logits, its position and its
+/// sampling; the allocator is the thread-safe one), its error kept until the loop reaches the row.
+const Wide = struct {
+    list: [xq.MAX_ROWS]Item = undefined,
+    dists: [xq.MAX_ROWS]spec.Dist = undefined,
+    dres: [xq.MAX_ROWS]anyerror!void = undefined,
+    dhave: [xq.MAX_ROWS]bool = @splat(false),
+    const Item = struct { row: u32, position: u64, sp: api.Sampling, rec: bool };
+
+    fn run(x: *Wide, b: *Lanes, items: []const Item) void {
+        const p = b.picker.?;
+        for (items) |it| {
+            if (!it.rec) {
+                p.got[it.row] = if (b.runner.rowLogits(it.row)) |logits| b.pick(b.pick_ctx_mt.?, logits, it.position, it.sp) else |e| e;
+                p.have[it.row] = true;
+                continue;
+            }
+            x.dhave[it.row] = true;
+            const logits = b.runner.rowLogits(it.row) catch |e| {
+                x.dres[it.row] = e;
+                if (b.pick_row) {
+                    p.got[it.row] = e; // `pick` would fail on the same read
+                    p.have[it.row] = true;
+                }
+                continue;
+            };
+            // pickRow scans with k = top_k, spec.scan with min(top_k, row length): the same when the row holds top_k
+            const same_scan = b.pick_row and logits.len >= it.sp.top_k;
+            const d = &x.dists[it.row];
+            var vals: [256]f64 = undefined;
+            const n = spec.scan(logits, it.sp, &vals, d) catch |e| {
+                x.dres[it.row] = e;
+                if (same_scan) {
+                    p.got[it.row] = e; // pickRow's scan fails the same way
+                    p.have[it.row] = true;
+                }
+                continue;
+            };
+            x.dres[it.row] = spec.finish(&vals, n, it.sp, d);
+            if (same_scan) {
+                var ids: [256]u64 = undefined;
+                for (ids[0..n], d.ids[0..n]) |*o, v| o.* = v;
+                const gpa: *const Allocator = @ptrCast(@alignCast(b.pick_ctx_mt.?));
+                p.got[it.row] = if (lanes.sampling.choose(gpa.*, vals[0..n], ids[0..n], it.position, it.sp)) |t| @intCast(t) else |e| e;
+                p.have[it.row] = true;
+            }
         }
     }
 };
@@ -136,6 +191,12 @@ pub const Lanes = struct {
     pick_threads: u32 = 0,
     pick_ctx_mt: ?*anyopaque = null,
     picker: ?*Picker = null,
+    /// fn-srvs1: `pick` is xpu_flash's pickRow (set by its lane host), so a row's keyed draw may come from the scan
+    /// its target already ran (TF_SRV_DRAW_PAR)
+    pick_row: bool = false,
+    /// TF_SRV_DRAW_PAR=1 (with the pick threads): the rejection rule's rows scanned on the pool too (preDrawAll)
+    draw_par: bool = false,
+    wide: ?*Wide = null,
 
     pub const max_slots = xq.MAX_SLOTS;
     pub const tap_row = TAP_ROW;
@@ -245,6 +306,17 @@ pub const Lanes = struct {
             b.pick_threads = if (n >= 2 and b.pick_ctx_mt != null) @min(n, Picker.MAX) else 0;
         }
         if (b.logit_sel or b.pick_threads > 0) std.log.info("flash: logits rows only as read {}, host draws on {d} threads", .{ b.logit_sel, b.pick_threads });
+        // fn-srvs1 (off by default): TF_SRV_SCAN_VEC=1 the host draws' top-k scan prefiltered (xpu_flash_topk);
+        // TF_SRV_DRAW_PAR=1 the rejection rule's rows scanned on the pick threads (needs TF_FLASH_PICK_THREADS >= 2)
+        const on = struct {
+            fn f(name: [*:0]const u8) bool {
+                const v = std.c.getenv(name) orelse return false;
+                return !std.mem.eql(u8, std.mem.span(v), "0");
+            }
+        }.f;
+        topk.vec = on("TF_SRV_SCAN_VEC");
+        b.draw_par = on("TF_SRV_DRAW_PAR") and b.pick_threads > 0;
+        if (topk.vec or on("TF_SRV_DRAW_PAR")) std.log.info("flash: fn-srvs1: TF_SRV_SCAN_VEC {}, TF_SRV_DRAW_PAR {}{s}", .{ topk.vec, b.draw_par, if (on("TF_SRV_DRAW_PAR") and !b.draw_par) " (no pick threads: off)" else "" });
     }
 
     fn lapIn(b: *Lanes, l: lanes.laps.Lap) lanes.laps.Lap {
@@ -833,7 +905,8 @@ pub const Lanes = struct {
         if (nm > 0) try r.argmaxMasked(b.mask_rows[0..nm], b.mask_bits.?[0 .. nm * mwords], mwords, &mtok);
         // TF_FLASH_PICK_THREADS: every row the loop below may draw with `pick` drawn first, on the pool's threads
         // (rows the rejection rule takes are left to the loop, which draws any it then needs in order)
-        const pre = if (b.pick_threads > 0 and r.want_logits) try b.preDraw(windows) else 0;
+        // TF_SRV_DRAW_PAR: the rows the rejection rule decides too (their targets, and their draws after a rejection)
+        const pre = if (b.pick_threads > 0 and r.want_logits) (if (b.draw_par) try b.preDrawAll(windows) else try b.preDraw(windows)) else 0;
         var mi: usize = 0;
         var row: u32 = 0;
         for (windows, out, 0..) |w, o, i| {
@@ -846,10 +919,14 @@ pub const Lanes = struct {
                     const rec = &b.runner.held_rec[b.wslots[i]][j];
                     if (rec.n > 0) {
                         const sp = w.stream.sampling.?;
-                        try spec.target(try r.rowLogits(row), sp, &b.dist);
+                        var dist: *const spec.Dist = &b.dist;
+                        if (pre > 0 and b.draw_par and b.wide.?.dhave[row]) { // preDrawAll's target of this row
+                            try b.wide.?.dres[row];
+                            dist = &b.wide.?.dists[row];
+                        } else try spec.target(try r.rowLogits(row), sp, &b.dist);
                         const d = b.ids[b.wfirst[i] + 1 + j];
                         xq.pathRan("spec_decide");
-                        const t = try spec.decide(&b.dist, d, rec, sp, w.positions[j]);
+                        const t = try spec.decide(dist, d, rec, sp, w.positions[j]);
                         o.sampled[j] = t;
                         b.spec_rows += 1;
                         if (t == d) b.spec_kept += 1 else live = false;
@@ -921,6 +998,55 @@ pub const Lanes = struct {
         defer group.cancel(io);
         for (1..parts) |k| group.async(io, Picker.run, .{ p, b, p.list[n * k / parts .. n * (k + 1) / parts] });
         Picker.run(p, b, p.list[0 .. n / parts]);
+        try group.await(io);
+        return n;
+    }
+
+    /// TF_SRV_DRAW_PAR: preDraw's rows and the rows it leaves to the loop's rejection rule (a held draft with a
+    /// record), every one on the pool's threads (Wide.run); the rule's targets in wide.dists, the draws in the
+    /// picker's got as preDraw leaves them. Returns the rows taken (0: fewer than two, the loop draws as before).
+    fn preDrawAll(b: *Lanes, windows: []const be.Window) !usize {
+        if (b.picker == null) {
+            const p = try b.gpa.create(Picker);
+            p.* = .{ .threaded = .init(std.heap.page_allocator, .{ .async_limit = .limited(b.pick_threads - 1) }) };
+            b.picker = p;
+        }
+        if (b.wide == null) {
+            const x = try b.gpa.create(Wide);
+            x.* = .{};
+            b.wide = x;
+        }
+        const p = b.picker.?;
+        const x = b.wide.?;
+        @memset(&p.have, false);
+        @memset(&x.dhave, false);
+        var n: usize = 0;
+        var nrec: usize = 0;
+        var row: u32 = 0;
+        for (windows, 0..) |w, i| {
+            const words = if (w.masks.len > 0) w.masks.len / b.widths[i] else 0;
+            const sp = w.stream.sampling orelse {
+                row += b.widths[i];
+                continue;
+            };
+            const live = w.parents == null and words == 0 and spec.applies(sp);
+            for (0..b.widths[i]) |j| {
+                defer row += 1;
+                if (words > 0) continue;
+                const rec = live and j < w.held and b.runner.held_rec[b.wslots[i]][j].n > 0;
+                x.list[n] = .{ .row = row, .position = w.positions[j], .sp = sp, .rec = rec };
+                n += 1;
+                nrec += @intFromBool(rec);
+            }
+        }
+        if (n < 2) return 0;
+        if (nrec > 0) xq.pathRan("srv_draw_par");
+        const parts = @min(b.pick_threads, n);
+        var group: std.Io.Group = .init;
+        const io = p.threaded.io();
+        defer group.cancel(io);
+        for (1..parts) |k| group.async(io, Wide.run, .{ x, b, x.list[n * k / parts .. n * (k + 1) / parts] });
+        Wide.run(x, b, x.list[0 .. n / parts]);
         try group.await(io);
         return n;
     }
