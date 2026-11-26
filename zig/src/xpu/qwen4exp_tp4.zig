@@ -1350,13 +1350,23 @@ fn visChunk(g: *Gen4, sl: usize, s: *const Vis, pos0: usize, rows: usize) !void 
 }
 
 /// --vision: the image tower resident on `card` (before the KV pool is sized, so the pool leaves it room).
+/// TF_FLASH_TOWER_SPREAD=1 (off by default): its blocks across cards 1-3 instead (vis.loadSpread; the same kernels
+/// and bits, card 3 the least-free card no longer); `card` stays the card its rows are read back from.
 pub fn visionOpen(g: *Gen4, card: usize) !void {
     const vis = @import("qwen4exp_vision.zig");
     const t = try gpa.create(vis.Tower);
-    t.* = try vis.load(g.c, g.dev(card));
+    t.* = try loadTower(g, card);
     g.tower = t;
     g.tower_card = card;
     g.memMark(.tower);
+}
+
+/// The tower on `card`, or with TF_FLASH_TOWER_SPREAD across cards 1-3 (the harness's image path and the server's).
+fn loadTower(g: *Gen4, card: usize) !@import("qwen4exp_vision.zig").Tower {
+    const vis = @import("qwen4exp_vision.zig");
+    const cnt = (try vis.spreadCounts()) orelse return vis.load(g.c, g.dev(card));
+    std.log.info("tp4: TF_FLASH_TOWER_SPREAD: the image tower's blocks {d} / {d} / {d} on cards 1 / 2 / 3 (the patch embedding on card 1, the merger on card 3)", .{ cnt[0], cnt[1], cnt[2] });
+    return vis.loadSpread(g.c, .{ g.dev(1), g.dev(2), g.dev(3) }, cnt);
 }
 
 /// Slot `sl`'s prompt pass begins: with images (fields pixels, gh, gw, at, tokens in prompt order), each through
@@ -5282,14 +5292,21 @@ pub fn runGen4() !void {
             dv.ran("vis_ref_rows");
             break :blk vis.Encoded{ .rows = rows, .grid = .{ @intCast(@divExact(gr[1], 2)), @intCast(@divExact(gr[2], 2)) } };
         } else if (std.mem.endsWith(u8, std.mem.span(v), ".png")) blk: {
-            // a PNG: the server's path (core/picture's decode and the processor's patches, the host tables)
-            const tower = try vis.load(&c, g.dev(0));
+            // a PNG: the server's path (core/picture's decode and the processor's patches, the host tables);
+            // TF_FLASH_TOWER_SPREAD: the tower across cards 1-3 (else on card 0)
+            const tower = try loadTower(g, 0);
             const vc = try vis.config(l1.MODEL);
             const png = try l1.readWhole(std.mem.span(v));
             const p = try core.qwen_vl.geometry.prepare(std.Io.Threaded.global_single_threaded.io(), gpa, png, vc, 16384);
             const rows = try gpa.alloc(f32, @as(usize, p.tokens) * D);
             try vis.encodePixels(&tower, g.dev(0), p.pixels, p.gh, p.gw, rows);
             dv.ran("vis_tower");
+            // Q4_VIS_ROWS_OUT=FILE: the tower's f32 rows as computed (the spread's byte compare)
+            if (std.c.getenv("Q4_VIS_ROWS_OUT")) |o| {
+                const fd = try openOut(std.mem.span(o));
+                defer _ = std.c.close(fd);
+                try writeAll(fd, std.mem.sliceAsBytes(rows));
+            }
             break :blk vis.Encoded{ .rows = rows, .grid = .{ p.gh / 2, p.gw / 2 } };
         } else blk: {
             const tower = try vis.load(&c, g.dev(0));
