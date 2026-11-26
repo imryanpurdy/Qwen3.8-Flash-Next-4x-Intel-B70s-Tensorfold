@@ -174,7 +174,9 @@ fi
 # ---------------------------------------------------------------- 4. the server
 echo "== server"
 LOG=$STATE/serve.log
-nohup "$BIN" serve "$CK" --tp 4 --host "$HOST" --port "$PORT" --name "$NAME" --context "$CONTEXT" --parallel "$PARALLEL" \
+# the KV pool takes the free VRAM after load minus the prompt cache and 1.0 GiB of headroom (measured: the peak
+# leaves ~0.9 GiB under what the driver offers)
+TF_FLASH_POOL_HEADROOM_GIB=1.0 nohup "$BIN" serve "$CK" --tp 4 --host "$HOST" --port "$PORT" --name "$NAME" --context "$CONTEXT" --parallel "$PARALLEL" \
   --prompt-cache-gib 2 --prompt-cache-host-gib "$HOST_CACHE" --no-update-check "${VISION[@]}" > "$LOG" 2>&1 &
 echo $! > "$STATE/serve.pid"
 echo "  pid $(cat "$STATE/serve.pid"), log .state/serve.log; loading (1-3 min, longer on the first start while the page cache fills)"
