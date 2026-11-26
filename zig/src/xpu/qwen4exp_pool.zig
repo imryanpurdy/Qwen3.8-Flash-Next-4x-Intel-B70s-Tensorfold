@@ -31,12 +31,23 @@ const MAXL = 16; // paged layers at most (12 attention layers and the MTP head)
 /// Slots at most (tp4.MAXS: --parallel up to 32; a slot's bookkeeping here is a few hundred bytes until it maps).
 pub const MAXS = 32;
 
+/// The raw indexer key buffers (kind 2) as rings of one page, RING_ROWS rows (TF_FLASH_IKC_RING=1, set before
+/// Pool.init; off by default). Only qsa_pool reads raw keys back, the four of the block a row completes, so a ring
+/// of 8,192 rows holds every key a pooling reads (a forward writes at most TMAX + SLACK rows past its block's first):
+/// the same values in fewer pages, 17,472 -> 14,144 bytes a token a card over 13 paged layers. The kernels take
+/// positions mod RING_ROWS (Qsa.ring); snapshots keep min(at, RING_ROWS) rows of it (Runner.idxRawBytes).
+pub var ikc_ring = false;
+pub const RING_ROWS: usize = PAGE / kind_bytes[2];
+const RING_KIND: usize = 2;
+
 pub fn pagesOf(kind: usize, tokens: usize) usize {
+    if (ikc_ring and kind == RING_KIND) return @intFromBool(tokens > 0);
     return (tokens * kind_bytes[kind] + PAGE - 1) / PAGE;
 }
 
-/// Tokens `n` pages of `kind` cover.
+/// Tokens `n` pages of `kind` cover (a ring's page covers any position).
 fn tokensOf(kind: usize, n: usize) usize {
+    if (ikc_ring and kind == RING_KIND) return if (n > 0) std.math.maxInt(usize) else 0;
     return n * PAGE / kind_bytes[kind];
 }
 

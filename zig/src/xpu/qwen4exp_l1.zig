@@ -3476,6 +3476,7 @@ pub const Qsa = struct {
     nkr: *anyopaque = undefined, // [TMAX] i32
     spr: *anyopaque = undefined,
     maxblocks: usize = 0,
+    ring: i32 = 0, // the raw key caches as rings of this many rows (qsa_ikc; the TP4 pool's TF_FLASH_IKC_RING), 0: linear
     k_iq: ze.H = null,
     k_ikc: ze.H = null,
     k_pool: ze.H = null,
@@ -3548,13 +3549,15 @@ pub const Qsa = struct {
         const p0: i32 = @intCast(pos0);
         const np: ?*anyopaque = null;
         try d.launch(q.k_iq, .{ .x = @intCast(rows * 4) }, .{ q.ip, gq, invf, q.iq, p0, pos, mt });
-        try d.launch(q.k_ikc, .{ .x = @intCast((rows * 128 + 255) / 256) }, .{ q.ip, if (pos != null) ikc else dv.off(ikc, pos0 * 128 * 2), @as(i32, @intCast(rows)), pos });
+        // a ring (q.ring): the cache's base and absolute rows, the kernels take them mod the ring; else the offset views
+        const ring = q.ring != 0;
+        try d.launch(q.k_ikc, .{ .x = @intCast((rows * 128 + 255) / 256) }, .{ q.ip, if (pos != null or ring) ikc else dv.off(ikc, pos0 * 128 * 2), @as(i32, @intCast(rows)), pos, if (pos == null and ring) p0 else @as(i32, 0), q.ring });
         const b0 = pos0 / 4;
         const b1 = (pos0 + rows) / 4;
         if (pos != null and rows == 1) {
-            try d.launch(q.k_pool, .{ .x = 1 }, .{ ikc, gk, invf, pooled, @as(i32, 0), pos, mt, np });
+            try d.launch(q.k_pool, .{ .x = 1 }, .{ ikc, gk, invf, pooled, @as(i32, 0), pos, mt, np, q.ring });
         } else if (b1 > b0) try d.launch(q.k_pool, .{ .x = @intCast(b1 - b0) }, .{
-            dv.off(ikc, b0 * 4 * 128 * 2), gk, invf, dv.off(pooled, b0 * 128 * 2), @as(i32, @intCast(b0 * 4)), np, np, boff,
+            if (ring) ikc else dv.off(ikc, b0 * 4 * 128 * 2), gk, invf, dv.off(pooled, b0 * 128 * 2), @as(i32, @intCast(b0 * 4)), np, np, boff, q.ring,
         });
         if (!q.on) return false;
         if (pos == null and b1 <= QSA_TOP) return false;
@@ -3586,7 +3589,7 @@ pub const Qsa = struct {
                 q.sc, dv.off(q.ids, r0 * QSA_IDW * 4), dv.off(q.nkr, r0 * 4), dv.off(q.spr, r0 * 4), @as(i32, @intCast(q.maxblocks)), p, po,
             });
         }
-        if (li == 3) if (std.c.getenv("Q4_QSA_DUMP")) |e| q.dump(d, li, std.mem.span(e), rows, pos0);
+        if (li == 3 and q.ring == 0) if (std.c.getenv("Q4_QSA_DUMP")) |e| q.dump(d, li, std.mem.span(e), rows, pos0); // a ring holds no linear keys to dump
         return true;
     }
 

@@ -232,6 +232,15 @@ const SlotSt = struct {
     pooled: [NLH]?*anyopaque = @splat(null),
 };
 
+/// The parts of a card's allocated VRAM (Gen4.mem), in load order: what each load phase added to deviceBytes.
+/// experts: the rank stores; moe: the round planes (TP512, DevRound); dense: the layers' weights and their HC, router
+/// and dense planes; head: the MTP head (its weights, draft rows and planes); vocab: the embedding and lm_head
+/// quarters and the final mixer; work: the per-card scratch (initCard: hc / gdn / attention / indexer / exchange
+/// planes); ple: the PLE block's device parts; slots: every slot's GDN states, conv windows and tables, the batched
+/// step's tables, stash and spare; tower: --vision's image tower. The KV pool's pages and recorded lists are not here.
+pub const MemPart = enum { experts, moe, dense, head, vocab, work, ple, slots, tower };
+pub const mem_parts = @typeInfo(MemPart).@"enum".field_names.len;
+
 pub const Gen4 = struct {
     c: *ck.Ck,
     tp: l1.TP512,
@@ -312,9 +321,20 @@ pub const Gen4 = struct {
     hclock: u64 = 0,
     pool: kvp.Pool = undefined, // every slot's paged caches (K, V, indexer keys), a range of address space each
     paged: [NLH]usize = @splat(0), // a paged layer's index in the pool (attention layers, then the head)
+    mem: [R][mem_parts]usize = @splat(@splat(0)), // each card's allocated bytes by part (memMark; the boot breakdown)
+    mem_at: [R]usize = @splat(0),
 
     pub fn dev(g: *Gen4, r: usize) *dv.Dev {
         return &g.tp.devs[r];
+    }
+
+    /// What every card allocated since the last mark, charged to `part`.
+    pub fn memMark(g: *Gen4, part: MemPart) void {
+        for (0..R) |r| {
+            const now = g.dev(r).g.deviceBytes();
+            g.mem[r][@intFromEnum(part)] += now -| g.mem_at[r];
+            g.mem_at[r] = now;
+        }
     }
 
     pub fn init(c: *ck.Ck) !*Gen4 {
@@ -485,25 +505,33 @@ pub const Gen4 = struct {
         dv.mxr_wide = if (std.c.getenv("Q4_MXR_WIDE") != null) 1 else 0;
         dv.mx_dpas = if (std.c.getenv("Q4_MX_DPAS")) |v| std.fmt.parseInt(u8, std.mem.span(v), 10) catch 1 else 0;
         if (std.c.getenv("Q4_GEN_HDUMP")) |e| g.hdump = std.mem.span(e);
+        w_views = envOn("TF_FLASH_W_VIEWS");
+        gdn_trim = envOn("TF_FLASH_GDN_TRIM");
         const t0 = l1.nowNs();
         g.tp = try l1.TP512.init(TMAX);
         g.dr = try l1.DevRound.init(&g.tp, TMAX);
+        for (0..R) |r| g.mem[r][@intFromEnum(MemPart.experts)] = g.tp.stores[r].bytes;
+        g.memMark(.moe); // less the stores, charged above (mem_at starts at 0: the opened cards' own buffers too)
+        for (0..R) |r| g.mem[r][@intFromEnum(MemPart.moe)] -|= g.tp.stores[r].bytes;
         std.debug.print("tp4: expert stores resident, {d:.1} s\n", .{@as(f64, @floatFromInt(l1.nowNs() - t0)) / 1e9});
         for (0..NLY) |li| {
             try loadLayer(g, li);
             if ((li + 1) % 8 == 0) std.debug.print("  {d} layers, {d:.1} s\n", .{ li + 1, @as(f64, @floatFromInt(l1.nowNs() - t0)) / 1e9 });
         }
+        g.memMark(.dense);
         g.mtp = mtp_on or std.c.getenv("Q4_MTP") != null;
         if (g.mtp) {
             try loadHead(g);
             std.debug.print("tp4: MTP head resident, {d:.1} s\n", .{@as(f64, @floatFromInt(l1.nowNs() - t0)) / 1e9});
         }
+        g.memMark(.head);
         {
             var mh = try l1.loadHc(c, "model.language_model.hyper_connection_mixer", false);
             for (0..R) |r| g.mixW[r] = try l1.uploadHc(g.dev(r), mh);
             freeHc(&mh);
         }
         g.vs = try l1.uploadVocabShards(c, &g.tp.devs);
+        g.memMark(.vocab);
         {
             var np: usize = 0;
             for (0..NLY) |li| if (l1.isAttnLayer(li)) {
@@ -516,6 +544,10 @@ pub const Gen4 = struct {
             }
             var devs: [R]*dv.Dev = undefined;
             for (0..R) |r| devs[r] = g.dev(r);
+            // TF_FLASH_IKC_RING=1: the raw indexer keys in one-page rings (kvp.ikc_ring; the same values, ~19 % fewer
+            // pages a long stream). Off by default until the window's byte compares pass.
+            kvp.ikc_ring = envOn("TF_FLASH_IKC_RING");
+            if (kvp.ikc_ring) std.debug.print("tp4: TF_FLASH_IKC_RING: raw indexer keys in rings of {d} rows (one page a buffer)\n", .{kvp.RING_ROWS});
             g.pool = try kvp.Pool.init(gpa, devs, l1.ctx_len, nslots, np);
             if (!pool_lazy) {
                 g.pool.capacity = nslots * kvp.streamPages(np, l1.ctx_len);
@@ -526,6 +558,7 @@ pub const Gen4 = struct {
         }
         l1.qsa_caches = false; // the indexer's key caches are the pool's
         for (0..R) |r| try initCard(g, r);
+        g.memMark(.work);
         // every peer-visible plane resident on every card that touches it: the push slots, the vocab
         // shards embed_gather4 reads, the h planes card 0 writes after PLE
         for (0..R) |r| for (0..R) |q| {
@@ -574,6 +607,7 @@ pub const Gen4 = struct {
             };
             for (0..nslots) |sl| g.tailbak[sl] = try g.dev(0).alloc(pleref.NT * WIDE * 2);
         }
+        g.memMark(.ple); // with the exchanges' sinks (64 bytes a card)
         for (0..R) |r| {
             g.queues[r] = try g.dev(r).g.queue(0);
             const d = g.dev(r);
@@ -601,6 +635,7 @@ pub const Gen4 = struct {
             try g.resetStates();
         }
         try g.select(0);
+        g.memMark(.slots);
         // Q4_ROPE_TEST=a,b,c (the M-RoPE plumbing's invariance test): every row's rope at its position plus (a, b, c)
         // on the t, h, w axes, prompt and decode, every slot. Rope is relative, so the logits barely move unless a
         // rope site misses the offsets (Q4_ROPE_TEST_BREAK=1 leaves the prompt's pooled keys unshifted: the control)
@@ -724,7 +759,7 @@ pub const Gen4 = struct {
             const z = @min(@atomicLoad(usize, &g.pool.hard[g.active], .seq_cst), g.pool.covered(g.active));
             const bufs = [_]struct { p: ?*anyopaque, n: usize }{
                 .{ .p = cd.kc[HL], .n = z * 512 },     .{ .p = cd.vc[HL], .n = z * 512 },
-                .{ .p = cd.qsa.ikc[HL], .n = z * 256 }, .{ .p = cd.qsa.pooled[HL], .n = z / 4 * 4 * 64 },
+                .{ .p = cd.qsa.ikc[HL], .n = (if (kvp.ikc_ring) @min(z, kvp.RING_ROWS) else z) * 256 }, .{ .p = cd.qsa.pooled[HL], .n = z / 4 * 4 * 64 },
             };
             for (bufs) |b| {
                 if (b.n == 0) continue;
@@ -825,6 +860,17 @@ fn mxFree(c: *ck.Ck, m: Mx) void {
     c.gpa.free(m.s);
 }
 
+/// TF_FLASH_W_VIEWS=1 (off by default): the split q|gate / k / v and shared gate / up planes as views into their
+/// stacked planes (aqkv, shgu) instead of second copies: the same bytes at 64-byte aligned offsets (every kernel's
+/// alignment test reads the same), ~164 MB a card. Set in initOpts before the layers load.
+var w_views = false;
+
+/// Rows from r0 on of an MXFP8 plane of width k on the card: its value and e8m0 scale planes offset (no copy).
+fn mxRowsOf(w: dv.MxW, r0: usize, k: usize) dv.MxW {
+    std.debug.assert((r0 * k) % 64 == 0 and (r0 * (k / 32)) % 64 == 0);
+    return .{ .v = dv.off(w.v, r0 * k), .s = dv.off(w.s, r0 * (k / 32)) };
+}
+
 /// Rows [r0, r0 + nr) of each (matrix, r0, nr) piece, stacked in order, onto card d.
 fn upRows(d: *dv.Dev, pieces: []const struct { m: *const Mx, r0: usize, nr: usize }) !dv.MxW {
     const k = pieces[0].m.k;
@@ -886,13 +932,15 @@ fn loadLayer(g: *Gen4, li: usize) !void {
     defer mxFree(c, shd);
     for (0..R) |r| {
         const d = g.dev(r);
+        const shgu = try upRows(d, &.{ .{ .m = &shg, .r0 = r * SH_L, .nr = SH_L }, .{ .m = &shu, .r0 = r * SH_L, .nr = SH_L } });
         g.layers[li][r] = .{
             .dA = try l1.uploadHc(d, ha),
             .dM = try l1.uploadHc(d, hm),
             .gate = try d.upload(std.mem.sliceAsBytes(gate16)),
-            .shg = try upRows(d, &.{.{ .m = &shg, .r0 = r * SH_L, .nr = SH_L }}),
-            .shu = try upRows(d, &.{.{ .m = &shu, .r0 = r * SH_L, .nr = SH_L }}),
-            .shgu = try upRows(d, &.{ .{ .m = &shg, .r0 = r * SH_L, .nr = SH_L }, .{ .m = &shu, .r0 = r * SH_L, .nr = SH_L } }),
+            // TF_FLASH_W_VIEWS: gate and up as views of their stacked plane's rows (the same bytes), not copies
+            .shg = if (w_views) mxRowsOf(shgu, 0, HID) else try upRows(d, &.{.{ .m = &shg, .r0 = r * SH_L, .nr = SH_L }}),
+            .shu = if (w_views) mxRowsOf(shgu, SH_L, HID) else try upRows(d, &.{.{ .m = &shu, .r0 = r * SH_L, .nr = SH_L }}),
+            .shgu = shgu,
             .shd = try upCols(d, &shd, r * SH_L, SH_L),
         };
     }
@@ -974,14 +1022,21 @@ fn loadLayer(g: *Gen4, li: usize) !void {
             const d = g.dev(r);
             const kvh = r / 2;
             const L = &g.layers[li][r];
-            L.aq = try upRows(d, &.{.{ .m = &aq, .r0 = r * AQW_L, .nr = AQW_L }});
             L.aqkv = try upRows(d, &.{
                 .{ .m = &aq, .r0 = r * AQW_L, .nr = AQW_L },
                 .{ .m = &ak, .r0 = kvh * 256, .nr = 256 },
                 .{ .m = &av, .r0 = kvh * 256, .nr = 256 },
             });
-            L.ak = try upRows(d, &.{.{ .m = &ak, .r0 = kvh * 256, .nr = 256 }});
-            L.av = try upRows(d, &.{.{ .m = &av, .r0 = kvh * 256, .nr = 256 }});
+            if (w_views) {
+                // TF_FLASH_W_VIEWS: q|gate, k and v as views of the stacked plane's row ranges (the same bytes)
+                L.aq = mxRowsOf(L.aqkv.?, 0, D);
+                L.ak = mxRowsOf(L.aqkv.?, AQW_L, D);
+                L.av = mxRowsOf(L.aqkv.?, AQW_L + 256, D);
+            } else {
+                L.aq = try upRows(d, &.{.{ .m = &aq, .r0 = r * AQW_L, .nr = AQW_L }});
+                L.ak = try upRows(d, &.{.{ .m = &ak, .r0 = kvh * 256, .nr = 256 }});
+                L.av = try upRows(d, &.{.{ .m = &av, .r0 = kvh * 256, .nr = 256 }});
+            }
             L.awo = try upCols(d, &awo, r * OD_L, OD_L);
             L.iqk = try upRows(d, &.{.{ .m = &iqk, .r0 = 0, .nr = 640 }});
             L.qn = try d.upload(std.mem.sliceAsBytes(&qn));
@@ -990,6 +1045,37 @@ fn loadLayer(g: *Gen4, li: usize) !void {
             L.gk = try d.upload(std.mem.sliceAsBytes(&g32[1]));
         }
     }
+}
+
+/// TF_FLASH_GDN_TRIM=1 (off by default): the GDN scratch at a card's slice (4 key / 12 value heads) instead of
+/// dv.gdnAlloc's 48 heads. Every TP4 GDN kernel strides by the slice: gdn_prep / gdn_state / gdn_out by their HK, HV
+/// and NC arguments (GK_L, GV_L, rows / CK), gdn_pre, gdn_step and gated_norm by glue_q4tp4's and decode_q4tp4's
+/// Q27_TP=4 shapes. `p` is never read (gdnCard puts cd.pout there, gdnMulti the stash), so it is a token buffer;
+/// cin, cout, s0 and the attention halves keep their sizes. ~205 MB a card at TMAX rows, the same bits.
+var gdn_trim = false;
+
+fn gdnAllocTp4(d: *dv.Dev, rows: usize) !dv.GdnA {
+    const ncu = rows / CK;
+    return .{
+        .p = try d.alloc(4096),
+        .cin = try d.alloc(3 * l1.NCONV * 2),
+        .cout = try d.alloc(3 * l1.NCONV * 2),
+        .q = try d.alloc(rows * GK_L * 128 * 2),
+        .k = try d.alloc(rows * GK_L * 128 * 2),
+        .v = try d.alloc(rows * VD_L * 2),
+        .g = try d.alloc(rows * GV_L * 4),
+        .beta = try d.alloc(rows * GV_L * 4),
+        .la = try d.alloc(ncu * GV_L * CK * 4),
+        .wb = try d.alloc(3 * ncu * GV_L * CK * 128 * 2),
+        .u0 = try d.alloc(ncu * GV_L * CK * 128 * 4),
+        .hs = try d.alloc(3 * ncu * GV_L * 128 * 128 * 2),
+        .vn = try d.alloc(3 * ncu * GV_L * 128 * CK * 2),
+        .y = try d.alloc(rows * GV_L * 128 * 2),
+        .s0 = try d.alloc(l1.GV * 128 * 128 * 4),
+        .h = try d.alloc(rows * VD_L * 2),
+        .ahi = try d.alloc(rows * 96 * 2),
+        .alo = try d.alloc(rows * 96 * 2),
+    };
 }
 
 fn initCard(g: *Gen4, r: usize) !void {
@@ -1064,9 +1150,13 @@ fn initCard(g: *Gen4, r: usize) !void {
             break :blk try d.kernel(try d.module(simg), "fn_expert_gemm", 128);
         },
         .a = try dv.hcAlloc(d, TMAX),
-        .ga = try dv.gdnAlloc(d, TMAX),
+        .ga = if (gdn_trim) try gdnAllocTp4(d, TMAX) else try dv.gdnAlloc(d, TMAX),
         .aa = undefined,
-        .qsa = try l1.Qsa.init(d),
+        .qsa = blk: {
+            var q = try l1.Qsa.init(d);
+            q.ring = if (kvp.ikc_ring) @intCast(kvp.RING_ROWS) else 0;
+            break :blk q;
+        },
         .pout = try d.alloc(TMAX * GDN_IN_L * 2),
         .logits = try d.alloc(TMAX * NEP * 4),
         .pick = try d.alloc(TMAX * SLOTS * 2),
@@ -1266,6 +1356,7 @@ pub fn visionOpen(g: *Gen4, card: usize) !void {
     t.* = try vis.load(g.c, g.dev(card));
     g.tower = t;
     g.tower_card = card;
+    g.memMark(.tower);
 }
 
 /// Slot `sl`'s prompt pass begins: with images (fields pixels, gh, gw, at, tokens in prompt order), each through
@@ -3234,8 +3325,8 @@ fn attnMulti(g: *Gen4, r: usize, li: usize, bt: []const Row) !void {
         dv.ran("qsa_batch");
         const bn: i32 = @intCast(B);
         try d.launch(q.k_iq, .{ .x = @intCast(4 * B) }, .{ q.ip, gq, cd.aa.invf, q.iq, @as(i32, 0), cd.aa.pos, mt });
-        try d.launch(q.k_ikc_t, .{ .x = @intCast((B * 128 + 255) / 256) }, .{ q.ip, mt, bn, cd.aa.pos });
-        try d.launch(q.k_pool_t, .{ .x = @intCast(B) }, .{ mt, gk, cd.aa.invf, @as(i32, 0), cd.aa.pos });
+        try d.launch(q.k_ikc_t, .{ .x = @intCast((B * 128 + 255) / 256) }, .{ q.ip, mt, bn, cd.aa.pos, q.ring });
+        try d.launch(q.k_pool_t, .{ .x = @intCast(B) }, .{ mt, gk, cd.aa.invf, @as(i32, 0), cd.aa.pos, q.ring });
         if (q.k_scores_tw != null) {
             dv.ran("qsa_scores_tw");
             try d.launch(q.k_scores_tw, .{ .x = @intCast(B), .y = @intCast(q.winY()) }, .{ q.iq, mt, q.sc, @as(i32, @intCast(q.maxblocks)), @as(i32, 0), cd.aa.pos });
@@ -3254,8 +3345,8 @@ fn attnMulti(g: *Gen4, r: usize, li: usize, bt: []const Row) !void {
         const wn: i32 = @intCast(w);
         const mo = dv.off(mt, b * 8 * 8);
         try d.launch(q.k_iq, .{ .x = @intCast(4 * w) }, .{ ip, gq, cd.aa.invf, iq, @as(i32, 0), po, mo });
-        try d.launch(q.k_ikc, .{ .x = @intCast((w * 128 + 255) / 256) }, .{ ip, ikc, wn, po });
-        try d.launch(q.k_pool, .{ .x = @intCast(w) }, .{ ikc, gk, cd.aa.invf, pooled, @as(i32, 0), po, mo, @as(?*anyopaque, null) });
+        try d.launch(q.k_ikc, .{ .x = @intCast((w * 128 + 255) / 256) }, .{ ip, ikc, wn, po, @as(i32, 0), q.ring });
+        try d.launch(q.k_pool, .{ .x = @intCast(w) }, .{ ikc, gk, cd.aa.invf, pooled, @as(i32, 0), po, mo, @as(?*anyopaque, null), q.ring });
         if (q.k_scores_w != null) {
             dv.ran("qsa_scores_w");
             try d.launch(q.k_scores_w, .{ .x = @intCast(w), .y = @intCast(q.winY()) }, .{ iq, pooled, q.sc, @as(i32, @intCast(q.maxblocks)), @as(i32, 0), po, wn });

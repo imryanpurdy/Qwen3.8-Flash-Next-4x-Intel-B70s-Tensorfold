@@ -248,6 +248,11 @@ pub const Runner = struct {
     pub fn poolStart(r: *Runner, pages: usize) !void {
         if (r.gen4) |g4| try g4.poolStart(pages);
     }
+    /// Physical pages the KV pool has made a card so far (the mapper's count; a log's read).
+    pub fn poolMade(r: *const Runner) usize {
+        const g4 = r.gen4 orelse return 0;
+        return @atomicLoad(usize, &g4.pool.created, .monotonic);
+    }
     pub fn poolRoom(r: *const Runner) usize {
         return if (r.gen4) |g4| g4.poolRoom() else 0;
     }
@@ -306,6 +311,27 @@ pub const Runner = struct {
             least = @min(least, total - used);
         }
         return least;
+    }
+
+    /// Card k's allocated bytes by load part (tp4.MemPart, in its order) and what it allocated since (lazy scratch,
+    /// recorded steps' tables, kept states), for the boot breakdown.
+    pub const MemPart = tp4.MemPart;
+    pub fn memParts(r: *const Runner, k: usize) ?struct { parts: [tp4.mem_parts]usize, since: usize } {
+        const g4 = r.gen4 orelse return null;
+        return .{ .parts = g4.mem[k], .since = g4.tp.devs[k].g.deviceBytes() -| g4.mem_at[k] };
+    }
+
+    /// Card k's VRAM as the engine and the driver see it: allocated (deviceBytes: every device buffer and KV page made,
+    /// none freed back), the core API's total, and Sysman's free and size (null if it fails).
+    pub const SysMem = struct { free: u64, size: u64 };
+    pub fn vramNow(r: *Runner, k: usize) !struct { alloc: u64, core: u64, sys: ?SysMem } {
+        const g4 = r.gen4 orelse return error.NotLoaded;
+        const d = g4.dev(k);
+        const sys: ?SysMem = blk: {
+            const m = d.g.memory() catch break :blk null; // without Sysman (WSL2) both are the core total
+            break :blk .{ .free = m.free, .size = m.size };
+        };
+        return .{ .alloc = d.g.deviceBytes(), .core = try d.g.coreMemory(), .sys = sys };
     }
 
     pub fn deinit(r: *Runner) void {
@@ -644,8 +670,14 @@ pub const Runner = struct {
         const ai = li / 4;
         var n: usize = 0;
         if (kvKeeper(k, ai) == k) n += 2 * at * 512;
-        if (idxKeeper(ai) == k) n += at * IDX_ROW + at / 4 * IDX_ROW;
+        if (idxKeeper(ai) == k) n += idxRawBytes(at) + at / 4 * IDX_ROW;
         return n;
+    }
+    /// TP4: the raw indexer keys a state keeps at `at` tokens: rows [0, at), or with the pool's rings
+    /// (TF_FLASH_IKC_RING) the ring's first min(at, RING_ROWS) rows, which are rows [0, at) below RING_ROWS and the
+    /// whole ring past it (a ring holds no rows past its page: a longer copy would run into the pooled keys).
+    fn idxRawBytes(at: usize) usize {
+        return (if (pool.ikc_ring) @min(at, pool.RING_ROWS) else at) * IDX_ROW;
     }
 
     /// The four cards' bytes of a kept state together (the host tier's charge).
@@ -707,7 +739,7 @@ pub const Runner = struct {
             out[1] = .{ .p = cd.vc[li], .n = at * 512 };
         }
         if (idxKeeper(ai) == k) {
-            out[2] = .{ .p = cd.qsa.ikc[li], .n = at * IDX_ROW };
+            out[2] = .{ .p = cd.qsa.ikc[li], .n = idxRawBytes(at) };
             out[3] = .{ .p = cd.qsa.pooled[li], .n = at / 4 * IDX_ROW };
         }
         return out;
@@ -768,8 +800,8 @@ pub const Runner = struct {
             const ik = idxKeeper(ai);
             const ix = s.card[li][ik] orelse return error.BadSnap;
             const io: usize = if (kvKeeper(ik, ai) == ik) 2 * at * 512 else 0;
-            try copyOn(d, cd.qsa.ikc[li] orelse return error.NotLoaded, off(ix, io), at * IDX_ROW);
-            try copyOn(d, cd.qsa.pooled[li] orelse return error.NotLoaded, off(ix, io + at * IDX_ROW), at / 4 * IDX_ROW);
+            try copyOn(d, cd.qsa.ikc[li] orelse return error.NotLoaded, off(ix, io), idxRawBytes(at));
+            try copyOn(d, cd.qsa.pooled[li] orelse return error.NotLoaded, off(ix, io + idxRawBytes(at)), at / 4 * IDX_ROW);
         };
         if (g4.ple) |p| if (s.ple) |b| try copyOn(g4.dev(0), p.tail, b, PLE_TAIL);
         r.hpend[r.slot] = false;
