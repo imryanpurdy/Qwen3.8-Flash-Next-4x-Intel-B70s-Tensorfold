@@ -50,9 +50,11 @@ pub const Spread = struct {
     kern: [PARTS]Kern,
 };
 
-/// TF_FLASH_TOWER_SPREAD: null when unset or "0"; "1": SPREAD_DEFAULT; "a,b,c": those blocks a part.
+/// TF_FLASH_TOWER_SPREAD: unset or "1": SPREAD_DEFAULT (on by default, Nov 26 vram window: rows, logits and ids
+/// byte-identical to the one-card tower, the functional set 9 / 9; card 3 frees ~0.48 GiB, the pool +235 pages a card);
+/// "0": the tower on one card; "a,b,c": those blocks a part.
 pub fn spreadCounts() !?[PARTS]usize {
-    const v = std.mem.span(std.c.getenv("TF_FLASH_TOWER_SPREAD") orelse return null);
+    const v = std.mem.span(std.c.getenv("TF_FLASH_TOWER_SPREAD") orelse return SPREAD_DEFAULT);
     if (std.mem.eql(u8, v, "0")) return null;
     if (std.mem.eql(u8, v, "1")) return SPREAD_DEFAULT;
     var out: [PARTS]usize = undefined;

@@ -505,8 +505,10 @@ pub const Gen4 = struct {
         dv.mxr_wide = if (std.c.getenv("Q4_MXR_WIDE") != null) 1 else 0;
         dv.mx_dpas = if (std.c.getenv("Q4_MX_DPAS")) |v| std.fmt.parseInt(u8, std.mem.span(v), 10) catch 1 else 0;
         if (std.c.getenv("Q4_GEN_HDUMP")) |e| g.hdump = std.mem.span(e);
-        w_views = envOn("TF_FLASH_W_VIEWS");
-        gdn_trim = envOn("TF_FLASH_GDN_TRIM");
+        // on by default (Nov 26 vram window: 1,024-step, 64K, MTP and 16-stream byte-identical; +78 / +97 pages a card):
+        // TF_FLASH_W_VIEWS=0 / TF_FLASH_GDN_TRIM=0 the separate planes and the full-width scratch
+        w_views = envDef("TF_FLASH_W_VIEWS", true);
+        gdn_trim = envDef("TF_FLASH_GDN_TRIM", true);
         const t0 = l1.nowNs();
         g.tp = try l1.TP512.init(TMAX);
         g.dr = try l1.DevRound.init(&g.tp, TMAX);
@@ -530,9 +532,10 @@ pub const Gen4 = struct {
             for (0..R) |r| g.mixW[r] = try l1.uploadHc(g.dev(r), mh);
             freeHc(&mh);
         }
-        // TF_FLASH_EMBED_HOST=1 (off by default): the embedding quarters in pinned host memory (~303 MiB a card of
-        // VRAM, ~152 pages; the same rows: embed_gather4 reads them over PCIe instead of from the cards)
-        embed_host = envOn("TF_FLASH_EMBED_HOST");
+        // TF_FLASH_EMBED_HOST (on by default, Nov 26 vram window: byte-identical, +151 pages a card, prefill unchanged):
+        // the embedding quarters in pinned host memory (~303 MiB a card of VRAM; the same rows: embed_gather4 reads them
+        // over PCIe instead of from the cards). TF_FLASH_EMBED_HOST=0: on the cards
+        embed_host = envDef("TF_FLASH_EMBED_HOST", true);
         g.vs = if (embed_host) try l1.uploadVocabShardsHost(c, &g.tp.devs) else try l1.uploadVocabShards(c, &g.tp.devs);
         if (embed_host) std.debug.print("tp4: TF_FLASH_EMBED_HOST: the embedding's quarters in pinned host memory ({d:.2} GiB), lm_head on the cards\n", .{@as(f64, @floatFromInt(4 * VOCAB_PER * D * 2)) / (1 << 30)});
         g.memMark(.vocab);
@@ -548,9 +551,10 @@ pub const Gen4 = struct {
             }
             var devs: [R]*dv.Dev = undefined;
             for (0..R) |r| devs[r] = g.dev(r);
-            // TF_FLASH_IKC_RING=1: the raw indexer keys in one-page rings (kvp.ikc_ring; the same values, ~19 % fewer
-            // pages a long stream). Off by default until the window's byte compares pass.
-            kvp.ikc_ring = envOn("TF_FLASH_IKC_RING");
+            // TF_FLASH_IKC_RING: the raw indexer keys in one-page rings (kvp.ikc_ring; the same values, ~19 % fewer pages
+            // a long stream). On by default (Nov 26 vram window: 1,024-step, 64K past the wrap, MTP, 16 streams and the
+            // snapshot gate byte-identical; the 250K --long compare); TF_FLASH_IKC_RING=0: whole raw-key buffers
+            kvp.ikc_ring = envDef("TF_FLASH_IKC_RING", true);
             if (kvp.ikc_ring) std.debug.print("tp4: TF_FLASH_IKC_RING: raw indexer keys in rings of {d} rows (one page a buffer)\n", .{kvp.RING_ROWS});
             g.pool = try kvp.Pool.init(gpa, devs, l1.ctx_len, nslots, np);
             if (!pool_lazy) {
