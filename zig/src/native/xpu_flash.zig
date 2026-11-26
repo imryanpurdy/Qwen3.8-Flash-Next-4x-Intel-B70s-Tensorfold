@@ -216,10 +216,11 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     // (~5 GiB) to stay available beside it, or it streams from the checkpoint (TF_FLASH_PLE_HOST=0: always streams).
     fq.ple.host_table = if (std.c.getenv("TF_FLASH_PLE_HOST")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
     fq.ple.host_reserve = gib(o.prompt_cache_host_gib, 0.0) + (25 << 30);
-    // fn-hostmt (off by default): TF_SRV_LOGITS=view a sampled verify's logits rows read in place from the recorded
-    // step's pinned plane (no host copy); =mt the copy on four threads. Before load: every graph records its layout
-    if (std.c.getenv("TF_SRV_LOGITS")) |v| {
-        const m = std.mem.span(v);
+    // fn-hostmt (view by default since the Nov 26 hostmt window; =off restores the copy): TF_SRV_LOGITS=view a sampled
+    // verify's logits rows read in place from the recorded step's pinned plane (no host copy); =mt the copy on four
+    // threads. Before load: every graph records its layout
+    {
+        const m: []const u8 = if (std.c.getenv("TF_SRV_LOGITS")) |v| std.mem.span(v) else "view";
         const mode: fq.Runner.SrvLogits = if (std.mem.eql(u8, m, "view")) .view else if (std.mem.eql(u8, m, "mt")) .mt else if (std.mem.eql(u8, m, "0") or std.mem.eql(u8, m, "off")) .off else {
             problem.* = try std.fmt.allocPrint(a, "TF_SRV_LOGITS is view, mt or off, not {s}", .{m});
             return null;

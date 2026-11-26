@@ -306,11 +306,12 @@ pub const Lanes = struct {
             b.pick_threads = if (n >= 2 and b.pick_ctx_mt != null) @min(n, Picker.MAX) else 0;
         }
         if (b.logit_sel or b.pick_threads > 0) std.log.info("flash: logits rows only as read {}, host draws on {d} threads", .{ b.logit_sel, b.pick_threads });
-        // fn-srvs1 (off by default): TF_SRV_SCAN_VEC=1 the host draws' top-k scan prefiltered (xpu_flash_topk);
-        // TF_SRV_DRAW_PAR=1 the rejection rule's rows scanned on the pick threads (needs TF_FLASH_PICK_THREADS >= 2)
+        // fn-srvs1 (on by default since the Nov 26 hostmt window: sampled 148.5 -> 156.9 with the view; =0 off):
+        // TF_SRV_SCAN_VEC the host draws' top-k scan prefiltered (xpu_flash_topk); TF_SRV_DRAW_PAR the rejection
+        // rule's rows scanned on the pick threads (needs TF_FLASH_PICK_THREADS >= 2)
         const on = struct {
             fn f(name: [*:0]const u8) bool {
-                const v = std.c.getenv(name) orelse return false;
+                const v = std.c.getenv(name) orelse return true;
                 return !std.mem.eql(u8, std.mem.span(v), "0");
             }
         }.f;
