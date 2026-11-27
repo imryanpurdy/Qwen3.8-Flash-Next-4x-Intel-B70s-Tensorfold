@@ -6,7 +6,7 @@
 #
 # Checks the host, builds the pinned engine (engine/, a submodule), fetches the checkpoint to an NVMe disk (the engine
 # reads its per-layer embedding (PLE) table from there for every token), starts the server and waits until it answers.
-# Every flag is optional; --vision adds image input (the tower on card 3; the KV pool ~6 % smaller);
+# Every flag is optional; --vision adds image input (the tower spread over cards 1-3);
 # --prepare builds and downloads only (no GPU use). ./stop.sh stops the server.
 # Logs and build outputs live in .state/.
 set -euo pipefail
@@ -174,9 +174,26 @@ fi
 # ---------------------------------------------------------------- 4. the server
 echo "== server"
 LOG=$STATE/serve.log
-# the KV pool takes the free VRAM after load minus the prompt cache and 1.0 GiB of headroom (measured: the peak
-# leaves ~0.9 GiB under what the driver offers)
-TF_FLASH_POOL_HEADROOM_GIB=1.0 nohup "$BIN" serve "$CK" --tp 4 --host "$HOST" --port "$PORT" --name "$NAME" --context "$CONTEXT" --parallel "$PARALLEL" \
+# the engine switches the README's results were measured with (unset, the engine runs its default paths)
+ENGINE_ENV=(
+  # the KV pool takes the free VRAM after load minus the prompt cache and 1.0 GiB of headroom (measured: the peak
+  # leaves ~0.9 GiB under what the driver offers)
+  TF_FLASH_POOL_HEADROOM_GIB=1.0
+  # MTP drafts up to 11 tokens ahead, a lone greedy stream picking its depth from its own acceptance; draft windows
+  # extended with tokens copied from the prompt or reply where they match
+  TF_FLASH_MTP_K=11 TF_FLASH_DEPTH_ADAPT=1 TF_FLASH_COPY=alt
+  # prompt chunks: PLE pushes, weight-block norms and sums, the GDN state layout, dense and expert GEMM variants
+  Q4_PLE_HQ=push Q4_WBN=h Q4_WB_SUM4=1 Q4_GDN_STATE=f Q4_TQ_SMALL=41p:2 Q4_TQ_BIG=42p:8:2:1 Q4_HC_UPF=1 Q4_PQKV=1
+  Q4_XGATHER_B=1 Q4_GX_B=w0 Q4_PFOLD_H=1
+  # the host prompt-cache tier: states stay after a restore (LRU only), and states past the VRAM tier are written
+  # straight to a host arena of --host-cache-gib pinned at start
+  TF_FLASH_HOST_KEEP=1 TF_FLASH_SNAP_DIRECT_HOST=1
+)
+if [ "$HOST_CACHE" = 0 ]; then # both host-tier switches need the tier
+  ENGINE_ENV=("${ENGINE_ENV[@]/TF_FLASH_HOST_KEEP=1/TF_FLASH_HOST_KEEP=0}")
+  ENGINE_ENV=("${ENGINE_ENV[@]/TF_FLASH_SNAP_DIRECT_HOST=1/TF_FLASH_SNAP_DIRECT_HOST=0}")
+fi
+env "${ENGINE_ENV[@]}" nohup "$BIN" serve "$CK" --tp 4 --host "$HOST" --port "$PORT" --name "$NAME" --context "$CONTEXT" --parallel "$PARALLEL" \
   --prompt-cache-gib 2 --prompt-cache-host-gib "$HOST_CACHE" --no-update-check "${VISION[@]}" > "$LOG" 2>&1 &
 echo $! > "$STATE/serve.pid"
 echo "  pid $(cat "$STATE/serve.pid"), log .state/serve.log; loading (1-3 min, longer on the first start while the page cache fills)"

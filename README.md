@@ -3,15 +3,16 @@
 Serves **Qwen3.8-Flash-Next** (`nvidia/Qwen3.8-Flash-Next-FP4-Local` at `b9ce18a`) from four Intel Arc Pro B70 cards
 through an OpenAI-compatible API, on a port of [TensorFold](https://github.com/ashhart/TensorFold)'s native engine to
 Level Zero: no PyTorch, OpenCL C kernels built with `ocloc`, the four cards split tensor-parallel (attention and GDN by
-head, 128 of the 512 experts a card), MTP drafting, and one KV pool shared by all streams.
+head, 128 of the 512 experts a card), MTP drafting with adaptive depth, and one KV pool shared by all streams.
 
-- 16 concurrent streams, each up to **262,144 tokens**, sharing a ~388K-token KV pool in VRAM; a stream's pages are
-  mapped as it grows, and under pressure the coldest stream moves to pinned host memory and comes back
-  byte-identical.
+- 16 concurrent streams, each up to **262,144 tokens**, sharing a ~548K-token KV pool in VRAM (7.6 GiB a card,
+  measured with `--vision`); a stream's pages are mapped as it grows, and under pressure the coldest stream moves to
+  pinned host memory and comes back byte-identical.
 - Long prompts fill in steps between decode rounds, so other streams keep generating.
-- Prompt cache (2 GiB VRAM + 32 GiB host), tool calling, structured outputs.
-- Image input with `--vision` (the model's ViT on card 3, up to 4 images and 1,024 image tokens a request; the KV pool
-  shrinks to ~363K tokens). Image replies are token-identical to the engine's own reference harness, and the tower is
+- Prompt cache (2 GiB VRAM + 32 GiB host): long prompt states are written straight to the host tier and stay there
+  after a restore, and a reply from a cached prefix is the same as with no cache. Tool calling, structured outputs.
+- Image input with `--vision` (the model's ViT spread over cards 1-3, up to 4 images and 1,024 image tokens a
+  request). Image replies are token-identical to the engine's own reference harness, and the tower is
   within 1.7e-5 relative L2 of an fp32 CPU reference. Text speed is unchanged.
 - The engine is the `engine` branch of this repository (submodule `engine/`, pinned).
 
@@ -20,7 +21,8 @@ head, 128 of the 512 experts a card), MTP drafting, and one KV pool shared by al
 4x Intel Arc Pro B70 (32 GB each, PCIe 4.0 x16), 32-core Threadripper, 128 GB RAM, the checkpoint on NVMe. The RAM
 matters: the engine keeps the model's 26.8 GiB per-layer embedding (PLE) table in pinned host memory (every token
 looks up 16 of its rows; read through the page cache instead, a single stream ran 99 tok/s, not 110-124), beside a
-32 GiB host prompt-cache tier and up to 40 GiB for spilled streams.
+32 GiB host prompt-cache tier (pinned at start; smaller if the RAM left after the spill budget and a 16 GiB floor is
+less) and up to 40 GiB for spilled streams.
 Ubuntu 24.04.5, kernel 6.17.0-1010-intel, Intel compute runtime 26.31.39395.13, Level Zero loader 1.32.0.
 
 ## Start and stop
@@ -41,26 +43,29 @@ while anything else has the cards open.
 
 ## Results
 
-Measured through the API on the hardware above, the pinned engine (built with the toolchain `start.sh` pins), default flags, nothing else
-on the server. Greedy chats, thinking off, 256 tokens a reply.
+Measured through the API on the hardware above, the pinned engine (built with the toolchain `start.sh` pins), the
+engine switches `start.sh` sets, default flags plus `--vision`, nothing else on the server. Greedy chats, thinking
+off, 256 tokens a reply.
 
 | Concurrent streams | Aggregate | Per stream | Each reply identical to the same request alone |
 | ---: | ---: | ---: | ---: |
-| 1 | 175.0 tok/s | 180.5 tok/s | 1/1 |
-| 4 | 287.8 tok/s | 85.5 tok/s | 4/4 |
-| 8 | 337.1 tok/s | 52.5 tok/s | 8/8 |
-| 16 | 454.1 tok/s | 30.6 tok/s | 16/16 |
+| 1 | 173.0 tok/s | 178.1 tok/s | 1/1 |
+| 4 | 307.5 tok/s | 90.3 tok/s | 4/4 |
+| 8 | 346.0 tok/s | 53.8 tok/s | 8/8 |
+| 16 | 482.7 tok/s | 32.4 tok/s | 16/16 |
 
-Single stream, 12 different chats one after another: 162.2 tok/s mean greedy; 151.7 tok/s sampled at the server's
-default sampling (temperature 1.0, top_k 20, top_p 0.95). MTP drafting runs up to 3 tokens ahead at every stream
-count whose windows fit one 16-row forward (at 16 streams each stream gets one plain row a round). Sampled drafts are drawn from the MTP head's own distribution and kept by
+Single stream, 12 different chats one after another: 165.9 tok/s mean greedy; 159.7 tok/s sampled at the server's
+default sampling (temperature 1.0, top_k 20, top_p 0.95). MTP drafting runs up to 11 tokens ahead: a lone greedy
+stream picks its draft depth from its own acceptance against the measured cost of each round (a depth other than 3
+must win by 3 %), and draft windows are extended with tokens copied from the prompt or the reply where they match
+(at 16 streams each stream gets one plain row a round). Sampled drafts are drawn from the MTP head's own distribution and kept by
 speculative rejection sampling (min(1, p/q), the residual on a rejection), so sampled replies follow the model's
 distribution exactly (checked against MTP off on 1,000-seed samples a case); a seed's reply can differ with load.
 
 | Prompt | Time to first token | Prefill | Same prompt again (prompt cache) |
 | ---: | ---: | ---: | ---: |
-| 30,815 tokens | 8.3 s | 3,697 tok/s | 0.11 s |
-| 126,386 tokens | 35.7 s | 3,544 tok/s | 0.24 s |
+| 30,815 tokens | 6.8 s | 4,521 tok/s | 0.16 s |
+| 126,386 tokens | 29.5 s | 4,282 tok/s | 0.30 s |
 
 Under a burst of long prompts the KV pool spills streams to a host tier: a spilled stream waits with its host copy
 until pages are free (no stream is dropped), spills are held to a pinned-RAM budget set at boot from MemAvailable, and
