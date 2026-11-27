@@ -506,7 +506,16 @@ pub const Ple = struct {
     /// appendBlock for `rows` rows of different streams (a batched decode step): the rows' shared stages at
     /// once, then each row's conv and window advance on its own stream's window `tins[r]` (one row each,
     /// so each stream's bits are its one-row block's). Same kernels.
-    pub fn appendBlockRows(p: *Ple, rows: usize, h: *anyopaque, tins: []const *anyopaque) !void {
+    /// `staged` (Q4_GRAPH_ANYSLOT): `tins` are the step's own row planes, each row's advanced window lands in
+    /// staged.next and moves on through tab_copy to where staged.tab's entry r says (the window's next row plane, or
+    /// its stream at the window's last row): the same bytes as the copy into tins[r], at addresses a replay refills.
+    pub const Staged = struct { next: *anyopaque, tab: *anyopaque, k: ze.H };
+    pub const TAIL_W4: usize = NT * WIDE * 2 / 16; // a window's 16-byte words (tab_copy's n)
+    comptime {
+        if (NT * WIDE * 2 % (16 * 256) != 0) @compileError("tab_copy's grid: whole work-groups a window");
+    }
+
+    pub fn appendBlockRows(p: *Ple, rows: usize, h: *anyopaque, tins: []const *anyopaque, staged: ?Staged) !void {
         const d = p.d0;
         const n = rows * HEADS;
         try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, p.stage, p.hstage, n * ROW_BYTES, null, 0, null));
@@ -524,6 +533,11 @@ pub const Ple = struct {
         for (0..rows) |r| {
             const o = r * WIDE * 2;
             try d.launch(p.k_conv, .{ .x = 1, .y = @intCast(WIDE / 256) }, .{ tins[r], dv.off(p.normed, o), p.w_conv, dv.off(p.gated, o), dv.off(p.branch, o), dv.off(h, o), @as(i32, 1) });
+            if (staged) |st| {
+                try d.launch(p.k_tail, .{ .x = @intCast(NT), .y = @intCast(WIDE / 256) }, .{ tins[r], dv.off(p.normed, o), st.next, @as(i32, 1) });
+                try d.launch(st.k, .{ .x = @intCast(TAIL_W4 / 256), .y = 1 }, .{ dv.off(st.tab, r * 16), @as(i32, TAIL_W4) });
+                continue;
+            }
             try d.launch(p.k_tail, .{ .x = @intCast(NT), .y = @intCast(WIDE / 256) }, .{ tins[r], dv.off(p.normed, o), p.tail_next, @as(i32, 1) });
             try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, tins[r], p.tail_next, NT * WIDE * 2, null, 0, null));
         }

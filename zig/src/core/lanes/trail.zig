@@ -71,7 +71,14 @@ pub fn state(e: *Engine) !void {
         const d: Value = if (s.depth) |st| blk: {
             const p = try a.alloc(u64, st.p.len);
             for (p, st.p) |*b, x| b.* = @bitCast(x);
-            break :blk .{ .obj = try a.dupe(ev.Field, &.{ f("p", .{ .u64s = p }), f("rounds", int(st.rounds)), f("plain", if (st.plain) |x| int(x) else .null), f("wait", if (st.wait) |x| int(x) else .null), f("ms", if (st.ms) |t| try table(a, t) else .null) }) };
+            const base = [_]ev.Field{ f("p", .{ .u64s = p }), f("rounds", int(st.rounds)), f("plain", if (st.plain) |x| int(x) else .null), f("wait", if (st.wait) |x| int(x) else .null), f("ms", if (st.ms) |t| try table(a, t) else .null) };
+            if (st.q.len == 0) break :blk .{ .obj = try a.dupe(ev.Field, &base) };
+            // Rule.adapt (fn-depth): the fast estimate and the full-accept step's state, so a trace replays its picks
+            const q = try a.alloc(u64, st.q.len);
+            for (q, st.q) |*b, x| b.* = @bitCast(x);
+            const seen = try a.alloc(i64, st.seen.len);
+            for (seen, st.seen) |*b, x| b.* = x;
+            break :blk .{ .obj = try std.mem.concat(a, ev.Field, &.{ &base, &.{ f("q", .{ .u64s = q }), f("seen", .{ .i64s = seen }), f("full", .{ .bool = st.full }), f("last", int(st.last)), f("drafted_last", int(st.drafted)) } }) };
         } else .null;
         const proposer: Value = if (s.proposer) |p| (if (p.vtable == &SuffixLookup.vtable) blk: {
             const x: *SuffixLookup = @ptrCast(@alignCast(p.ptr));

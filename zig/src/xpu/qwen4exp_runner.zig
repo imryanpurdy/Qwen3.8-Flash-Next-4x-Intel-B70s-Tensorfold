@@ -10,17 +10,34 @@ const ck = @import("qwen4exp_ck.zig");
 const plem = @import("qwen4exp_ple_dev.zig");
 const pleref = @import("qwen4exp_ple_ref.zig");
 const tp4 = @import("qwen4exp_tp4.zig");
+const absorb = @import("qwen4exp_absorb.zig");
 pub const pathRan = dv.ran; // PATH-RAN markers (qwen4exp_dev.ran)
 pub const pool = @import("qwen4exp_pool.zig");
 pub const ple = @import("qwen4exp_ple_dev.zig");
+pub const wt = @import("qwen4exp_wt.zig"); // TF_FLASH_SNAP_DIRECT_HOST: the write-through host tier on the cards
+pub const snap_arena = wt.arena;
 
 /// The serving engine: TP4 (qwen4exp_tp4: dense layers and attention split across the cards, the decode
 /// step replayed from a recorded list) unless a caller sets this before init (the single-card-dense path).
 pub var engine_tp4 = true;
 /// The MTP head (TP4): loaded at init when set (the server's drafter; --no-drafts or TF_FLASH_MTP=0 leave it out).
 pub var mtp = false;
-/// The head's drafts a round at most (verify windows of up to MTP_DRAFTS + 1 rows).
-pub const MTP_DRAFTS: u32 = 3;
+/// The head's drafts a round at most (verify windows of up to mtp_drafts + 1 rows): TF_FLASH_MTP_K (1..MAX_DRAFTS, default
+/// 3, today's), set by the server before the lane host starts. The lane core's depth rule picks each round's depth up to
+/// it; sampled streams and shared rounds keep their own caps (xpu_flash.zig).
+pub var mtp_drafts: u32 = 3;
+/// The deepest chain the engine's arrays hold (tp4.MAXK).
+pub const MAX_DRAFTS: u32 = tp4.MAXK;
+/// Today's draft count (the default; sampled streams' and shared rounds' cap unless their switches say otherwise).
+pub const MTP_DRAFTS_DEFAULT: u32 = 3;
+/// Per-draft arrays' depth (tp4.MAXD): the lanes' per-slot depth counts.
+pub const MAXD: usize = tp4.MAXD;
+/// Sets the draft count (and the pool's rows past a position, pool.slack()). Refuses 0 or more than MAX_DRAFTS.
+pub fn setMtpDrafts(k: u32) !void {
+    if (k == 0 or k > MAX_DRAFTS) return error.BadDraftCount;
+    mtp_drafts = k;
+    pool.chain_k = k;
+}
 
 
 pub const MAX_SLOTS = tp4.MAXS; // streams held at once (TP4; --parallel picks up to this many)
@@ -53,6 +70,8 @@ pub fn off(p: *anyopaque, bytes: usize) *anyopaque {
 /// Prompt chunks of up to TMAX rows from the call's start, cut so a remainder under 64 rows runs on
 /// its own: the GDN chunk kernels take multiples of 64, shorter rows go through the step kernels.
 pub const chunkEnd = l1.chunkEnd;
+/// chunkEnd's full chunk: the prompt cache's planned grid (xpu_flash.zig), so every mark is a cold cut.
+pub const TMAX = l1.TMAX;
 
 /// Rank 0 as the lane code sees it: a drain and an allocation.
 pub const RDev = struct {
@@ -111,6 +130,7 @@ pub const qwen_vl = @import("core").qwen_vl;
 pub const visionConfig = @import("qwen4exp_vision.zig").config;
 
 pub const Runner = struct {
+    wtier: ?*wt.Wt = null, // the write-through host tier (TF_FLASH_SNAP_DIRECT_HOST), started by wtStart
     gen: ?*l1.Gen = null,
     gen4: ?*tp4.Gen4 = null,
     ck: *ck.Ck,
@@ -130,14 +150,17 @@ pub const Runner = struct {
     nlog: usize = 0,
     ids32: [l1.TMAX]i32 = @splat(0),
     // MTP: each slot's held drafts, and whether its last trunk row waits (the head's hlast) for its next token
-    held: [MAX_SLOTS][8]u32 = undefined,
-    held_rec: [MAX_SLOTS][8]tp4.Rec = undefined, // each held draft's record (n 0: an argmax draft)
+    held: [MAX_SLOTS][tp4.MAXD]u32 = undefined,
+    held_rec: [MAX_SLOTS][tp4.MAXD]tp4.Rec = undefined, // each held draft's record (n 0: an argmax draft)
     nheld: [MAX_SLOTS]u32 = @splat(0),
     hpend: [MAX_SLOTS]bool = @splat(false),
     vwins: [MAX_SLOTS]struct { slot: u32, first: u32, width: u32 } = undefined, // the last verify's windows (a stream each)
     nvwins: usize = 0,
     vwide: bool = false, // the last verify had a window wider than one row: keepPaths moves the positions
     want_logits: bool = true, // the next verify's rows' logits to the host (a sampled or structured stream wants them)
+    // TF_FLASH_COPY (set by the lane host): a round whose requests all hold no drafts (copies take the next windows)
+    // still runs the head's absorb pass over their kept rows, so its cache has no gap when drafting resumes
+    absorb_copies: bool = false,
     logit_mask: ?u64 = null, // TF_FLASH_LOGIT_ROWS: of those, only these rows (bit b: row b; null: every row)
     logit_have: ?u64 = null, // the last batched verify's copied rows when masked (rowLogits refuses the others)
     // TF_SRV_LOGITS=view: the last batched verify's rows in its graph's pinned plane ([nlog][VOCAB], read in place);
@@ -164,6 +187,61 @@ pub const Runner = struct {
     }
     pub fn srvTimes() struct { ns: [srv_parts]i64, records: u64 } {
         return .{ .ns = tp4.srv_ns, .records = tp4.srv_records };
+    }
+
+    /// Q4_GRAPH_ANYSLOT: the batched graphs for every row count to `rows`, recorded before serving (tp4.prerecordB);
+    /// the graphs recorded (0 with the switch off).
+    pub fn prerecordGraphs(r: *Runner, rows: usize) !usize {
+        const g4 = r.gen4 orelse return 0;
+        return tp4.prerecordB(g4, 0, rows);
+    }
+
+    /// Q4_HGRAPH_ANYSLOT: the MTP head's graphs for every round shape up to `rows` absorbed rows in up to `slots`
+    /// windows of up to `wmax` rows (the widest verify window the lanes plan), one-row windows from `plain` windows
+    /// (TF_FLASH_PLAIN_STREAMS), every draft depth to the head's drafts (and the sampled host chain's one-pass graphs
+    /// when Q4_SPEC is on, or Q4_CHAIN_HOST), recorded before serving (tp4.prerecordH): the graphs recorded (0 with
+    /// the switch off) and the set's size and depths.
+    pub const HeadPre = struct { recorded: usize = 0, shapes: usize = 0, dmin: usize = 0, dmax: usize = 0 };
+    /// `dshared` (fn-depth): the deepest call of 2+ windows (mtp_drafts: every depth at every window count).
+    pub fn prerecordHeadGraphs(r: *Runner, rows: usize, slots: usize, wmax: usize, plain: usize, dshared: usize) !HeadPre {
+        const g4 = r.gen4 orelse return .{};
+        const h = g4.head orelse return .{};
+        const d0 = h.full or std.c.getenv("Q4_CHAIN_HOST") != null;
+        const dmin: usize = if (d0) 0 else 1;
+        const dmax: usize = mtp_drafts; // fn-kserve: the configured draft count (TF_FLASH_MTP_K)
+        const n = try tp4.prerecordH(g4, rows, slots, wmax, plain, dmin, dmax, dshared);
+        return .{ .recorded = n, .shapes = if (g4.hany) tp4.headSetSize(rows, slots, wmax, plain, dmin, dmax, dshared) else 0, .dmin = dmin, .dmax = dmax };
+    }
+
+    /// Q4_GRAPH_ANYSLOT (fn-wgraph): every slot's one-row decode step recorded before serving (tp4.prerecordOne, each
+    /// slot selected in turn, the selection put back); the steps recorded.
+    pub fn prerecordOneRows(r: *Runner) !usize {
+        const g4 = r.gen4 orelse return 0;
+        const was = r.slot;
+        var n: usize = 0;
+        for (0..r.nslots) |sl| {
+            try r.select(@intCast(sl));
+            n += try tp4.prerecordOne(g4);
+        }
+        try r.select(was);
+        return n;
+    }
+
+    /// The server's pre-record is done: every graph recorded from here is one recorded while serving (tp4.servingBegin;
+    /// TF_FLASH_NO_LIVE_RECORD=1: shapes without a graph run eager instead).
+    pub fn servingBegin(r: *Runner) void {
+        const g4 = r.gen4 orelse return;
+        tp4.servingBegin(g4);
+    }
+
+    /// Graphs recorded while serving and eager runs (TF_FLASH_NO_LIVE_RECORD), each [trunk, one-row, head].
+    pub fn liveCounts() struct { recorded: [3]u64, eager: [3]u64 } {
+        return .{ .recorded = tp4.live_rec, .eager = tp4.live_eager };
+    }
+
+    /// Kernel launches appended so far, every card (the pre-record's size).
+    pub fn launchCount() u64 {
+        return dv.launch_count;
     }
 
     /// One kept slot state at `at` prompt tokens: every GDN layer's recurrence and conv window, every
@@ -252,6 +330,7 @@ pub const Runner = struct {
         if (r.gen4) |g4| try g4.poolNeed(slot, tokens);
     }
     pub fn poolRelease(r: *Runner, slot: u32) void {
+        r.wtFenceSlot(slot); // the write-through copies reading its pages land before the pages go
         if (r.gen4) |g4| g4.poolRelease(slot) catch |e| std.log.err("kv pool: release of slot {d}: {s}", .{ slot, @errorName(e) });
     }
     pub fn poolStart(r: *Runner, pages: usize) !void {
@@ -345,6 +424,7 @@ pub const Runner = struct {
 
     pub fn deinit(r: *Runner) void {
         r.d.dev.sync() catch {};
+        r.wtStop();
         // the process exits with the server; the cards' memory goes with the Level Zero context
     }
 
@@ -562,27 +642,46 @@ pub const Runner = struct {
     /// One stream's draft request: its kept rows of the last verify (`kept`, their next tokens in `follow`) or, with
     /// kept null, its prompt's last row with the first drawn token `first`; then `depth` drafts held for it.
     /// `samp`: the stream's sampled-draft rule (null: argmax drafts, for greedy streams and those verified by exact match).
-    pub const DraftReq = struct { slot: u32, kept: ?u32, follow: []const u32, first: u32 = 0, start: u64, depth: u32, samp: ?tp4.Samp = null };
+    /// `copied` (fn-copywide): depth 0 because a copy takes the stream's next window; with absorb_copies a call asking no
+    /// drafts absorbs these requests' rows only.
+    pub const DraftReq = struct { slot: u32, kept: ?u32, follow: []const u32, first: u32 = 0, start: u64, depth: u32, samp: ?tp4.Samp = null, copied: bool = false };
     pub const Samp = tp4.Samp;
     pub const Rec = tp4.Rec;
 
     /// The head absorbs every request's rows in one pass and chains to the deepest request's depth; each slot holds
     /// its first `depth` drafts (held[slot]) for its next verify window.
-    pub fn drafts(r: *Runner, reqs: []const DraftReq) !void {
+    pub fn drafts(r: *Runner, all: []const DraftReq) !void {
         const g4 = r.gen4 orelse return error.NoHead;
         const h = g4.head orelse return error.NoHead;
-        if (reqs.len == 0) return;
-        if (reqs.len > MAX_SLOTS) return error.TooManyStreams;
+        if (all.len == 0) return;
+        if (all.len > MAX_SLOTS) return error.TooManyStreams;
         // absorb-only rounds (a shared round past plain_streams) skip the head: its cache keeps a gap there, which
-        // only costs acceptance later (the trunk verifies every draft)
-        var wanted = false;
-        for (reqs) |q| wanted = wanted or q.depth > 0;
-        if (!wanted) {
-            for (reqs) |q| {
-                r.nheld[q.slot] = 0;
-                r.hpend[q.slot] = false;
-            }
-            return;
+        // only costs acceptance later (the trunk verifies every draft). fn-copywide: with absorb_copies only the
+        // requests a copy took (DraftReq.copied) are absorbed; the others skip as with copies off (adapt3 absorbed
+        // every request: a 16-row head pass and depth-1 chain each plain round, -4.5 % greedy / -7.3 % sampled at 16)
+        var depths: [MAX_SLOTS]u32 = undefined;
+        var copied: [MAX_SLOTS]bool = undefined;
+        var absorbs: [MAX_SLOTS]bool = undefined;
+        for (all, 0..) |q, i| {
+            depths[i] = q.depth;
+            copied[i] = q.copied;
+        }
+        const how = absorb.pick(depths[0..all.len], copied[0..all.len], r.absorb_copies, absorbs[0..all.len]);
+        if (how != .all) for (all, absorbs[0..all.len]) |q, absorbed| if (!absorbed) {
+            r.nheld[q.slot] = 0;
+            r.hpend[q.slot] = false;
+        };
+        if (how == .skip) return;
+        var sub: [MAX_SLOTS]DraftReq = undefined;
+        var reqs: []const DraftReq = all;
+        if (how == .copied) {
+            dv.ran("srv_copy_absorb");
+            var m: usize = 0;
+            for (all, absorbs[0..all.len]) |q, absorbed| if (absorbed) {
+                sub[m] = q;
+                m += 1;
+            };
+            reqs = sub[0..m];
         }
         r.store();
         var hr: [MAX_ROWS]tp4.Row = undefined; // the kept rows the head absorbs, window after window
@@ -592,7 +691,7 @@ pub const Runner = struct {
         for (reqs, 0..) |q, qi| {
             if (q.slot >= r.nslots) return error.BadSlot;
             slots[qi] = q.slot;
-            depth = @max(depth, @min(q.depth, MTP_DRAFTS));
+            depth = @max(depth, @min(q.depth, mtp_drafts));
             if (q.kept) |j| {
                 var vw: ?usize = null;
                 for (r.vwins[0..r.nvwins], 0..) |w, i| if (w.slot == q.slot) {
@@ -617,11 +716,11 @@ pub const Runner = struct {
             }
             r.hpend[q.slot] = false;
         }
-        var out: [MAX_SLOTS][8]u32 = undefined;
+        var out: [MAX_SLOTS][tp4.MAXD]u32 = undefined;
         for (reqs, 0..) |q, x| h.samp[x] = q.samp;
         try tp4.chainFrom(g4, hr[0..n], depth, &out, slots[0..reqs.len]);
         for (reqs, 0..) |q, x| {
-            const k = @min(q.depth, MTP_DRAFTS);
+            const k = @min(q.depth, mtp_drafts);
             @memcpy(r.held[q.slot][0..k], out[q.slot][0..k]);
             @memcpy(r.held_rec[q.slot][0..k], h.recs[x][0..k]);
             r.nheld[q.slot] = k;
@@ -788,8 +887,15 @@ pub const Runner = struct {
         return s;
     }
 
-    fn restoreSlot4(r: *Runner, g4: *tp4.Gen4, s: *Snap) !void {
-        if (s.tier != .device) return error.SnapOnHost;
+    fn restoreSlot4(r: *Runner, g4: *tp4.Gen4, s: *const Snap) !void {
+        return r.restoreSlot4From(g4, s, false);
+    }
+
+    /// `host_ok` (TF_FLASH_HOST_KEEP): a host-tier state's pinned buffers are the copies' sources, as moveSnap4's
+    /// promotion reads them (one context over the four cards: every card reads any card's pinned host); the same
+    /// bytes reach the same rows, and no device buffer is made.
+    fn restoreSlot4From(r: *Runner, g4: *tp4.Gen4, s: *const Snap, host_ok: bool) !void {
+        if (s.tier != .device and !(host_ok and s.tier == .host)) return error.SnapOnHost;
         try g4.resetStates();
         const at: usize = s.at;
         // the head's cache only if the state has it (a state kept without the head leaves it zeroed: cold drafts)
@@ -898,7 +1004,7 @@ pub const Runner = struct {
         if (r.gen4 != null) try r.select(slot);
         if (slot != r.slot) return error.BadSlot;
         if (r.gen4) |g4| {
-            try g4.poolNeed(slot, s.at + pool.SLACK); // the rows the restore writes, mapped first
+            try g4.poolNeed(slot, s.at + pool.slack()); // the rows the restore writes, mapped first
             return r.restoreSlot4(g4, s);
         }
         if (s.tier != .device) return error.SnapOnHost;
@@ -925,6 +1031,30 @@ pub const Runner = struct {
         r.pos = s.at;
         r.nlog = 0;
         r.store();
+    }
+
+    /// TF_FLASH_HOST_KEEP: a kept state back into `slot` from whichever tier holds it. A host-tier state is copied H2D
+    /// straight into the slot's pages (as restoreSlot after a promotion, without the device buffers or the host
+    /// copy's free), so it serves the next restore too. TP4 only.
+    pub fn restoreSlotKept(r: *Runner, slot: u32, s: *const Snap) !void {
+        try r.restoreSlotKeptPrep(slot, s);
+        return r.restoreSlotKeptCopy(s);
+    }
+
+    /// restoreSlotKept's first part: `slot` selected and its pages mapped for the state's rows. Nothing is read from
+    /// the state and nothing written to the slot yet, so an error here is never the state's (the lane keeps it).
+    pub fn restoreSlotKeptPrep(r: *Runner, slot: u32, s: *const Snap) !void {
+        const g4 = r.gen4 orelse return error.NeedsTp4;
+        try r.select(slot);
+        if (slot != r.slot) return error.BadSlot;
+        try g4.poolNeed(slot, s.at + pool.slack());
+    }
+
+    /// restoreSlotKept's copies, into the slot restoreSlotKeptPrep selected.
+    pub fn restoreSlotKeptCopy(r: *Runner, s: *const Snap) !void {
+        const g4 = r.gen4 orelse return error.NeedsTp4;
+        if (s.tier == .host) dv.ran("host_keep_restore");
+        return r.restoreSlot4From(g4, s, true);
     }
 
     fn bufBytes(s: *const Snap, li: usize) usize {
@@ -1002,6 +1132,71 @@ pub const Runner = struct {
         if (s.ple) |b| d.g.free(b);
         moved.tier = .device;
         s.* = moved;
+    }
+
+    /// TF_FLASH_SNAP_DIRECT_HOST: `bytes` of pinned host as the write-through tier's arena (TP4 only).
+    pub fn wtStart(r: *Runner, bytes: u64) !*wt.Wt {
+        const g4 = r.gen4 orelse return error.NeedsTp4;
+        if (r.wtier) |w| return w;
+        const w = try wt.Wt.init(std.heap.c_allocator, g4, bytes, g4.head != null);
+        r.wtier = w;
+        return w;
+    }
+
+    /// Frees the arena once every copy has landed (the lane host freed its states first).
+    pub fn wtStop(r: *Runner) void {
+        const w = r.wtier orelse return;
+        r.wtier = null;
+        w.deinit();
+    }
+
+    /// Slot `slot`'s write-through copies landed (its pages are about to be spilled, released or reused).
+    pub fn wtFenceSlot(r: *Runner, slot: u32) void {
+        const w = r.wtier orelse return;
+        w.fenceSlot(slot) catch |e| std.log.err("flash: write-through fence of slot {d}: {s}", .{ slot, @errorName(e) });
+    }
+
+    /// What a mark's state carries beside its copies: the slot's PLE history and whether the head's row waits.
+    pub fn wtMarkInfo(r: *Runner, slot: u32) !struct { hist: [2]u32, hpend: bool, ple: bool } {
+        const g4 = r.gen4 orelse return error.NeedsTp4;
+        try r.select(slot);
+        return .{ .hist = g4.hist, .hpend = g4.head != null and r.hpend[slot], .ple = g4.ple != null };
+    }
+
+    /// A device snapshot's buffers as the write-through tier names them (a demotion's source).
+    pub fn wtSnapRef(s: *const Snap) wt.Wt.SnapRef {
+        return .{ .at = s.at, .card = &s.card, .hlast = &s.hlast, .ple = s.ple };
+    }
+
+    /// A write-through state back into `slot` (as restoreSlot: the rows mapped, the states reset, every byte put
+    /// back from host on the destination cards' compute lists, the cards synced).
+    pub fn wtRestore(r: *Runner, slot: u32, st: *const snap_arena.State) !void {
+        try r.wtRestorePrep(slot, st);
+        return r.wtRestoreCopy(slot, st);
+    }
+
+    /// wtRestore's first part: `slot` selected and its pages mapped for the state's rows; nothing read or written
+    /// yet (an error here is never the state's: TF_FLASH_HOST_KEEP keeps it).
+    pub fn wtRestorePrep(r: *Runner, slot: u32, st: *const snap_arena.State) !void {
+        const g4 = r.gen4 orelse return error.NeedsTp4;
+        _ = r.wtier orelse return error.NoWriteThrough;
+        try r.select(slot);
+        if (slot != r.slot) return error.BadSlot;
+        try g4.poolNeed(slot, st.rows + pool.slack());
+    }
+
+    /// wtRestore's copies, into `slot` (selected by wtRestorePrep).
+    pub fn wtRestoreCopy(r: *Runner, slot: u32, st: *const snap_arena.State) !void {
+        const g4 = r.gen4 orelse return error.NeedsTp4;
+        const w = r.wtier orelse return error.NoWriteThrough;
+        if (slot != r.slot) return error.BadSlot;
+        try g4.resetStates();
+        try w.restore(slot, st);
+        r.hpend[r.slot] = st.hpend and g4.head != null;
+        g4.hist = st.hist;
+        r.pos = st.rows;
+        r.nlog = 0;
+        r.store();
     }
 
     pub fn unallocatedSlots(_: *const Runner, _: u32) u32 {

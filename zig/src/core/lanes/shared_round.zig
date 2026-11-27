@@ -34,7 +34,11 @@ fn runPriced(e: *Engine, entries: []*Stream, comptime independent: bool, comptim
     laps.mark(.plan);
     const a = e.arena.allocator();
     const plans = try a.alloc(Plan, entries.len);
-    for (entries, plans) |s, *p| p.* = try win.plan(e, s, null);
+    // fn-copywide: a round of plain_streams streams or more drafts none and drops its copies (windows.plainCopies), so
+    // its plans look none up: each window is planned as with copies off (no lookup, the held drafts as they stand)
+    const plain_round = e.cfg.plain_streams > 0 and entries.len >= e.cfg.plain_streams;
+    const no_copy: ?win.Copy = if (plain_round) .{} else null;
+    for (entries, plans) |s, *p| p.* = try win.plan(e, s, no_copy);
     laps.mark(.allocate);
     const sampled = win.anySampled(plans);
     const calibration = independent and try @import("shared_price.zig").calibrate(e, plans);
@@ -91,7 +95,7 @@ fn runPriced(e: *Engine, entries: []*Stream, comptime independent: bool, comptim
         }
         try ask(e, requests);
     } else {
-        for (heads.items, budgets) |i, d| try e.draftLate(plans[i].stream, plans[i].position, outcomes[i].follow, outcomes[i].path, d);
+        for (heads.items, budgets) |i, d| _ = try e.draftLate(plans[i].stream, plans[i].position, outcomes[i].follow, outcomes[i].path, d);
     }
     if (e.cfg.root_copies) for (heads.items, budgets) |i, *d| {
         if (plans[i].stream.next) |held| if (held.count == 0) {

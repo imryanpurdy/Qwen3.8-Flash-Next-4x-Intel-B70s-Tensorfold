@@ -16,6 +16,8 @@ test {
     _ = @import("qwen4exp_tp.zig");
     _ = @import("qwen4exp_fixture.zig");
     _ = @import("qwen4exp_family.zig");
+    _ = @import("qwen4exp_copy.zig"); // fn-copyfix: the harness's copy lookup and chat form
+    _ = @import("qwen4exp_absorb.zig");
 }
 
 const t = std.testing;

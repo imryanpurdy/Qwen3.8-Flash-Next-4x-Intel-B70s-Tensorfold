@@ -31,6 +31,10 @@ pub const Model = struct {
     draft_confidence: ?f64 = null,
     floor_rates: bool = false, // Constants.floor_rates: a head whose steps cost more than the floor's cut saves
     drafts: u32 = 1, // head drafts a round at most
+    sampled_depth: u32 = 0, // a sampled stream's head drafts a round at most (0: drafts)
+    shared_depth: u32 = 0, // a stream's head drafts in a shared round at most (0: drafts)
+    pin_depth: bool = false, // a lone greedy stream drafts `drafts` every round (no depth rule; a measurement switch)
+    depth_adapt: bool = false, // fn-depth: a lone greedy stream's depth from Rule.adaptDepth (its fast acceptance estimate)
     window_costs: []const Cost = &.{}, // forward ms by exact window width (timed at load)
     window_costs_lone: bool = false, // window_costs price a lone stream only; shared forwards use shared_costs
     shared_drafts: u32 = 0, // allocate_shared_drafts: a shared round's most head drafts a stream (0: drafts)
@@ -60,6 +64,8 @@ pub const Model = struct {
     context_copies: bool = false, // a lone head window shares its agreeing copy path and appends the rest
     copy_match: i64 = 8, // matching history tokens a copy needs
     lone_copies: bool = true, // a lone stream proposes copies (false: only streams in shared rounds do)
+    greedy_copies: bool = false, // only streams without sampling propose copies (a sampled one drafts as without them)
+    copy_chains: bool = false, // context_copies extend a held chain only where the copy agrees with all of it (no trees)
 };
 
 pub const Config = struct {
@@ -76,6 +82,10 @@ pub const Config = struct {
     pipelined: bool,
     plain_guard: bool,
     most_drafts: u32,
+    sampled_drafts: u32 = 0, // Model.sampled_depth
+    shared_most: u32 = 0, // Model.shared_depth
+    pin_depth: bool = false, // Model.pin_depth
+    depth_adapt: bool = false, // Model.depth_adapt
     draft_confidence: ?f64 = null,
     family_streams: bool,
     batch_rows: u32,
@@ -112,6 +122,8 @@ pub const Config = struct {
     enter_match: i64 = 8, // matching tokens a copy needs (rejects coincidental indentation)
     copy_rate: f64 = 0.94, // a copied token's chance of landing in allocation
     lone_copies: bool = true, // Model.lone_copies
+    greedy_copies: bool = false, // Model.greedy_copies
+    copy_chains: bool = false, // Model.copy_chains
     k: Constants = .{},
 
     pub fn init(gpa: Allocator, m: Model, max_rows: u32, max_draft: u32) !Config {
@@ -153,6 +165,8 @@ pub const Config = struct {
             .context_copies = m.context_copies and m.copy_drafts,
             .enter_match = @max(1, m.copy_match),
             .lone_copies = m.lone_copies,
+            .greedy_copies = m.greedy_copies,
+            .copy_chains = m.copy_chains,
             .lone_cost_tile = m.lone_cost_tile,
             .family_width = width,
             .max_copy = max_copy,
@@ -164,6 +178,10 @@ pub const Config = struct {
             .pipelined = m.gpu_tokens,
             .plain_guard = m.plain_guard,
             .most_drafts = @min(m.drafts, @min(width - 1, max_draft)),
+            .sampled_drafts = m.sampled_depth,
+            .shared_most = m.shared_depth,
+            .pin_depth = m.pin_depth,
+            .depth_adapt = m.depth_adapt,
             .draft_confidence = m.draft_confidence,
             .family_streams = streams,
             .batch_rows = batch_rows,

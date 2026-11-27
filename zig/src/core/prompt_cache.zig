@@ -538,4 +538,6 @@ test {
     _ = @import("prompt_cache_repeat_test.zig");
     _ = @import("prompt_cache_tail_test.zig");
     _ = @import("prompt_cache_others_test.zig");
+    _ = @import("prompt_cache_elsewhere_test.zig");
+    _ = @import("prompt_cache_grid_test.zig");
 }

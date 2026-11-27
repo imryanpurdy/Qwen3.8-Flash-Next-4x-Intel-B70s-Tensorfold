@@ -47,6 +47,10 @@ pub const Kernels = struct {
     // [config][fp16 weights] / [config][weights by 2D reads][fp16 activations]
     tf_w16: [TF_CFGS.len][2]ze.H = @splat(@splat(null)),
     tf_mx: [TF_CFGS.len][2][2]ze.H = @splat(@splat(@splat(null))),
+    // gemm_w16_tq* (Q4_TQ_SMALL / Q4_TQ_BIG: tf's bits, free group shape), created only when asked for, at the
+    // spec's group size: [small / big][fp16 weights]
+    tq: [2][2]ze.H = @splat(@splat(null)),
+    hc_upf: ze.H = null, // gemm_w16_hcupf: the prompt HC up GEMM with hc_mix_dense in its epilogue (Q4_HC_UPF)
     tile_ksum: ze.H = null, // split-K's planes added in order (Q4_SPLITK)
     mx_unpack: [2]ze.H = @splat(null), // an MXFP8 plane to 16-bit weights by mx_b_* (Q4_MX_PREDEC): [fp16]
     hc_upmix_x: ze.H = null,
@@ -61,6 +65,8 @@ pub const Kernels = struct {
     r16_bf: [3]ze.H = @splat(null), // lm_head (bf16 weights)
     r16_f16: [3]ze.H = @splat(null), // the router (fp16 weights)
     hc_writeback_norm: ze.H = null,
+    hc_wbn_h: ze.H = null, // the prompt writeback with its loads first (Q4_WBN), and with the exchange's slots (Q4_WB_SUM4)
+    hc_wbn_h4: ze.H = null,
     hc_wb_pss: ze.H = null,
     gemv_c8_bf16: ze.H = null,
     gemv_c8_f16: ze.H = null,
@@ -87,6 +93,7 @@ pub const Kernels = struct {
     hc_upmix_f: ze.H = null,
     hc_wb_pss4: ze.H = null,
     hc_mix_dense: ze.H = null,
+    hc_mix_dense_b: ze.H = null, // G from the up GEMM as bf16 (Q4_HC_G16)
     embed_streams: ze.H = null,
     gemv: ze.H = null,
     gemv8: ze.H = null,
@@ -129,13 +136,17 @@ pub const Kernels = struct {
 
 /// gdn_state's variants (gdn_chunk.cl includes gdn_state_x.cl once each), every one gdn_state's bits: `ns` sub-groups a
 /// work-group (16 / ns work-groups a head instead of one), `p` W / K tiles loaded three steps ahead of their DPAS,
-/// U0 one kk ahead, the next chunk's W lo plane, U0 and every 64-byte line of W / K prefetched.
+/// U0 one kk ahead, the next chunk's W lo plane, U0 and every 64-byte line of W / K prefetched; `f` those prefetches
+/// with gdn_state's own loads (p's register ring spills).
 pub const GDN_STATE_X = [_]struct { name: []const u8, ns: u32 }{
     .{ .name = "s4", .ns = 4 },
     .{ .name = "s1", .ns = 1 },
     .{ .name = "p", .ns = 16 },
     .{ .name = "s4p", .ns = 4 },
     .{ .name = "s1p", .ns = 1 },
+    .{ .name = "f", .ns = 16 },
+    .{ .name = "s4f", .ns = 4 },
+    .{ .name = "s1f", .ns = 1 },
 };
 
 /// Set before Dev.openPeers: every card loads the TP4 glue/decode images (qwen4exp_tp4).
@@ -192,6 +203,20 @@ pub var hc_normf = false;
 /// before openPeers (Q4_HC_G128=1).
 pub var hc_g128 = false;
 
+/// Q4_WBN=h | h128 (off by default): the writeback and init at prompt rows (past hcDecRows) as hc_wbn_h, hc_writeback_norm
+/// with the row's loads issued before its first store (hc.cl's own image, or its 128-register image: twice the resident
+/// work-groups); hc_writeback_norm's bits by construction. Set before openPeers.
+pub const Wbn = enum { off, h, h128 };
+pub var wbn: Wbn = .off;
+/// Q4_WB_SUM4=1 (off by default; seq-shard prompt chunks): the writeback after a reduce-scatter reads the four slots
+/// itself (hc_wbn_h4: ar_sum4q's rank-order sum), so ar_sum4q and the f32 branch plane's write and read go. The same
+/// bits by construction. Set before openPeers.
+pub var wb_sum4 = false;
+/// Q4_HC_G16=1 (off by default): the dense HC readout's up GEMM stores the gates' plane as bf16 and hc_mix_dense_b reads
+/// it (hc_mix_dense rounds each f32 gate to bf16 before anything else): the same bits by construction. Set before
+/// openPeers.
+pub var hc_g16 = false;
+
 /// The decode HC kernels' row limit: 16, or DEC_ROWS in a batched decode forward.
 pub fn hcDecRows() usize {
     return if (dec_rows) DEC_ROWS else 16;
@@ -211,6 +236,13 @@ pub const Dev = struct {
     tf_part_len: usize = 0,
     tf_w: ?*anyopaque = null,
     tf_w_len: usize = 0,
+    // Q4_MX_KEEP: MXFP8 planes unpacked once for the whole run (key: the plane's value pointer and the 16-bit format)
+    keep_w: [MX_KEEP_N]usize = undefined,
+    keep_s: [MX_KEEP_N]usize = undefined, // and its scale pointer and size: a view of a plane is another key
+    keep_b: [MX_KEEP_N]usize = undefined,
+    keep_p: [MX_KEEP_N]*anyopaque = undefined,
+    keep_n: usize = 0,
+    keep_bytes: usize = 0,
 
     pub fn open() !Dev {
         var gpus: [1]ze.Gpu = undefined;
@@ -361,6 +393,7 @@ pub const Dev = struct {
             .hc_upmix_f = try d.kern(mhc, "hc_upmix_f", 256),
             .hc_wb_pss4 = try d.kern(mhq, "hc_wb_pss4", 256),
             .hc_mix_dense = try d.kern(mhc, "hc_mix_dense", 256),
+            .hc_mix_dense_b = if (hc_g16) try d.kern(mhc, "hc_mix_dense_b", 256) else null,
             .embed_streams = try d.kern(mhc, "embed_streams", 256),
             .gemv = try d.kern(mhc, "gemv", 256),
             .gemv8 = try d.kern(mhc, "gemv8", 256),
@@ -404,11 +437,27 @@ pub const Dev = struct {
                 break :blk t;
             },
         };
+        // the tq tile GEMMs a spec names (Q4_TQ_SMALL / Q4_TQ_BIG), at its group size; Q4_TQ_G128=1: from the
+        // 128-register image (twice the resident threads)
+        if (tq_small != null or tq_big != null) {
+            const mtq = if (!tq_g128) mhc else if (hc_g128) mhq else try d.g.module(&img.hc128);
+            if (tq_g128) ran("tq_g128");
+            for ([2]?TqSpec{ tq_small, tq_big }, 0..) |spec, cls| if (spec) |q| for (0..2) |f| {
+                d.k.tq[cls][f] = try d.kern(mtq, TQ_NAMES[q.ci][f], @intCast(q.sg * 16));
+            };
+        }
+        if (hc_upf) d.k.hc_upf = try d.kern(mhc, "gemm_w16_hcupf", 128);
         if (hc_g128) {
             // the HC pre-mix's two XMX variants (K 10,240: x1k32 to 8 rows, x2k32 to 16) from the 128-register image
             ran("hc_g128");
             d.k.w16x[4][0] = try d.kern(mhq, "gemm_w16_x1k32_bf16", 512);
             d.k.w16x[7][0] = try d.kern(mhq, "gemm_w16_x2k32_bf16", 512);
+        }
+        if (wbn != .off or wb_sum4) {
+            // the prompt writeback's kernels: hc.cl's own image, or its 128-register image (Q4_WBN=h128)
+            const m = if (wbn != .h128) mhc else if (hc_g128) mhq else try d.g.module(&img.hc128);
+            d.k.hc_wbn_h = try d.kern(m, "hc_wbn_h", 256);
+            d.k.hc_wbn_h4 = try d.kern(m, "hc_wbn_h4", 256);
         }
         for ([_]ze.H{ d.k.attn_prep, d.k.attn_decode, d.k.gdn_pre }) |k| try d.g.indirect(k);
         if (d.k.attn_pf != null) try d.g.indirect(d.k.attn_pf); // K / V through the stream table, as attn_decode
@@ -800,6 +849,23 @@ pub fn kprofEnd(d: *Dev) !void {
     for (sh[0..@min(ns, 24)]) |x| std.debug.print("  {s:<24} n {d:>6} k {d:>6} {d:>5} x {d:>8.3} ms  {d:.1} TFLOP/s\n", .{ kernelName(x.k), x.n, x.kk, x.c, x.t * 1e3, x.flop / x.t / 1e12 });
     std.debug.print("kprof gaps: {d:.3} ms idle between kernels; by size <2us {d}, <5us {d}, <20us {d}, <100us {d}, >=100us {d}\n", .{ total_gap * 1e3, hist[0], hist[1], hist[2], hist[3], hist[4] });
     for (gaps[0..@min(ng, 16)]) |g_| std.debug.print("  after {s:<24} {d:>5} gaps {d:>7.3} ms (largest {d:.1} us)\n", .{ kernelName(g_.k), g_.c, g_.t * 1e3, g_.big * 1e6 });
+    // Q4_KPROF_GAPS=us (fn-pmisc; empty or unparsable: 100): every gap of at least us in order, with its kernel index, the
+    // fences done before it (ar_fence_q / ar_fence3 / ar_push3f: one an exchange round), its neighbours and when
+    if (std.c.getenv("Q4_KPROF_GAPS")) |v| {
+        ran("kprof_gaps");
+        const min_us = std.fmt.parseFloat(f64, std.mem.span(v)) catch 100;
+        var fences: usize = 0;
+        var end2: u64 = iv[0].e;
+        for (1..n) |i| {
+            const nm = kernelName(iv[i - 1].k);
+            if (std.mem.startsWith(u8, nm, "ar_fence") or std.mem.eql(u8, nm, "ar_push3f")) fences += 1;
+            const us = @as(f64, @floatFromInt(iv[i].s -| end2)) / res * 1e6;
+            end2 = @max(end2, iv[i].e);
+            if (us >= min_us) std.debug.print("  gap #{d} fences {d}: {d:.1} us after {s} before {s} (at {d:.3} ms)\n", .{
+                i, fences, us, kernelName(iv[i - 1].k), kernelName(iv[i].k), @as(f64, @floatFromInt(iv[i].s -% iv[0].s)) / res * 1e3,
+            });
+        }
+    }
     kprofCopies(d, n) catch |e| std.debug.print("kprof copies: {s}\n", .{@errorName(e)});
 }
 
@@ -875,7 +941,7 @@ pub fn hcAlloc(d: *Dev, rows: usize) !HcA {
 /// The four streams as they stand: their rms partials and the normed rows (no injection).
 pub fn hcInit(d: *Dev, a: HcA, w: HcW, rows: usize) !void {
     if (rows <= hcDecRows() and std.c.getenv("Q4_WB_OLD") == null) return wbSplit(d, a, w.norm, rows, 0);
-    try d.launch(d.k.hc_writeback_norm, .{ .x = @intCast(rows) }, .{
+    try d.launch(wbnKernel(d), .{ .x = @intCast(rows) }, .{
         a.h, a.h, a.pss, a.branch, a.inj, w.norm, a.normed, a.rinv, EPS, @as(i32, 0),
     });
 }
@@ -1021,15 +1087,58 @@ fn hcReadoutDense(d: *Dev, a: HcA, w: HcW, rows: usize, has_inj: bool) !void {
         if (has_inj) try gemmBf16(d, a.normed, w.injp.?, a.yi, rows, 16, WIDE, 0, 16);
         try d.launch(d.k.hc_act_dense, .{ .x = @intCast(rows) }, .{ a.yd, a.yi, a.act, a.xs, a.inj, @as(i32, @intFromBool(has_inj)) });
     }
+    // Q4_HC_UPF: up and mix as one kernel where the up GEMM would take a tile (tile2's bits): not where gemmBf16
+    // would pick an XMX row kernel (w16v / w16x), whose sums are its own
+    if (d.k.hc_upf != null and tile_on and rows > 32 and xmxPick(rows, LOW) == null and
+        vPick(&W16V_CFGS, &W16V_KS, w16v_wide, w16v_narrow, a.act, w.up, rows, WIDE, LOW, 2) == null and
+        @intFromPtr(a.act) % 64 == 0 and @intFromPtr(w.up) % 64 == 0)
+    {
+        ran("hc_upf");
+        kp_shape = .{ @intCast(rows), @intCast(WIDE), @intCast(LOW) }; // the profile's GEMM line for the up GEMM
+        return d.launch(d.k.hc_upf, .{ .x = @intCast(((rows + 31) / 32 * (D / 16) + 7) / 8) }, .{
+            a.act, @as(i32, LOW), w.up, a.normed, a.mixed, @as(i32, @intCast(rows)), @as(i32, LOW),
+        });
+    }
+    if (d.k.hc_mix_dense_b) |kb_| {
+        // Q4_HC_G16: the gates' plane as bf16 (the mix rounds it to bf16 first): the same values. Q4_HC_UPF takes
+        // the rows it fuses first (no gates' plane there)
+        if (d.k.hc_upf != null and !upf_g16_said) {
+            upf_g16_said = true;
+            std.debug.print("Q4_HC_G16 with Q4_HC_UPF: hc_upf where it applies, hc_g16 elsewhere\n", .{});
+        }
+        ran("hc_g16");
+        try gemmBf16(d, a.act, w.up, a.g, rows, WIDE, LOW, 1, WIDE);
+        return d.launch(kb_, .{ .x = @intCast(rows), .y = D / 256 }, .{ a.g, a.normed, a.mixed });
+    }
     try gemmBf16(d, a.act, w.up, a.g, rows, WIDE, LOW, 0, WIDE);
     try d.launch(d.k.hc_mix_dense, .{ .x = @intCast(rows), .y = D / 256 }, .{ a.g, a.normed, a.mixed });
 }
 
+var upf_g16_said = false;
+
 /// The block's branch injected into the four streams, and the next group's normed rows.
 pub fn hcWriteback(d: *Dev, a: HcA, next: HcW, rows: usize) !void {
     if (rows <= hcDecRows() and std.c.getenv("Q4_WB_OLD") == null) return wbSplit(d, a, next.norm, rows, 1);
-    try d.launch(d.k.hc_writeback_norm, .{ .x = @intCast(rows) }, .{
+    try d.launch(wbnKernel(d), .{ .x = @intCast(rows) }, .{
         a.h, a.h, a.pss, a.branch, a.inj, next.norm, a.normed, a.rinv, EPS, @as(i32, 1),
+    });
+}
+
+/// The prompt-rows writeback's kernel: hc_writeback_norm, or hc_wbn_h (Q4_WBN, the same bits)
+fn wbnKernel(d: *Dev) ze.H {
+    if (wbn == .off or d.k.hc_wbn_h == null) return d.k.hc_writeback_norm;
+    if (wbn == .h128) ran("wbn_h128") else ran("wbn_h");
+    return d.k.hc_wbn_h;
+}
+
+/// hcWriteback at prompt rows (past hcDecRows) with the branch as the reduce-scatter's four f32 slots at these rows
+/// (s: card r's slots offset to its quarter), summed in rank order inside (hc_wbn_h4, Q4_WB_SUM4): ar_sum4q's value.
+pub fn hcWritebackSum4(d: *Dev, a: HcA, next: HcW, rows: usize, s: [4]*anyopaque) !void {
+    if (rows <= hcDecRows() or d.k.hc_wbn_h4 == null) return error.WbSum4Rows;
+    ran("wb_sum4");
+    if (wbn == .h128) ran("wbn_h128") else if (wbn == .h) ran("wbn_h");
+    try d.launch(d.k.hc_wbn_h4, .{ .x = @intCast(rows) }, .{
+        a.h, a.h, a.pss, s[0], s[1], s[2], s[3], a.inj, next.norm, a.normed, a.rinv, EPS, @as(i32, 1),
     });
 }
 
@@ -1138,6 +1247,12 @@ pub var predec_rows: usize = 256;
 const TF_SPLIT_DEFAULT: usize = 4; // 42: tile2's tile on the flat grid, for Q4_SPLITK without Q4_TF_SMALL
 const TF_PART_CAP: usize = 8 << 20; // split-K planes: 8 x 256 x 324 x 4 = 2.7 MB for the pre-mix
 const TF_W_CAP: usize = 24 << 20; // the largest unpacked MXFP8 plane: 4120 x 2560 x 2 = 21.1 MB
+/// Q4_MX_KEEP=MiB (0 or unset: off): a card keeps each MXFP8 plane the prompt path unpacks (mx_predec) in its own buffer,
+/// up to MiB in all, and later chunks read it there instead of unpacking it again (64K chunk 25: 228 unpacks, 4.2 ms,
+/// ~1.5 GB of planes a card). The same mx_unpack writes the same values once: mx_predec's bits. The planes are
+/// allocated mid-run, past the load's VRAM guard, and never freed: a cost in KV pool pages for the server.
+pub var mx_keep: usize = 0;
+const MX_KEEP_N: usize = 512;
 
 pub fn tfInitEnv() void {
     const cfg = struct {
@@ -1175,6 +1290,115 @@ pub fn tfInitEnv() void {
     splitk_kmin = num("Q4_SPLITK_KMIN", 4096);
     mx_predec = num("Q4_MX_PREDEC", 1) == 1;
     predec_rows = num("Q4_MX_PREDEC_ROWS", 256);
+    mx_keep = num("Q4_MX_KEEP", 0) << 20;
+    tq_small = tqSpec("Q4_TQ_SMALL");
+    tq_big = tqSpec("Q4_TQ_BIG");
+    tq_g128 = num("Q4_TQ_G128", 0) == 1;
+    hc_upf = num("Q4_HC_UPF", 0) == 1;
+}
+
+/// Q4_MX_KEEP: plane w's kept 16-bit unpack (fresh: just allocated, still to be written), or null past the budget or
+/// the table (mx_predec's scratch then, as without the switch).
+fn mxKept(d: *Dev, w: MxW, wf16: bool, bytes: usize) ?struct { p: *anyopaque, fresh: bool } {
+    const key = @intFromPtr(w.v) | @intFromBool(wf16); // even: planes and their row views start at multiples of k (32)
+    for (0..d.keep_n) |i| if (d.keep_w[i] == key and d.keep_s[i] == @intFromPtr(w.s) and d.keep_b[i] == bytes) return .{ .p = d.keep_p[i], .fresh = false };
+    if (d.keep_n == MX_KEEP_N or d.keep_bytes + bytes > mx_keep) return null;
+    const p = d.alloc(bytes) catch return null;
+    d.keep_w[d.keep_n] = key;
+    d.keep_s[d.keep_n] = @intFromPtr(w.s);
+    d.keep_b[d.keep_n] = bytes;
+    d.keep_p[d.keep_n] = p;
+    d.keep_n += 1;
+    d.keep_bytes += bytes;
+    return .{ .p = p, .fresh = true };
+}
+
+/// gemm_w16_tq{MT}{NC}{p|n} (hc.cl): tf's tiles and per-element chain (its bits) with the group shape free, for the
+/// 16-bit prompt tile GEMMs (and Q4_MX_PREDEC's unpacked planes). All off by default:
+///  - Q4_TQ_SMALL / Q4_TQ_BIG=<MT><NC><p|n>[,S[,WM[,O]]] (e.g. 42p,1 or 42p,8,2,1; ":" for ","): the shapes tfTry calls small /
+///    big (tf_sg's split) take tq config <MT><NC><p|n> (TQ_CFGS; p: the next 16-k step's operands loaded during this
+///    step's DPAS), S sub-groups a group (1, 2, 4, 8; default 8), WM M tiles a group (1, 2, 4, 8 dividing S; 0 / unset
+///    tf's flat order), O=1 the groups walking M first. Split-K launches (Q4_SPLITK) keep tf;
+///  - Q4_TQ_G128=1: the tq kernels from the 128-register image (8 threads an XVE, not 4): 21p, 41p, 42n without
+///    spills (IGC dump), 42p a few, 82n / 44n heavy (kernel creation prints each one's spill bytes);
+///  - Q4_HC_UPF=1: the prompt HC readout's up GEMM and hc_mix_dense as one kernel (gemm_w16_hcupf), where the up GEMM
+///    takes a tile path (rows > 32): the tile's f32 values mixed in registers, the same statements, the same bits.
+pub const TqCfg = struct { mt: usize, nc: usize, p: bool };
+pub const TQ_CFGS = [_]TqCfg{
+    .{ .mt = 2, .nc = 1, .p = true },  .{ .mt = 4, .nc = 1, .p = true },  .{ .mt = 4, .nc = 2, .p = true },
+    .{ .mt = 4, .nc = 2, .p = false }, .{ .mt = 8, .nc = 2, .p = false }, .{ .mt = 4, .nc = 4, .p = false },
+};
+/// The tq kernel names: [config][fp16 weights]
+const TQ_NAMES = blk: {
+    var t: [TQ_CFGS.len][2][:0]const u8 = undefined;
+    for (TQ_CFGS, 0..) |c, i| for (.{ "bf16", "f16" }, 0..) |sfx, f| {
+        t[i][f] = std.fmt.comptimePrint("gemm_w16_tq{d}{d}{s}_{s}", .{ c.mt, c.nc, if (c.p) "p" else "n", sfx });
+    };
+    break :blk t;
+};
+pub const TqSpec = struct { ci: usize, sg: usize = 8, wm: usize = 0, mfirst: bool = false };
+pub var tq_small: ?TqSpec = null;
+pub var tq_big: ?TqSpec = null;
+pub var tq_g128 = false;
+pub var hc_upf = false;
+
+fn tqSpec(key: [*:0]const u8) ?TqSpec {
+    const v = std.mem.span(std.c.getenv(key) orelse return null);
+    if (std.mem.eql(u8, v, "0")) return null;
+    // ',' or ':' between the fields (42p:8:2:1 = 42p,8,2,1): promote.sh's --serve-env and flash-prod.sh's ENVS split
+    // on commas
+    var it = std.mem.splitAny(u8, v, ",:");
+    const name = it.next() orelse return null;
+    var q: TqSpec = .{ .ci = inline for (TQ_CFGS, 0..) |c, i| {
+        if (std.mem.eql(u8, name, comptime std.fmt.comptimePrint("{d}{d}{s}", .{ c.mt, c.nc, if (c.p) "p" else "n" }))) break i;
+    } else {
+        std.debug.print("{s}={s}: no such tq config (21p 41p 42p 42n 82n 44n); off\n", .{ key, v });
+        return null;
+    } };
+    if (it.next()) |s| q.sg = std.fmt.parseInt(usize, s, 10) catch 0;
+    if (it.next()) |s| q.wm = std.fmt.parseInt(usize, s, 10) catch 99;
+    if (it.next()) |s| q.mfirst = std.mem.eql(u8, s, "1");
+    const pow2 = struct {
+        fn f(x: usize) bool {
+            return x == 1 or x == 2 or x == 4 or x == 8;
+        }
+    }.f;
+    if (!pow2(q.sg) or (q.wm != 0 and (!pow2(q.wm) or q.wm > q.sg))) {
+        std.debug.print("{s}={s}: S must be 1/2/4/8 and WM 0 or 1/2/4/8 up to S; off\n", .{ key, v });
+        return null;
+    }
+    return q;
+}
+
+/// The tq launch for a 16-bit prompt tile GEMM, or false (no spec for its class, split-K, operands tf cannot read).
+/// The class and flags as tfTry's, so a tq spec swaps exactly the tf launch it names. A pure function of (rows, n, k,
+/// alignments, switches), as a recorded list needs.
+fn tqTry(d: *Dev, wf16: bool, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize) !bool {
+    // the class and split-K by the whole GEMM's rows (pathRows: a Q4_POVL slab takes its GEMM's spec, as tfTry does)
+    const rp = pathRows(rows);
+    const small = ((rp + 63) / 64) * ((n + 127) / 128) * 8 < tf_sg;
+    if (small and splitk > 1 and rp >= 128 and k >= splitk_kmin and k % 32 == 0) return false; // tf's split-K
+    const q = (if (small) tq_small else tq_big) orelse return false;
+    const kern = d.k.tq[@intFromBool(!small)][@intFromBool(wf16)] orelse return false;
+    if (@intFromPtr(x) % 64 != 0 or (k * 2) % 16 != 0 or k * 2 < 64 or @intFromPtr(w) % 64 != 0) return false;
+    const c = TQ_CFGS[q.ci];
+    const ntm = (rows + 8 * c.mt - 1) / (8 * c.mt);
+    const ntn = (n + 16 * c.nc - 1) / (16 * c.nc);
+    const ng = if (q.wm == 0) (ntm * ntn + q.sg - 1) / q.sg else ((ntm + q.wm - 1) / q.wm) * ((ntn + q.sg / q.wm - 1) / (q.sg / q.wm));
+    const esz: usize = if (out_mode == 1 or out_mode == 2) 2 else 4;
+    const st = tf_st2d and @intFromPtr(y) % 64 == 0 and (yld * esz) % 16 == 0 and (n * esz) % 16 == 0 and n * esz >= 64;
+    const pf = if (small) tf_pf else tf_pf_big;
+    var flags: i32 = @as(i32, @intFromBool(st)) | (if (pf > 0) @as(i32, @intCast(2 | (pf << 8))) else 0);
+    flags |= @as(i32, @intCast(q.wm << 4)) | (if (q.mfirst) @as(i32, 4) else 0);
+    ran("tq_w16");
+    if (c.p) ran("tq_pipe");
+    if (q.sg != 8) ran("tq_group");
+    if (q.wm != 0) ran("tq_wm");
+    if (q.mfirst) ran("tq_mfirst");
+    if (st) ran("tf_st2d");
+    if (pf > 0) ran("tf_pf");
+    try d.launch(kern, .{ .x = @intCast(ng) }, .{ x, @as(i32, @intCast(k)), w, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)), flags });
+    return true;
 }
 
 /// One of the Dev's tile scratch buffers, at least `want` bytes: allocated once at `cap` (or `want` if larger) on first
@@ -1239,6 +1463,7 @@ fn tfTry(d: *Dev, wf16: bool, x: *anyopaque, w: *anyopaque, s: ?*anyopaque, y: *
 /// The 16-bit prompt tile GEMM (rows > 32, k % 16 == 0): tf if a switch picks it, else tile3 / tile2 / the row-read
 /// tile (gemmBf16's and gemmF16's tile branch; also Q4_MX_PREDEC's GEMM over the unpacked plane).
 fn tile16(d: *Dev, wf16: bool, x: *anyopaque, w: *anyopaque, y: *anyopaque, rows: usize, n: usize, k: usize, out_mode: i32, yld: usize) !void {
+    if (try tqTry(d, wf16, x, w, y, rows, n, k, out_mode, yld)) return;
     if (try tfTry(d, wf16, x, w, null, y, rows, n, k, out_mode, yld)) return;
     const fi = @intFromBool(wf16);
     const args = .{ x, @as(i32, @intCast(k)), w, y, @as(i32, @intCast(rows)), @as(i32, @intCast(n)), @as(i32, @intCast(k)), out_mode, @as(i32, @intCast(yld)) };
@@ -1304,6 +1529,17 @@ pub fn gemmMx(d: *Dev, x: *anyopaque, w: MxW, y: *anyopaque, rows: usize, n: usi
     }
     if (xmxPick(rows, k)) |v| return xmxLaunch(d, d.k.mxx[v][@intFromBool(x_f16)], v, x, k, w, y, rows, n, out_mode, yld);
     if (tile_mx and rows > 32 and k % 32 == 0 and mx_predec and pathRows(rows) >= predec_rows and tile2Ok(x, null, k)) {
+        if (mx_keep > 0) if (mxKept(d, w, x_f16, n * k * 2)) |kp_| {
+            // Q4_MX_KEEP: unpacked at its first use only, into its own plane
+            ran("mx_keep");
+            if (kp_.fresh) {
+                const shape = kp_shape;
+                kp_shape = .{ 0, 0, 0 };
+                try d.launch(d.k.mx_unpack[@intFromBool(x_f16)], .{ .x = @intCast((n * (k / 16) + 255) / 256) }, .{ w.v, w.s, kp_.p, @as(i32, @intCast(n)), @as(i32, @intCast(k)) });
+                kp_shape = shape;
+            }
+            return tile16(d, x_f16, x, kp_.p, y, rows, n, k, out_mode, yld);
+        };
         if (tfScratch(d, &d.tf_w, &d.tf_w_len, n * k * 2, TF_W_CAP)) |wp| {
             // the plane's B operands once (mx_b_*), then the 16-bit tile path over them: the MXFP8 tile's bits (a
             // slab's: once, by its GEMM's first slab)

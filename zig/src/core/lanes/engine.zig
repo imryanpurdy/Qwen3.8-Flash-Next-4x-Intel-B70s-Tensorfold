@@ -25,7 +25,8 @@ const f = ev.f;
 const str = trail.str;
 const int = trail.int;
 pub const Outcome = struct { got: []const u32, path: []const u32, cut: ?usize, follow: []const u32 };
-const Result = struct { rows: u32, keep: u32, got: []const u32 };
+// unsteady (fn-adapt3): the round's parts that ran outside the backend's steady state (Backend.unsteadyRuns moved)
+const Result = struct { rows: u32, keep: u32, got: []const u32, unsteady: depth.Unsteady = .{} };
 const Unread = struct { event: usize, handle: u64 };
 pub const Engine = struct {
     const pieces_ = @import("pieces.zig");
@@ -67,6 +68,10 @@ pub const Engine = struct {
                 .k = cfg.k,
                 .prior = cfg.depth_prior,
                 .most_drafts = cfg.most_drafts,
+                .sampled_most = cfg.sampled_drafts,
+                .shared_most = cfg.shared_most,
+                .pin_most = cfg.pin_depth,
+                .adapt = cfg.depth_adapt,
                 .family_costs = &cfg.family_costs,
                 .shared_costs = &cfg.shared_costs,
                 .mtp_step_ms = cfg.mtp_step_ms,
@@ -205,6 +210,10 @@ pub const Engine = struct {
     /// One stream's round: verify pending and drafted tokens together, keep drafts to the first mismatch.
     fn familyRound(e: *Engine, s: *Stream, copied: ?win.Copy) !Result {
         e.clock.start();
+        // fn-adapt3: the backend's unsteady count at the round's start (before the late flush, whose head call the
+        // verify part's time holds), after its verify part and after its head call: Rule.adapt's ledger leaves a part out
+        // when the count moved in it (a graph recorded while serving, a shape run eager)
+        const unsteady_at = if (e.rule.adapt) e.backend.unsteadyRuns() else 0;
         try e.late.flush(e, Engine.askDrafts);
         laps.mark(.plan);
         const priced = s.priced;
@@ -228,14 +237,32 @@ pub const Engine = struct {
         if (o.path.len < rows or plan.parents != null) try e.backend.keep(&windows, &.{o.path});
         laps.mark(.observe);
         const held_levels = s.held_levels;
+        var unsteady: depth.Unsteady = .{};
         if (e.cfg.family_mtp and s.drafts) {
+            // Rule.adapt's ledger (fn-depth review): the round's time up to its head call, apart from the head call
+            // itself, which drafts the next round's depth (the backend's head chain runs inside askDrafts)
+            const ledger = e.rule.adapt and e.cfg.timed and s.sampling == null and (plan.kind == .head or plan.kind == .copy);
+            const verify_ms: f64 = if (ledger) e.clock.elapsedMs(.cost) else 0;
+            const unsteady_verify = if (ledger) e.backend.unsteadyRuns() else 0;
+            var drafted_now = true;
             if (early and o.cut == null) {
                 var w = win.who(s);
                 const d: u32 = @intCast(try e.rule.headDepth(&w, null, win.probe(e)));
                 try e.askDrafts(&.{.{ .stream = s, .follow = o.follow, .rows = o.path, .start = plan.position, .position = s.cache_len + 1, .depth = d, .early = true }});
             } else {
                 if (early) if (e.backend.vtable.unspeculate) |undo| try undo(e.backend.ptr, s);
-                try e.draftLate(s, plan.position, o.follow, o.path, null);
+                drafted_now = try e.draftLate(s, plan.position, o.follow, o.path, null);
+            }
+            if (ledger) {
+                const head_ms = e.clock.elapsedMs(.cost) - verify_ms;
+                unsteady = .{ .verify = unsteady_verify != unsteady_at, .head = e.backend.unsteadyRuns() != unsteady_verify };
+                // the depth the backend was asked for (askDrafts sets held_levels after root copies and lanes); a
+                // deferred draft ran nowhere yet: no head time
+                const head_depth: i64 = if (drafted_now) s.held_levels else 0;
+                const verified: i64 = if (plan.kind == .head) @intCast(rows - 1) else 0;
+                const first = s.rounds == 1;
+                try trail.event(e, &.{ f("ev", str("adapt_cost")), f("stream", str(s.id)), f("drafts", int(verified)), f("verify_ms", ev.bits(verify_ms)), f("head_depth", int(head_depth)), f("head_ms", ev.bits(head_ms)), f("init", .{ .bool = first }), f("unsteady_verify", .{ .bool = unsteady.verify }), f("unsteady_head", .{ .bool = unsteady.head }) });
+                try e.rule.observeAdaptCost(verified, verify_ms, head_depth, head_ms, first, unsteady);
             }
             if (e.cfg.timed and (plan.kind == .head or (plan.kind == .none and e.cfg.plain_guard))) {
                 const ms = e.clock.elapsedMs(.cost);
@@ -261,7 +288,7 @@ pub const Engine = struct {
             try e.rule.observeOverhead(1, rows, ms, s.sampling != null, 0.0);
         }
         if (e.backend.round_observer != null) e.backend.observed(&.{o.path});
-        return .{ .rows = @intCast(rows), .keep = @intCast(o.path.len), .got = o.got };
+        return .{ .rows = @intCast(rows), .keep = @intCast(o.path.len), .got = o.got, .unsteady = unsteady };
     }
 
     /// The shared round lives in its own file and takes the private draft call as an argument.
@@ -385,11 +412,14 @@ pub const Engine = struct {
     }
 
     /// Read the kept rows with their following tokens and ask the head for the next round's drafts.
-    pub fn draftLate(e: *Engine, s: *Stream, start: u64, follow: []const u32, path: []const u32, budget: ?i64) !void {
+    /// The next round's drafts for `s`: asked now (true), or deferred into the next round (false: late.put took it).
+    pub fn draftLate(e: *Engine, s: *Stream, start: u64, follow: []const u32, path: []const u32, budget: ?i64) !bool {
         var w = win.who(s);
         const d: u32 = @intCast(try e.rule.headDepth(&w, budget, win.probe(e)));
         const request: be.DraftRequest = .{ .stream = s, .follow = follow, .rows = path, .start = start, .position = s.cache_len + 1, .depth = d };
-        if (!e.late.put(e.backend.defer_lone_draft and e.alone, request)) try e.askDrafts(&.{request});
+        if (e.late.put(e.backend.defer_lone_draft and e.alone, request)) return false;
+        try e.askDrafts(&.{request});
+        return true;
     }
 
     pub const testing = if (@import("builtin").is_test) struct {

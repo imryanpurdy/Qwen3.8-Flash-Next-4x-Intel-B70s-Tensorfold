@@ -9,6 +9,7 @@ pub fn prepare(e: *Engine, requests: []const be.DraftRequest) ![]const be.DraftR
     for (requests, 0..) |r, i| {
         const s = r.stream;
         if (r.depth == 0 or s.finished or !s.drafts or s.root_copy_miss or s.force.items.len > 0) continue;
+        if (e.cfg.greedy_copies and s.sampling != null) continue;
         const copies = if (r.rows == null and s.pending == null) blk: {
             const p = s.proposer orelse continue;
             if (!e.cfg.lone_copies and e.alone) continue;
@@ -21,6 +22,7 @@ pub fn prepare(e: *Engine, requests: []const be.DraftRequest) ![]const be.DraftR
         if (!copies) continue;
         if (out == null) out = e.arena.allocator().dupe(be.DraftRequest, requests) catch return requests;
         out.?[i].depth = 0;
+        out.?[i].copied = true;
         out.?[i].lanes = null;
         out.?[i].ranks = false;
     }

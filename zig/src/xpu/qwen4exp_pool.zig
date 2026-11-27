@@ -22,8 +22,14 @@ pub const KINDS = 4;
 /// Bytes a token in each kind of buffer: K and V (one 256-wide head of bf16), raw indexer key (128 bf16), pooled
 /// indexer key (128 bf16 a 4-key block).
 pub const kind_bytes = [KINDS]usize{ 512, 512, 256, 64 };
-/// Rows past a stream's position a forward may write: the verify window and draft chain (17) and 256 more.
-pub const SLACK: usize = 17 + 256;
+/// Rows past a stream's position a forward may write: the verify window and draft chain (17: a window of k + 1 rows
+/// and the chain's k head-cache rows past it, k <= 8) and 256 more. TF_FLASH_MTP_K past 8 (chain_k) widens the first
+/// term to 2k + 1; at k <= 8 it is 273, as it always was.
+pub fn slack() usize {
+    return @max(17, 2 * chain_k + 1) + 256;
+}
+/// The deepest draft chain a round runs (the server's TF_FLASH_MTP_K, set before serving; the harness's Q4_MTP_GEN).
+pub var chain_k: usize = 3;
 /// Tokens the mapper maps a live slot ahead of its position (a K/V buffer gains a page every 4,096 tokens).
 pub const AHEAD: usize = 4096;
 const R = 4;

@@ -332,7 +332,8 @@ pub const Lanes = struct {
     }
 
     /// A host-tier state standing after a prefix of `ids`, promoted and restored into `slot`: the prefill goes on from
-    /// its `at`. Null: no host state matches (or the promotion failed and the caller prefills from 0).
+    /// its `at`. Null: no host state matches (or the promotion failed and the caller prefills from 0). Never a state
+    /// at the prompt's end (no row left for the first token's logits; deepest first made it the first one tried).
     fn hostTake(b: *Lanes, slot: u32, ids: []const u32) ?u32 {
         if (b.closing or !b.ledger.enabled()) return null;
         var marks: [xq.snap_host.MAX_ENTRIES]u32 = undefined;
@@ -345,15 +346,24 @@ pub const Lanes = struct {
             n += 1;
         }
         std.mem.sort(u32, marks[0..n], {}, std.sort.asc(u32));
-        // one pass over the ids: the hash after each candidate depth, deepest last
+        // one pass over the ids: the hash after each candidate depth; then the deepest match is restored first (Nov 26:
+        // the first match in ascending order restored the shallowest state and re-prefilled the rest)
+        var keys: [xq.snap_host.MAX_ENTRIES]u64 = undefined;
         var h = std.hash.Wyhash.init(0);
         var done: u32 = 0;
-        for (marks[0..n]) |m| {
+        for (marks[0..n], 0..) |m, i| {
             h.update(std.mem.sliceAsBytes(ids[done..m]));
             done = m;
             var probe = h;
             probe.update(std.mem.asBytes(&m));
-            const e = b.ledger.findHost(probe.final()) orelse continue;
+            keys[i] = probe.final();
+        }
+        // TF_FLASH_HOST_SHALLOW=1: the old order (shallowest first), for an A/B
+        const shallow = if (std.c.getenv("TF_FLASH_HOST_SHALLOW")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false; // 1 only (0: off)
+        for (0..n) |t| {
+            const i = if (shallow) t else n - 1 - t;
+            const m = marks[i];
+            const e = b.ledger.findHost(keys[i]) orelse continue;
             const k = b.host_kept[e.id % xq.snap_host.MAX_ENTRIES] orelse continue;
             if (k.id != e.id) continue;
             if (b.ledger.promote(e.id) != .promoted) continue;
@@ -370,6 +380,7 @@ pub const Lanes = struct {
             b.ledger.remove(e.id); // restored: the promoted buffers and the host bytes are done
             b.host_kept[e.id % xq.snap_host.MAX_ENTRIES] = null;
             b.keepFree(k);
+            std.log.info("flash: prompt cache host tier: restored the state at {d} of {d} tokens ({d} host states matched by depth, {s} first)", .{ m, ids.len, n, if (shallow) "shallowest" else "deepest" });
             return m;
         }
         return null;

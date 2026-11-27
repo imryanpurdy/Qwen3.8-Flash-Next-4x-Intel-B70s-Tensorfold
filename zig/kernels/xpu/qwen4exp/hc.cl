@@ -78,6 +78,71 @@ KERNEL(256) void hc_writeback_norm(global const ushort *H, global ushort *HOUT, 
     }
 }
 
+// hc_wbn_h (Q4_WBN, the prompt writeback): hc_writeback_norm with every load of the row issued before its first
+// store. HOUT is H in place, so in hc_writeback_norm each (c, s) step's load waits behind the previous step's store
+// (the compiler cannot move a load of H above a store to HOUT): 40 memory round trips in a row a work-item. Each
+// work-item reads only the elements it writes, so reading them all first reads the same values. The same
+// statements on them in the same order: hc_writeback_norm's bits. hc_wbn_h4: the branch as the TP exchange's four
+// f32 slots (ar_sum4q's rank-order sum, rounded once, then rbf as hc_writeback_norm does: rbf(rbf(x)) == rbf(x)),
+// so the prompt exchange stops at its waits (Q4_WB_SUM4). B0..B3 at the rows' quarter (a view), MODE 1 only.
+#define Q4_HC_WBN_H(NAME, BR_ARGS, BR_LOAD)                                                                          \
+  KERNEL(256) void NAME(global const ushort *H, global ushort *HOUT, global float *PSS, BR_ARGS,                     \
+                        global const ushort *INJ, global const float *SCALE, global ushort *NORMED,                  \
+                        global float *RINV, float eps, int MODE) {                                                   \
+    local float red[Q4_HC_NC][16][Q4_HC_S];                                                                          \
+    local float rinv[Q4_HC_S];                                                                                       \
+    const int r = get_group_id(0), tid = get_local_id(0), sg = get_sub_group_id(), lane = get_sub_group_local_id(); \
+    ushort hr[Q4_HC_NC][Q4_HC_S];                                                                                    \
+    float brv[Q4_HC_NC], inj[Q4_HC_S];                                                                               \
+    _Pragma("unroll") for (int c = 0; c < Q4_HC_NC; ++c) {                                                           \
+      const int d = c * 256 + tid;                                                                                   \
+      const long bi = (long)r * Q4_HC_D + d;                                                                         \
+      brv[c] = MODE ? rbf(BR_LOAD) : 0.0f;                                                                           \
+      _Pragma("unroll") for (int s = 0; s < Q4_HC_S; ++s) hr[c][s] = H[((long)r * Q4_HC_S + s) * Q4_HC_D + d];      \
+    }                                                                                                                \
+    _Pragma("unroll") for (int s = 0; s < Q4_HC_S; ++s) inj[s] = MODE ? bf2f(INJ[r * Q4_HC_S + s]) : 0.0f;          \
+    float hv[Q4_HC_NC][Q4_HC_S];                                                                                     \
+    _Pragma("unroll") for (int c = 0; c < Q4_HC_NC; ++c) {                                                           \
+      const int d = c * 256 + tid;                                                                                   \
+      _Pragma("unroll") for (int s = 0; s < Q4_HC_S; ++s) {                                                          \
+        const long at = ((long)r * Q4_HC_S + s) * Q4_HC_D + d;                                                       \
+        float v = bf2f(hr[c][s]);                                                                                    \
+        if (MODE) {                                                                                                  \
+          v = rbf(fma(brv[c], inj[s], v));                                                                           \
+          HOUT[at] = f2bf(v);                                                                                        \
+        }                                                                                                            \
+        hv[c][s] = v;                                                                                                \
+        const float ss = sub_group_reduce_add(v * v);                                                                \
+        if (lane == 0) red[c][sg][s] = ss;                                                                           \
+      }                                                                                                              \
+    }                                                                                                                \
+    barrier(CLK_LOCAL_MEM_FENCE);                                                                                    \
+    if (tid < Q4_HC_S) {                                                                                             \
+      float all = 0.0f;                                                                                              \
+      _Pragma("unroll") for (int c = 0; c < Q4_HC_NC; ++c) {                                                         \
+        float total = 0.0f;                                                                                          \
+        _Pragma("unroll") for (int w = 0; w < 16; ++w) total += red[c][w][tid];                                      \
+        PSS[((long)r * Q4_HC_NC + c) * Q4_HC_S + tid] = total;                                                       \
+        all += total;                                                                                                \
+      }                                                                                                              \
+      rinv[tid] = rsqrt(all / (float)Q4_HC_D + eps);                                                                 \
+      RINV[(long)r * Q4_HC_S + tid] = rinv[tid];                                                                     \
+    }                                                                                                                \
+    barrier(CLK_LOCAL_MEM_FENCE);                                                                                    \
+    _Pragma("unroll") for (int c = 0; c < Q4_HC_NC; ++c)                                                             \
+      _Pragma("unroll") for (int s = 0; s < Q4_HC_S; ++s) {                                                          \
+        const int col = s * Q4_HC_D + c * 256 + tid;                                                                 \
+        NORMED[((long)r * Q4_HC_S + s) * Q4_HC_D + c * 256 + tid] = f2bf(hv[c][s] * rinv[s] * SCALE[col]);           \
+      }                                                                                                              \
+  }
+#define Q4_HC_BR1 global const float *BR
+#define Q4_HC_BR4 global const float *B0, global const float *B1, global const float *B2, global const float *B3
+Q4_HC_WBN_H(hc_wbn_h, Q4_HC_BR1, BR[bi])
+Q4_HC_WBN_H(hc_wbn_h4, Q4_HC_BR4, ((B0[bi] + B1[bi]) + B2[bi]) + B3[bi])
+#undef Q4_HC_BR1
+#undef Q4_HC_BR4
+#undef Q4_HC_WBN_H
+
 // A work-group a (row, down row, K slice): one stream's 2560-wide dot, strided shares then the 16 subgroups in order.
 KERNEL(256) void hc_down(global const ushort *NORMED, global const ushort *W, global float *PART, int NDN) {
   local float red[16];
@@ -426,6 +491,19 @@ KERNEL(256) void hc_mix_dense(global const float *G, global const ushort *NORMED
 #pragma unroll
   for (int s = 0; s < Q4_HC_S; ++s) {
     const float gated = rbf(sigmoid_f(rbf(G[(long)r * Q4_HC_S * Q4_HC_D + s * Q4_HC_D + d])));
+    const float nv = bf2f(NORMED[((long)r * Q4_HC_S + s) * Q4_HC_D + d]);
+    total += rbf(gated * nv);
+  }
+  MIXED[(long)r * Q4_HC_D + d] = f2bf(rbf(total / (float)Q4_HC_S));
+}
+// hc_mix_dense_b (Q4_HC_G16): G as the up GEMM's bf16 output (out_mode 1 stores f2bf(acc), so bf2f(G) is hc_mix_dense's
+// rbf(G) of the f32 plane): the same values, half of G's bytes written and read.
+KERNEL(256) void hc_mix_dense_b(global const ushort *G, global const ushort *NORMED, global ushort *MIXED) {
+  const int r = get_group_id(0), d = get_group_id(1) * 256 + get_local_id(0);
+  float total = 0.0f;
+#pragma unroll
+  for (int s = 0; s < Q4_HC_S; ++s) {
+    const float gated = rbf(sigmoid_f(bf2f(G[(long)r * Q4_HC_S * Q4_HC_D + s * Q4_HC_D + d])));
     const float nv = bf2f(NORMED[((long)r * Q4_HC_S + s) * Q4_HC_D + d]);
     total += rbf(gated * nv);
   }
@@ -1288,6 +1366,16 @@ KERNEL(256) void gdn_conv_commit(global const ulong *MT, global const half *SCR,
   const int row = get_group_id(0), i = get_group_id(1) * 256 + get_local_id(0);
   if (i >= n || MT[row * 8 + 7] != 1) return;
   ((global half *)MT[row * 8 + 2])[i] = SCR[(long)row * n + i];
+}
+
+// tab_copy: entry e's n 16-byte words from TAB[2 e + 1] to TAB[2 e], a plain copy (Q4_GRAPH_ANYSLOT: a batched step's
+// PLE windows between their streams and the step's row planes, the addresses from a table filled before each replay).
+// Grid (n / 256, entries).
+KERNEL(256) void tab_copy(global const ulong *TAB, int n) {
+  const int i = get_group_id(0) * 256 + get_local_id(0);
+  if (i >= n) return;
+  global const ulong *e = TAB + (long)get_group_id(1) * 2;
+  ((global uint4 *)e[0])[i] = ((global const uint4 *)e[1])[i];
 }
 
 // gdn_conv_keep: a stream's conv window after `j` kept rows of a verify window, in place: the last 3 rows of
@@ -2786,6 +2874,149 @@ Q4_TF_ALL(2, 2)
 Q4_TF_ALL(4, 1)
 Q4_TF_ALL(4, 2)
 Q4_TF_ALL(8, 2)
+
+// ---- gemm_w16_tq{MT}{NC}{p|n}_* (Q4_TQ_SMALL / Q4_TQ_BIG, off): gemm_w16_tf's per-element chain (tile2's bits: k
+// ascending in 16-k steps, one DPAS a step into the running total from zero) with the launch's shape left free:
+//  - no fixed work-group: a group is get_num_sub_groups() sub-groups (the dispatch picks 1..8), so a small grid spreads
+//    over the 32 Xe cores (the pre-mix's 88 tf42 sub-groups fill 11 groups: 11 cores of 32);
+//  - flags bits 4-7 WM: a group takes WM M tiles x (sub-groups / WM) N tiles (tile2's 64 x 128 is WM 2 at 42), the
+//    A and B tiles its sub-groups share read once into the core's L1; WM 0: tf's flat order. Bit 2: the groups (or
+//    the flat tiles) walk M first, so each column block of B (the weights) serves every M tile while it is cached;
+//  - p: the next 16-k step's A and B read into a second register set before this step's DPAS (the two sets in turn),
+//    so a thread's own math covers its load latency; n: tf's loop (one set, loads then DPAS).
+//  Flags bits 0, 1, 8+ as tf (2D stores, prefetches). No split-K. Reads past K (the p form's last look-ahead) are
+//  outside the 2D surface: they return zero and are never used.
+#define TQ_HEAD(MT, NC)                                                                             \
+  const int lane = get_sub_group_local_id(), sg = get_sub_group_id(), nsg = get_num_sub_groups();   \
+  const int ntn = (N + 16 * (NC) - 1) / (16 * (NC)), ntm = (M + 8 * (MT) - 1) / (8 * (MT));         \
+  const int wm = (flags >> 4) & 15, gi = get_group_id(0), mfirst = flags & 4;                       \
+  int tm, tn;                                                                                       \
+  if (wm == 0) {                                                                                    \
+    const int tt = gi * nsg + sg;                                                                   \
+    tm = mfirst ? tt % ntm : tt / ntn;                                                              \
+    tn = mfirst ? tt / ntm : tt % ntn;                                                              \
+  } else {                                                                                          \
+    const int wn = nsg / wm, gm = (ntm + wm - 1) / wm, gn = (ntn + wn - 1) / wn;                    \
+    tm = (mfirst ? gi % gm : gi / gn) * wm + sg % wm;                                               \
+    tn = (mfirst ? gi / gm : gi % gn) * wn + sg / wm;                                               \
+  }                                                                                                 \
+  if (tm >= ntm || tn >= ntn) return;                                                               \
+  const int n0 = tn * 16 * (NC), m0 = tm * 8 * (MT);                                                \
+  float8 acc[MT][NC];                                                                               \
+  _Pragma("unroll") for (int t = 0; t < (MT); ++t)                                                  \
+    _Pragma("unroll") for (int c = 0; c < (NC); ++c) acc[t][c] = (float8)(0.0f);
+// a 16-k step's B tiles: tf's transposed 32-bit reads (16 columns x 16 k of W [N][K], the k pairs a lane holds)
+#define TQ_B(NC, b, k0)                                                                             \
+  _Pragma("unroll") for (int c = 0; c < (NC); ++c) {                                                \
+    uint u[8];                                                                                      \
+    intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void *)W, K * 2, N, K * 2, (int2)((k0) / 2, n0 + 16 * c), u); \
+    b[c] = (int8)(u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7]);                                  \
+  }
+#define TQ_PF(MT, NC, k0)                                                                           \
+  if (flags & 2) {                                                                                  \
+    const int kp = (k0) + 16 * (flags >> 8);                                                        \
+    TF_PF_A(MT, kp)                                                                                 \
+    TF_PF_W16(NC, kp)                                                                               \
+  }
+#define TQ_LOOP_n(MT, NC, MAD)                                                                      \
+  for (int k0 = 0; k0 < K; k0 += 16) {                                                              \
+    if ((k0 & 31) == 0) TQ_PF(MT, NC, k0)                                                           \
+    int8 b[NC];                                                                                     \
+    TQ_B(NC, b, k0)                                                                                 \
+    short8 a[MT];                                                                                   \
+    TF_A(MT, a, k0)                                                                                 \
+    TF_MATH(MT, NC, MAD, a, b)                                                                      \
+  }
+// the A sets carried as TF_A's raw 2D-read arrays, the short8 tiles formed at use (a loop-carried short8 set cost 32
+// register moves an iteration, each waiting on its load)
+#define TQ_AREAD(MT, au, k0)                                                                        \
+  if ((MT) == 1) intel_sub_group_2d_block_read_16b_8r16x1c((global void *)X, K * 2, M, ald * 2, (int2)((k0), m0), au); \
+  else if ((MT) == 2) intel_sub_group_2d_block_read_16b_16r16x1c((global void *)X, K * 2, M, ald * 2, (int2)((k0), m0), au); \
+  else _Pragma("unroll") for (int sl = 0; sl < (MT) / 4; ++sl)                                      \
+    intel_sub_group_2d_block_read_16b_32r16x1c((global void *)X, K * 2, M, ald * 2, (int2)((k0), m0 + 32 * sl), au + 32 * sl);
+#define TQ_MATH_AU(MT, NC, MAD, au, b)                                                              \
+  {                                                                                                 \
+    short8 a[MT];                                                                                   \
+    _Pragma("unroll") for (int t = 0; t < (MT); ++t)                                                \
+      _Pragma("unroll") for (int r = 0; r < 8; ++r) a[t][r] = as_short(au[t * 8 + r]);              \
+    TF_MATH(MT, NC, MAD, a, b)                                                                      \
+  }
+#define TQ_LOOP_p(MT, NC, MAD)                                                                      \
+  ushort au0[8 * (MT)], au1[8 * (MT)];                                                              \
+  int8 b0[NC], b1[NC];                                                                              \
+  TQ_B(NC, b0, 0)                                                                                   \
+  TQ_AREAD(MT, au0, 0)                                                                              \
+  for (int k0 = 0; k0 < K; k0 += 32) {                                                              \
+    TQ_PF(MT, NC, k0)                                                                               \
+    TQ_B(NC, b1, k0 + 16)                                                                           \
+    TQ_AREAD(MT, au1, k0 + 16)                                                                      \
+    TQ_MATH_AU(MT, NC, MAD, au0, b0)                                                                \
+    if (k0 + 16 >= K) break;                                                                        \
+    TQ_B(NC, b0, k0 + 32)                                                                           \
+    TQ_AREAD(MT, au0, k0 + 32)                                                                      \
+    TQ_MATH_AU(MT, NC, MAD, au1, b1)                                                                \
+  }
+#define Q4_GEMM_W16_TQ(MT, NC, P, SFX, MAD)                                                         \
+  __attribute__((intel_reqd_sub_group_size(16)))                                                    \
+  kernel void gemm_w16_tq##MT##NC##P##_##SFX(global const ushort *X, int ald, global const ushort *W, global void *Y, \
+                                            int M, int N, int K, int out_mode, int yld, int flags) { \
+    TQ_HEAD(MT, NC)                                                                                 \
+    TQ_LOOP_##P(MT, NC, MAD)                                                                        \
+    TF_STORE(MT, NC)                                                                                \
+  }
+#define Q4_TQ_ALL(MT, NC, P)                                                                        \
+  Q4_GEMM_W16_TQ(MT, NC, P, bf16, intel_sub_group_bf16_bf16_matrix_mad_k16)                         \
+  Q4_GEMM_W16_TQ(MT, NC, P, f16, intel_sub_group_f16_f16_matrix_mad_k16)
+// the configs the dispatch names (qwen4exp_dev.zig TQ_CFGS, same order)
+Q4_TQ_ALL(2, 1, p)
+Q4_TQ_ALL(4, 1, p)
+Q4_TQ_ALL(4, 2, p)
+Q4_TQ_ALL(4, 2, n)
+Q4_TQ_ALL(8, 2, n)
+Q4_TQ_ALL(4, 4, n)
+
+// gemm_w16_hcupf (Q4_HC_UPF, off): a prompt chunk's HC up GEMM (G = ACT . W_up^T, [M][4 x 2560] f32) with hc_mix_dense
+// as its epilogue. A sub-group takes 32 rows x one 16-column block d0 of the 2560 in all four streams (B tiles at
+// s x 2560 + d0); each G element's chain is tf42's (16-k steps ascending, one DPAS a step from zero: the f32 the tile
+// GEMM stores), then hc_mix_dense's expressions on those values, streams in order: mixed's bits without G's round
+// trip through memory (10.5 MB written and read a 256-row readout) or the second launch. The sub-groups of a group
+// walk M (the B tiles they share read once into L1).
+KERNEL(128) void gemm_w16_hcupf(global const ushort *X, int ald, global const ushort *W, global const ushort *NORMED,
+                                global ushort *MIXED, int M, int K) {
+  const int lane = get_sub_group_local_id(), N = Q4_HC_S * Q4_HC_D;
+  const int ntm = (M + 31) / 32, tt = get_group_id(0) * 8 + get_sub_group_id();
+  if (tt >= ntm * (Q4_HC_D / 16)) return;
+  const int m0 = (tt % ntm) * 32, d0 = (tt / ntm) * 16;
+  float8 acc[4][Q4_HC_S];
+  _Pragma("unroll") for (int t = 0; t < 4; ++t)
+    _Pragma("unroll") for (int s = 0; s < Q4_HC_S; ++s) acc[t][s] = (float8)(0.0f);
+  for (int k0 = 0; k0 < K; k0 += 16) {
+    int8 b[Q4_HC_S];
+    _Pragma("unroll") for (int s = 0; s < Q4_HC_S; ++s) {
+      uint u[8];
+      intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void *)W, K * 2, N, K * 2, (int2)(k0 / 2, s * Q4_HC_D + d0), u);
+      b[s] = (int8)(u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7]);
+    }
+    short8 a[4];
+    TF_A(4, a, k0)
+    _Pragma("unroll") for (int t = 0; t < 4; ++t)
+      _Pragma("unroll") for (int s = 0; s < Q4_HC_S; ++s) acc[t][s] = intel_sub_group_bf16_bf16_matrix_mad_k16(a[t], b[s], acc[t][s]);
+  }
+  const int d = d0 + lane;
+  _Pragma("unroll") for (int t = 0; t < 4; ++t)
+    _Pragma("unroll") for (int r = 0; r < 8; ++r) {
+      const int m = m0 + t * 8 + r;
+      if (m >= M) continue;
+      // hc_mix_dense's statements on G[m][s x 2560 + d] = acc[t][s][r]
+      float total = 0.0f;
+      _Pragma("unroll") for (int s = 0; s < Q4_HC_S; ++s) {
+        const float gated = rbf(sigmoid_f(rbf(acc[t][s][r])));
+        const float nv = bf2f(NORMED[((long)m * Q4_HC_S + s) * Q4_HC_D + d]);
+        total += rbf(gated * nv);
+      }
+      MIXED[(long)m * Q4_HC_D + d] = f2bf(rbf(total / (float)Q4_HC_S));
+    }
+}
 
 // tile_ksum: split-K's planes P [nz][M][N] (f32) added in z order from plane 0, then TILE_STORE's out_mode into Y.
 KERNEL(256) void tile_ksum(global const float *P, int nz, global void *Y, int M, int N, int out_mode, int yld) {

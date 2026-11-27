@@ -55,6 +55,18 @@ pub const Api = struct {
 pub const MemApi = struct {
     zeDeviceGetMemoryProperties: *const fn (H, *u32, ?[*]DeviceMemoryProperties) callconv(.c) u32,
 };
+/// Command queue groups (the write-through tier's choice of copy engine); resolved only by its user.
+pub const QueueApi = struct {
+    zeDeviceGetCommandQueueGroupProperties: *const fn (H, *u32, ?[*]QueueGroupProperties) callconv(.c) u32,
+};
+/// ze_command_queue_group_properties_t.
+pub const QueueGroupProperties = extern struct {
+    stype: u32 = 0x6, // ZE_STRUCTURE_TYPE_COMMAND_QUEUE_GROUP_PROPERTIES
+    pNext: ?*anyopaque = null,
+    flags: u32 = 0, // 1 compute, 2 copy
+    max_fill_pattern: usize = 0,
+    num_queues: u32 = 0,
+};
 /// Virtual memory (the Flash-Next KV pool): reserved ranges, physical pages, maps; resolved only by its users.
 pub const VmApi = struct {
     zeVirtualMemReserve: *const fn (H, ?*const anyopaque, usize, *?*anyopaque) callconv(.c) u32,
@@ -496,6 +508,25 @@ pub const Gpu = struct {
         var l: H = null;
         try check(g.api.zeCommandListCreateImmediate(g.context, g.device, &.{ .ordinal = ordinal, .flags = queue_in_order, .mode = 2, .priority = priority }, &l));
         return keep(&g.owned.lists, l, g.api.zeCommandListDestroy);
+    }
+
+    /// In-order immediate list on engine `index` of queue group `ordinal`.
+    pub fn immediateAt(g: *Gpu, ordinal: u32, index: u32) Error!H {
+        var l: H = null;
+        try check(g.api.zeCommandListCreateImmediate(g.context, g.device, &.{ .ordinal = ordinal, .index = index, .flags = queue_in_order, .mode = 2, .priority = 0 }, &l));
+        return keep(&g.owned.lists, l, g.api.zeCommandListDestroy);
+    }
+
+    /// `device`'s command queue groups (at most out.len): flags and engines each. `g` is the Gpu that holds the
+    /// loader (the first of a shared context).
+    pub fn queueGroups(g: *Gpu, device: H, out: []QueueGroupProperties) Error![]QueueGroupProperties {
+        const q = try resolve(QueueApi, &g.lib);
+        var n: u32 = 0;
+        try check(q.zeDeviceGetCommandQueueGroupProperties(device, &n, null));
+        n = @min(n, @as(u32, @intCast(out.len)));
+        for (out[0..n]) |*x| x.* = .{};
+        try check(q.zeDeviceGetCommandQueueGroupProperties(device, &n, out.ptr));
+        return out[0..n];
     }
 
     /// A command queue on group `ordinal` (in order, asynchronous) and a regular in-order list for it:

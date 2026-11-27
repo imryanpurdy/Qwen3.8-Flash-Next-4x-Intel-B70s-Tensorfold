@@ -560,6 +560,15 @@ pub fn hostTests(b: *std.Build, step: *std.Build.Step) void {
     const q4_tests = b.addRunArtifact(b.addTest(.{ .root_module = q4_host }));
     b.step("test-qwen4exp-host", "qwen4_exp L0: config gate, n-gram ids, PLE spans, inventory, HC and TP allreduce, without devices").dependOn(&q4_tests.step);
     step.dependOn(&q4_tests.step);
+    // fn-copyfix: prompt-lookup copies on the code prompt (the harness's Q4_COPY lookup and the lane core's
+    // SuffixLookup) over the chat-templated prompt and the server's greedy reproduction, without devices
+    const copy_tok = b.createModule(.{ .root_source_file = b.path("zig/src/core/tokenizer/tokenizer.zig"), .target = host, .optimize = .debug, .link_libc = true });
+    const copy_lanes = b.createModule(.{ .root_source_file = b.path("zig/src/core/lanes/lanes.zig"), .target = host, .optimize = .debug, .link_libc = true });
+    const copy_host = b.createModule(.{ .root_source_file = b.path("zig/src/xpu/qwen4exp_copy_test.zig"), .target = host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "tokenizer", .module = copy_tok }, .{ .name = "lanes", .module = copy_lanes } } });
+    const copy_tests = b.addRunArtifact(b.addTest(.{ .root_module = copy_host }));
+    copy_tests.has_side_effects = true; // Q4_TEST_TOKENIZER / Q4_TEST_PCODE name files the cache does not see
+    b.step("test-copy-code-host", "Prompt-lookup copies on the code prompt: the harness's and the lane core's lookups, without devices").dependOn(&copy_tests.step);
+    step.dependOn(&copy_tests.step);
 }
 
 /// qwen4_exp's device images and host modules, for the diagnostic binary and the serving runner alike:
@@ -630,6 +639,13 @@ fn q4Imports(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         .{ .name = "fn_expert_gxbt", .defs = " -DPASSROWS=32 -DGX -DGXPF -DGXB -DGXTIER" },
         .{ .name = "fn_expert_gxt", .defs = " -DPASSROWS=32 -DGX -DGXPF -DGXTIER" },
         .{ .name = "fn_expert_gxbtr4", .defs = " -DPASSROWS=32 -DGX -DGXPF -DGXB -DGXTIER -DGXB_REP=4" },
+        // ... gxbt with the scales' uniform path (GXU), the first slice's weights prefetched before the barrier (GXP0) and
+        // the next k32 group's A tiles prefetched (GXAP); and GXW: the weights one k32 group ahead in registers in place
+        // of GXPF's next-slice buffers (gxgu's DPAS get their own destinations), w0 without GXAP; Q4_GX_B=ua / w / w0;
+        // same bits
+        .{ .name = "fn_expert_gxbtua", .defs = " -DPASSROWS=32 -DGX -DGXPF -DGXB -DGXTIER -DGXU -DGXP0 -DGXAP" },
+        .{ .name = "fn_expert_gxbtw", .defs = " -DPASSROWS=32 -DGX -DGXB -DGXTIER -DGXU -DGXP0 -DGXAP -DGXW" },
+        .{ .name = "fn_expert_gxbtw0", .defs = " -DPASSROWS=32 -DGX -DGXB -DGXTIER -DGXU -DGXP0 -DGXW" },
         // decode experts with 8 k32 tiles loaded ahead (Q4_KX_Q=8; same bits)
         .{ .name = "fn_expert8q8", .defs = " -DPASSROWS=8 -DKXQ=8" },
         // the decode experts in 128-register mode (twice the threads an EU; Q4_KX_Q=g128; same bits)
@@ -675,6 +691,9 @@ fn q4Imports(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         \\pub const expert_gxbt align(8) = @embedFile("fn_expert_gxbt.bin").*;
         \\pub const expert_gxt align(8) = @embedFile("fn_expert_gxt.bin").*;
         \\pub const expert_gxbtr4 align(8) = @embedFile("fn_expert_gxbtr4.bin").*;
+        \\pub const expert_gxbtua align(8) = @embedFile("fn_expert_gxbtua.bin").*;
+        \\pub const expert_gxbtw align(8) = @embedFile("fn_expert_gxbtw.bin").*;
+        \\pub const expert_gxbtw0 align(8) = @embedFile("fn_expert_gxbtw0.bin").*;
         \\pub const expert8q8 align(8) = @embedFile("fn_expert8q8.bin").*;
         \\pub const expert8g128 align(8) = @embedFile("fn_expert8g128.bin").*;
         \\pub const expert_kxv align(8) = @embedFile("fn_expert_kxv.bin").*;

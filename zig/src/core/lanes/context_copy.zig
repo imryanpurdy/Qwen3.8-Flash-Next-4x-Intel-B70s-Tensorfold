@@ -29,6 +29,8 @@ pub fn extend(e: *Engine, p: *Plan, copy: []const u32) !void {
         }
         break;
     }
+    // copy_chains: a backend that verifies chains only takes the copy past the whole held chain, never a branch
+    if (e.cfg.copy_chains and (p.parents != null or shared < tokens.len)) return;
     const extra = copy[shared..@min(copy.len, shared + room)];
     if (extra.len == 0) return;
     const parents = try a.alloc(i32, first + extra.len);

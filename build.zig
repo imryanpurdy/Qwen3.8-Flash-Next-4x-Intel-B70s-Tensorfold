@@ -63,6 +63,9 @@ fn poolChecks(b: *std.Build, target: std.Build.ResolvedTarget, test_step: *std.B
     // the prompt cache's host-tier ledger (its drops must name what the caller frees)
     const tier = b.createModule(.{ .root_source_file = b.path("zig/src/xpu/snap_host.zig"), .target = target, .optimize = .Debug });
     step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = tier })).step);
+    // the write-through tier's slab arena and copy plans (TF_FLASH_SNAP_DIRECT_HOST) over fake cards
+    const wt_arena = b.createModule(.{ .root_source_file = b.path("zig/src/xpu/snap_arena.zig"), .target = target, .optimize = .Debug });
+    step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = wt_arena })).step);
     test_step.dependOn(step);
 }
 

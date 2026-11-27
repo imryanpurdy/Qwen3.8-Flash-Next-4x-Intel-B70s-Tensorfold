@@ -66,6 +66,11 @@ pub var qsa_x: u8 = 0; // 1: qsa_scores_x, 2: qsa_scores_x2
 pub var qsa_sel: u8 = 0;
 pub var qsa_win = false;
 pub var qsa_win_y: usize = 0;
+/// Q4_QSA_ROWS=n (fn-pmisc; unset: T): a prompt chunk's XMX scores and select2 n rows a pass instead of T (a multiple of
+/// 16 up to TMAX; the score plane grows to n rows: 1,024 x ctx/4 x 4 B, 71 MB at 69,632). Each row's scores and picks
+/// are computed by the same work on the same inputs at any pass size (the scores' 2D reads clip at the pass's rows,
+/// a multiple of 16): the same bits. Set before Qsa.init.
+pub var qsa_rows: usize = T;
 pub var plan_scan = false; // Q4_PLAN_SCAN=1: moe_plan_rank_s (the same plan, its prefix scan as work-group scans)
 pub var qsa_caches = true;
 /// Q4_KV_PEER=1 (the single-card control at long context): its K/V and indexer caches live on card 1, resident for
@@ -3528,7 +3533,7 @@ pub const Qsa = struct {
         }
         q.ip = try d.alloc(TMAX * 640 * 2);
         q.iq = try d.alloc(TMAX * 4 * 128 * 2);
-        q.sc = try d.alloc(T * q.maxblocks * 4);
+        q.sc = try d.alloc(@max(T, qsa_rows) * q.maxblocks * 4);
         q.ids = try d.alloc(TMAX * QSA_IDW * 4);
         q.nkr = try d.alloc(TMAX * 4);
         q.spr = try d.alloc(TMAX * 4);
@@ -3581,9 +3586,12 @@ pub const Qsa = struct {
         });
         if (!q.on) return false;
         if (pos == null and b1 <= QSA_TOP) return false;
+        // prompt chunks on the XMX scores: Q4_QSA_ROWS rows a pass (T unless set)
+        const step = if (rows > 16 and q.k_scores_x != null) qsa_rows else T;
+        if (step != T) dv.ran("qsa_rows");
         var r0: usize = 0;
-        while (r0 < rows) : (r0 += T) {
-            const n = @min(T, rows - r0);
+        while (r0 < rows) : (r0 += step) {
+            const n = @min(step, rows - r0);
             const p: i32 = @intCast(pos0 + r0);
             const blocks = (pos0 + r0 + n) / 4;
             const ys: usize = if (pos != null) @min(256, (q.maxblocks + 7) / 8) else (blocks + 7) / 8;

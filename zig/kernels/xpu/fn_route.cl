@@ -551,6 +551,41 @@ kernel void fn_moe_partial_fold4(__global const float *ey, __global const uint *
   vstore4(fma((float4)(wts[row * slots + topk]), vload4(0, sh + (ulong)row * n + c), acc), 0, part + (ulong)row * n + c);
 }
 
+// fn_moe_partial_fold4h (Q4_PFOLD_H, prompt chunks, topk <= PFH_K): fn_moe_partial_fold4 with the loads hoisted out of
+// the chain. fold4's loop is topk rounds of rs load -> branch -> rw and ey loads -> fma, each round waiting on its own
+// loads (~2.5 of a row's 10 slots live on a card). Here the row's rs / rw words, every live slot's ey quad and the
+// shared row are issued first; then the same chain: acc = fma(rw[k], ey[rs[k]], acc) over the live slots in slot order
+// from 0, part = fma(wsh, sh, acc). The same operations on the same values: fn_moe_partial_fold4's bits.
+#define PFH_K 10
+__attribute__((reqd_work_group_size(128, 1, 1)))
+kernel void fn_moe_partial_fold4h(__global const float *ey, __global const uint *rs, __global const float *rw,
+                                  __global float *part, uint n, uint topk, __global const float *sh,
+                                  __global const float *wts, uint slots) {
+  const uint row = get_group_id(0);
+  const uint c = (get_group_id(1) * 128u + get_local_id(0)) * 4u;
+  if (c >= n) return;
+  uint s[PFH_K];
+  float w[PFH_K];
+#pragma unroll
+  for (uint kk = 0; kk < PFH_K; kk++) {
+    s[kk] = kk < topk ? rs[row * topk + kk] : 0xffffffffu;
+    w[kk] = kk < topk ? rw[row * topk + kk] : 0.0f;
+  }
+  float4 v[PFH_K];
+#pragma unroll
+  for (uint kk = 0; kk < PFH_K; kk++) {
+    v[kk] = (float4)(0.0f);
+    if (s[kk] != 0xffffffffu) v[kk] = vload4(0, ey + (ulong)s[kk] * n + c); // another card's slot: never read
+  }
+  const float4 shv = vload4(0, sh + (ulong)row * n + c);
+  const float wsh = wts[row * slots + topk];
+  float4 acc = 0.0f;
+#pragma unroll
+  for (uint kk = 0; kk < PFH_K; kk++)
+    if (s[kk] != 0xffffffffu) acc = fma((float4)(w[kk]), v[kk], acc);
+  vstore4(fma((float4)(wsh), shv, acc), 0, part + (ulong)row * n + c);
+}
+
 // br[row][c] = bf16-rounded (p0 + p1 + p2 + p3 + wsh * sh) as f32, the branch plane
 // hc_writeback_norm reads. wsh is the shared slot's gate (wts[row * slots + topk]).
 __attribute__((reqd_work_group_size(128, 1, 1)))

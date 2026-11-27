@@ -60,6 +60,7 @@ pub const DraftRequest = struct {
     start: u64, // the cache length the last verify started from
     position: u64, // where the first draft lands (the new cache length + 1)
     depth: u32, // drafts to hold (0: absorb only)
+    copied: bool = false, // fn-copywide: depth 0 because a copy takes this stream's next window (root_copy.prepare); a backend that absorbs copy rounds' kept rows does so for these only
     early: bool = false, // settle the drafts the verify began (speculate_early) instead of drafting late
     lanes: ?*const Shape = null, // a tree of drafts to hold, each lane its parent's rank-r head token (depth unused)
     plan: ?*const @import("proposal_head.zig").Plan = null,
@@ -155,6 +156,10 @@ pub const Backend = struct {
         pieces: ?*const fn (ptr: *anyopaque, list: []const Piece) anyerror!void = null,
         /// Before a round's `finish` / `join` calls (Config.replay_runs): their shared work in one go.
         finals: ?*const fn (ptr: *anyopaque, streams: []const *Stream) anyerror!void = null,
+        /// fn-adapt3: a running count of the backend's work outside its steady state since it started serving: graphs
+        /// recorded while serving and shapes with no graph run eager. A round part whose count moved ran at a
+        /// recording's cost, not its shape's: Rule.adapt's ledger leaves it out. null: always steady (0).
+        unsteady_runs: ?*const fn (ptr: *anyopaque) u64 = null,
     };
 
     /// One stream's prompt rows [start, end) of a round (`save`: the prompt's snapshot right after them).
@@ -184,6 +189,11 @@ pub const Backend = struct {
     }
     pub fn keep(b: Backend, windows: []const Window, paths: []const []const u32) !void {
         return b.vtable.keep(b.ptr, windows, paths);
+    }
+    /// fn-adapt3: VTable.unsteady_runs, 0 for a backend without it.
+    pub fn unsteadyRuns(b: Backend) u64 {
+        const f = b.vtable.unsteady_runs orelse return 0;
+        return f(b.ptr);
     }
     pub fn observed(b: Backend, paths: []const []const u32) void {
         if (b.round_observer) |observer| observer.done(observer.ptr, paths);

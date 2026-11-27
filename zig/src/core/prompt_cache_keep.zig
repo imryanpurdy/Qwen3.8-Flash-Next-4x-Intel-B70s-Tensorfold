@@ -71,6 +71,11 @@ pub fn keepBorn(s: *Store, prompt: []const u32, born: u32, at: u32, owner: ?*any
     const saved = s.family.vtable.save(s.family.ptr, owner, at) catch |err| {
         s.gpa.free(last);
         s.gpa.destroy(e);
+        // the family kept the state in a tier of its own (a host tier it finds again by prefix): kept, no entry here
+        if (err == error.KeptElsewhere) {
+            s.counts.kept += 1;
+            return true;
+        }
         return s.fail(at, err);
     };
     const charged = if (s.family.vtable.charged) |f| f(s.family.ptr, saved) else bytes;

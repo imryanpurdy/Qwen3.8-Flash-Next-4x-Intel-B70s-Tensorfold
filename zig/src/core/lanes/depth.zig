@@ -15,12 +15,49 @@ pub const State = struct {
     plain: ?u64 = null,
     wait: ?u64 = null,
     ms: ?Table = null, // plain_guard: the stream's own round times
+    // Rule.adapt (fn-depth; greedy streams' lone depth rule only): a second, fast estimate of the acceptance by depth,
+    // its observations a depth, whether the last head round kept every draft and the depth the rule last picked. `p`
+    // above moves exactly as without it (the shared allocator and sampled streams read only `p`).
+    q: []f64 = &.{},
+    seen: []u32 = &.{},
+    full: bool = false,
+    last: i64 = 0,
+    drafted: i64 = 0, // the drafts the last observed head round actually tried (the full-accept step's base)
 
     pub fn deinit(st: *State, gpa: Allocator) void {
         gpa.free(st.p);
+        if (st.q.len > 0) gpa.free(st.q);
+        if (st.seen.len > 0) gpa.free(st.seen);
         if (st.ms) |*t| t.deinit(gpa);
     }
 };
+
+/// Rule.adapt's PATH-RAN markers (fn-depth): the lane core has no marker sink of its own, so a server sets `adapt_ran`
+/// (null: none printed; tests and every other backend leave it null).
+pub const AdaptMark = enum {
+    pick, // adaptDepth chose a lone greedy stream's depth
+    deep, // ... and chose past today's 3 drafts
+    full_deeper, // the full-accept step: one deeper than a round that kept every draft it tried
+    copy_override, // a copy ahead replaced the adaptive pick (headDepth)
+    fallback, // adapt on, a lone greedy stream, but depth() took another rule (plain_guard / no window costs / pin / floor)
+    home_held, // fn-adapt2: the argmax was another depth, but it did not beat adapt_home's rate by adapt_margin
+    full_unpaid, // fn-adapt2: a round kept every draft, but one deeper did not beat adapt_home's rate by the margin
+    home_probe, // fn-adapt3: the pick was not home and home's cost had gone adapt_home_every picks unobserved: home drafts
+    ledger_kept, // fn-adapt3: a lone greedy round's ledger parts went into the cost ledger (observeAdaptCost)
+    ledger_left, // fn-adapt3: ... a part of it was left out: the backend recorded a graph or ran a shape eager in it
+};
+
+/// fn-adapt3: which parts of a lone greedy round ran outside the backend's steady state (Backend.unsteadyRuns moved:
+/// a graph recorded while serving, or a shape with no graph run eager). Such a part's time is the recording's, not the
+/// depth's, and stays out of Rule.adapt's ledger; the round's acceptance is observed as always.
+pub const Unsteady = struct {
+    verify: bool = false, // the round up to its head call (its late flush, verify and keep)
+    head: bool = false, // the head call that drafted the next round's depth
+};
+pub var adapt_ran: ?*const fn (AdaptMark) void = null;
+fn adaptMark(m: AdaptMark) void {
+    if (adapt_ran) |f| f(m);
+}
 
 /// What the rule reads of a stream when it decides.
 pub const Who = struct {
@@ -49,6 +86,10 @@ pub const Rule = struct {
     k: Constants = .{},
     prior: []const f64,
     most_drafts: u32,
+    sampled_most: u32 = 0, // a sampled stream's drafts a round at most (0: most_drafts; Model.sampled_depth)
+    shared_most: u32 = 0, // a stream's drafts in a shared round at most (0: most_drafts; Model.shared_depth)
+    pin_most: bool = false, // a lone greedy stream drafts its most every round, no rule (Model.pin_depth)
+    adapt: bool = false, // fn-depth (Model.depth_adapt): a lone greedy stream's depth from adaptDepth (sampled: as before)
     family_costs: *const Table,
     shared_costs: *const Table,
     mtp_step_ms: f64,
@@ -66,6 +107,20 @@ pub const Rule = struct {
     greedy_ms: Table = .{}, // round_ms from greedy rounds alone: what greedy streams price by
     shared_rounds: u64 = 0,
     greedy_overhead: std.ArrayList(Overhead) = .empty, // overhead from rounds without a sampled stream
+    // Rule.adapt's ledger (fn-depth review): a lone greedy round's time split at its drafting. adapt_verify by the drafts
+    // the round verified (the round up to its head call), adapt_head by the depth its head call then drafted (the next
+    // round's drafts), so a depth's cost is its own verify plus its own head chain, whatever depth follows it.
+    adapt_verify: Table = .{},
+    adapt_head: Table = .{},
+    // fn-adapt3: the ledger's rounds, kept and left out (a part recorded a graph or ran eager), and the parts left out;
+    // the server prints them at each greedy stream's release (the window's MEASURE)
+    adapt_kept_rounds: u64 = 0,
+    adapt_left_rounds: u64 = 0,
+    adapt_left_verify: u64 = 0,
+    adapt_left_head: u64 = 0,
+    // fn-adapt3: lone greedy picks since home's verify part was last observed (k.adapt_home_every), rule-wide as the
+    // ledger is: every stream prices from the same costs
+    adapt_home_age: u64 = 0,
 
     shared_price: @import("shared_price.zig").Prices = .{},
 
@@ -79,6 +134,17 @@ pub const Rule = struct {
         r.overhead.deinit(r.gpa);
         r.greedy_ms.deinit(r.gpa);
         r.greedy_overhead.deinit(r.gpa);
+        r.adapt_verify.deinit(r.gpa);
+        r.adapt_head.deinit(r.gpa);
+    }
+
+    /// The drafts a stream may take a round: most_drafts, under the sampled cap for a sampled stream and the shared
+    /// cap in a shared round (each 0: no cap, so a family that sets neither keeps most_drafts).
+    pub fn mostFor(r: *const Rule, who: Who, shared: bool) u32 {
+        var m = r.most_drafts;
+        if (who.sampled and r.sampled_most > 0) m = @min(m, r.sampled_most);
+        if (shared and r.shared_most > 0) m = @min(m, r.shared_most);
+        return m;
     }
 
     pub fn rates(r: *Rule, who: Who) ![]f64 {
@@ -100,6 +166,210 @@ pub const Rule = struct {
             const at: usize = @intCast(j);
             p[at] += r.k.depth_rate * (hit - p[at]);
         }
+        if (r.adapt and !who.sampled) try r.observeAdapt(who, proposed, accepted);
+    }
+
+    /// Rule.adapt: the fast estimate's rates by depth (from the prior, as `p` starts), made at a stream's first use.
+    fn adaptRates(r: *Rule, who: Who) ![]f64 {
+        _ = try r.rates(who);
+        const st = &who.state.*.?;
+        if (st.q.len == 0) {
+            const q = try r.gpa.alloc(f64, st.p.len);
+            errdefer r.gpa.free(q); // q and seen are made together or not at all (observeAdapt indexes both)
+            const seen = try r.gpa.alloc(u32, st.p.len);
+            @memcpy(q, r.prior[0..st.p.len]);
+            @memset(seen, 0);
+            st.q = q;
+            st.seen = seen;
+        }
+        return st.q;
+    }
+
+    /// Rule.adapt: draft j tried (drafts 1 .. j - 1 kept) moves q[j] by max(adapt_rate, 1 / (seen + adapt_prior_n)): a
+    /// running mean over the prior's adapt_prior_n pseudo-rounds at first (a reply's first rounds move it fast), an
+    /// exponential average of the recent rounds after (memory ~1 / adapt_rate rounds). Greedy streams only.
+    fn observeAdapt(r: *Rule, who: Who, proposed: i64, accepted: i64) !void {
+        const q = try r.adaptRates(who);
+        const st = &who.state.*.?;
+        const n = @min(@max(proposed, 0), @as(i64, @intCast(q.len)));
+        var j: i64 = 0;
+        while (j < n) : (j += 1) {
+            if (accepted < j) break;
+            const hit: f64 = if (accepted > j) 1.0 else 0.0;
+            const at: usize = @intCast(j);
+            const w = @max(r.k.adapt_rate, 1.0 / (@as(f64, @floatFromInt(st.seen[at])) + r.k.adapt_prior_n));
+            q[at] += w * (hit - q[at]);
+            st.seen[at] +|= 1;
+        }
+        st.full = proposed > 0 and accepted >= proposed;
+        st.drafted = @max(proposed, 0);
+    }
+
+    /// Rule.adapt: a lone greedy round's ms at `drafts`: its verify part plus its head part, each the measured time at
+    /// that depth (adapt_verify / adapt_head, cost_rate's average) when it ran, else its load-time model (the window
+    /// cost for drafts + 1 rows; mtp_step_ms a draft) shifted by what the nearest measured depth took beyond its model
+    /// (a round's fixed host and launch time, which the models leave out), so an untried depth is priced like the
+    /// tried ones around it. null: no window cost at drafts + 1 rows.
+    pub fn adaptCost(r: *Rule, drafts: i64, who: Who) !?f64 {
+        _ = who;
+        const verify = r.adaptPart(.verify, drafts) orelse return null;
+        const head = r.adaptPart(.head, drafts) orelse return null;
+        return verify + head;
+    }
+
+    const AdaptPart = enum { verify, head };
+
+    fn adaptModel(r: *const Rule, part: AdaptPart, drafts: i64) ?f64 {
+        return switch (part) {
+            .verify => r.family_costs.get(drafts + 1),
+            .head => r.mtp_step_ms * @as(f64, @floatFromInt(drafts)),
+        };
+    }
+
+    fn adaptPart(r: *const Rule, part: AdaptPart, drafts: i64) ?f64 {
+        const table = switch (part) {
+            .verify => &r.adapt_verify,
+            .head => &r.adapt_head,
+        };
+        const model = r.adaptModel(part, drafts) orelse return null;
+        if (table.get(drafts)) |v| return v;
+        var near_dist: i64 = std.math.maxInt(i64);
+        var beyond: f64 = 0;
+        for (table.slots, 0..) |slot, d| {
+            const ms = slot orelse continue;
+            const di: i64 = @intCast(d);
+            if (di == 0) continue;
+            const m = r.adaptModel(part, di) orelse continue;
+            const dist = if (di > drafts) di - drafts else drafts - di;
+            // the nearest measured depth; below before above on ties (slots ascend: the first of a tie is below)
+            if (dist < near_dist) {
+                near_dist = dist;
+                beyond = ms - m;
+            }
+        }
+        return model + beyond;
+    }
+
+    /// Rule.adapt's ledger, one lone greedy round (engine.familyRound): `verify_ms` its time up to its head call, for the
+    /// `drafts` drafts it verified (0: a copy round's, not a head depth's: not kept); `head_ms` that head call's time,
+    /// for the `head_depth` drafts it made (0: none drafted, absorb only). A stream's first round (the prefill-to-decode
+    /// switch) is left out, as observeCost leaves it out.
+    ///
+    /// fn-adapt3: a part that ran unsteady (`unsteady`: the backend recorded a graph or ran a shape eager in it) is left
+    /// out too. The ledger keeps a depth's cost until that depth runs again (blend: a depth's first observation is its
+    /// cost outright), so fn-adapt2's window, with slot-keyed graphs recorded at each shape's first use (~15 ms a trunk
+    /// step, ~3-5 ms a head chain), priced depths 4-5 (and home 3, from its nearest measured neighbour) at their
+    /// recording rounds while depth 6, run every round, washed its own out: prose at depth 6 for nine replies.
+    pub fn observeAdaptCost(r: *Rule, drafts: i64, verify_ms: f64, head_depth: i64, head_ms: f64, initializing: bool, unsteady: Unsteady) !void {
+        if (!r.adapt or initializing) return;
+        const verify = drafts > 0;
+        const head = head_depth > 0;
+        if (!verify and !head) return;
+        const left_verify = verify and unsteady.verify;
+        const left_head = head and unsteady.head;
+        if (verify and !left_verify) {
+            try r.blend(&r.adapt_verify, drafts, verify_ms);
+            if (drafts == @max(r.k.adapt_home, 1)) r.adapt_home_age = 0;
+        }
+        if (head and !left_head) try r.blend(&r.adapt_head, head_depth, head_ms);
+        r.adapt_left_verify += @intFromBool(left_verify);
+        r.adapt_left_head += @intFromBool(left_head);
+        if (left_verify or left_head) {
+            r.adapt_left_rounds += 1;
+            adaptMark(.ledger_left);
+        } else {
+            r.adapt_kept_rounds += 1;
+            adaptMark(.ledger_kept);
+        }
+    }
+
+    /// Rule.adapt: the fast estimate's expected tokens a ms at `drafts` (null: no window cost there, or none at all).
+    fn adaptRate(r: *Rule, q: []const f64, drafts: i64, who: Who) !?f64 {
+        const cost = (try r.adaptCost(drafts, who)) orelse return null;
+        if (!(cost > 0)) return null;
+        var expected: f64 = 1.0;
+        var run: f64 = 1.0;
+        var j: usize = 0;
+        while (j < drafts) : (j += 1) {
+            run *= if (j < q.len) q[j] else q[q.len - 1];
+            expected += run;
+        }
+        return expected / cost;
+    }
+
+    /// Rule.adapt, a lone greedy stream: the depth with the most expected tokens a ms from the fast estimate and
+    /// adaptCost, held at adapt_home unless it beats home's rate by adapt_margin; after a round that kept every draft it
+    /// drafted, one deeper than that round (the rates past a depth move only when it runs) when that depth beats home
+    /// by the margin too, else depth_probe_every's periodic probe one past the pick.
+    ///
+    /// fn-adapt2: on prose the rate is flat across depths 3-5 (each draft past 3 lands ~0.3 tokens for ~1.5 ms, the
+    /// round's own rate), so a strict argmax over a ~5-round estimate wandered 2..7 and the unpriced step (a full
+    /// accept, ~1 round in 3 at depth 3-4) ratcheted 3 -> 4 -> 5 -> 6 with no price at all: the depth window's prose
+    /// topics drafted 3.76 deep for +0.21 tokens a round and -0.69 % tok/s. On code and tool output deeper pays by
+    /// 10-25 % a step, far past the margin.
+    fn adaptDepth(r: *Rule, who: Who, most: i64) !i64 {
+        const q = try r.adaptRates(who);
+        var best: i64 = 1;
+        var best_rate: f64 = -1.0;
+        var expected: f64 = 1.0;
+        var run: f64 = 1.0;
+        var d: i64 = 1;
+        while (d <= most) : (d += 1) {
+            const cost = (try r.adaptCost(d, who)) orelse break;
+            const at: usize = @intCast(d - 1);
+            run *= if (at < q.len) q[at] else q[q.len - 1];
+            expected += run;
+            if (cost > 0 and expected / cost > best_rate) {
+                best = d;
+                best_rate = expected / cost;
+            }
+        }
+        const st = &who.state.*.?;
+        st.rounds += 1;
+        r.adapt_home_age +|= 1;
+        // home's rate: another depth must beat it by the margin (null: home unpriced, the strict argmax as before)
+        const home = @min(@max(r.k.adapt_home, 1), most);
+        const home_rate = try r.adaptRate(q, home, who);
+        const bar: ?f64 = if (home_rate) |h| (1.0 + r.k.adapt_margin) * h else null;
+        if (bar) |b| if (best != home and best_rate < b) {
+            best = home;
+            best_rate = home_rate.?;
+            adaptMark(.home_held);
+        };
+        // fn-adapt3: home's cost refreshed: the pick left home and home's verify part has gone adapt_home_every picks
+        // unobserved. The ledger moves a depth only when it runs and the probe goes one deeper only, so without this
+        // a home cost that came out high (a slow round, a recording) is never measured again and every depth beats it
+        if (r.k.adapt_home_every > 0 and best != home and r.adapt_home_age >= r.k.adapt_home_every) {
+            r.adapt_home_age = 0;
+            st.full = false;
+            st.last = home;
+            adaptMark(.home_probe);
+            adaptMark(.pick);
+            return home;
+        }
+        // the full-accept step's base is the depth that round actually tried (st.drafted): a copy override, a root
+        // copy, a shared round's budget or the draft room can draft fewer than the rule's last pick
+        var stepped = false;
+        if (st.full and st.drafted >= best and st.drafted < most) {
+            const next = st.drafted + 1;
+            var pays = true;
+            if (r.k.adapt_priced_step) if (bar) |b| {
+                const nr = try r.adaptRate(q, next, who);
+                pays = nr != null and nr.? >= b;
+            };
+            if (pays) {
+                best = next;
+                stepped = true;
+                adaptMark(.full_deeper);
+            } else adaptMark(.full_unpaid);
+        }
+        // a step takes the place of the probe (as in fn-depth); an unpaid step leaves the round to it
+        if (!stepped and best < most and st.rounds % r.k.depth_probe_every == 0) best += 1;
+        st.full = false;
+        st.last = best;
+        adaptMark(.pick);
+        if (best > 3) adaptMark(.deep);
+        return best;
     }
 
     /// Round times by depth: the stream's own under `plain_guard`, else greedy rounds' for a greedy stream.
@@ -148,9 +418,12 @@ pub const Rule = struct {
 
     /// The most expected tokens a ms, probing one depth farther every `depth_probe_every` rounds.
     pub fn depth(r: *Rule, who: Who) !i64 {
-        const most = @min(@as(i64, r.most_drafts), @max(1, who.draft_room - 1));
+        const most = @min(@as(i64, r.mostFor(who, false)), @max(1, who.draft_room - 1));
         if (most <= 0) return 0;
+        if (r.adapt and !who.sampled and (r.pin_most or (r.confidence_floor != null and !r.k.floor_rates) or r.plain_guard or r.family_costs.empty())) adaptMark(.fallback);
+        if (r.pin_most and !who.sampled) return most;
         if (r.confidence_floor != null and !who.sampled and !r.k.floor_rates) return most;
+        if (r.adapt and !who.sampled and !r.plain_guard and !r.family_costs.empty()) return r.adaptDepth(who, most);
         const p = try r.rates(who);
         if (r.family_costs.empty()) {
             const want: i64 = if (p[0] < 0.8) 1 else if (p[0] < 0.9) 2 else 3;
@@ -205,7 +478,7 @@ pub const Rule = struct {
 
     /// The last grant plus its slack (the deepest chain before any); after a grant of none, a probe of draft_slack.
     fn grantDepth(r: *Rule, who: Who) !i64 {
-        const most = @min(@as(i64, r.most_drafts), @max(1, who.draft_room - 1));
+        const most = @min(@as(i64, r.mostFor(who, false)), @max(1, who.draft_room - 1));
         const granted = who.granted orelse return most;
         _ = try r.rates(who);
         const st = &who.state.*.?;
@@ -220,11 +493,15 @@ pub const Rule = struct {
         const d: i64 = if (who.finished) 0 else if (budget) |b| b else if (r.granted_depth)
             try r.grantDepth(who.*)
         else if (r.node_probabilities and !((who.sampled or r.k.floor_rates) and r.confidence_floor != null))
-            @min(@as(i64, r.most_drafts), @max(1, who.draft_room - 1))
+            @min(@as(i64, r.mostFor(who.*, false)), @max(1, who.draft_room - 1))
         else
             try r.depth(who.*);
+        if (r.adapt and !who.sampled and !who.finished and budget == null and (r.granted_depth or r.node_probabilities)) adaptMark(.fallback);
         if (who.forced) return 0;
-        if (d != 0 and probe.copy(probe.ptr, who)) return @intFromBool(!r.k.copy_first);
+        if (d != 0 and probe.copy(probe.ptr, who)) {
+            if (r.adapt and !who.sampled and budget == null) adaptMark(.copy_override);
+            return @intFromBool(!r.k.copy_first);
+        }
         return d;
     }
 
@@ -337,7 +614,7 @@ pub const Rule = struct {
         var made: usize = 0;
         defer for (probs[0..made]) |p| r.gpa.free(p);
         for (whos, most, probs[0..whos.len]) |w, *m, *p| {
-            m.* = @min(@as(i64, r.most_drafts), @max(1, w.draft_room - 1));
+            m.* = @min(@as(i64, r.mostFor(w, true)), @max(1, w.draft_room - 1));
             p.* = try alloc.chainProbabilities(r.gpa, try r.rates(w), @intCast(m.*));
             made += 1;
         }

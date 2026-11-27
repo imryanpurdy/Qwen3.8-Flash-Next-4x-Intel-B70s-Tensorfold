@@ -425,5 +425,18 @@ KERNEL_WG(128) void gdn_out(global const ushort *Q, global const ushort *K, glob
 #define GSX_NS 1
 #define GSX_LA 1
 #include "gdn_state_x.cl"
+// f: gdn_state's loads (no ring: no spill) under p's prefetch of every line of the next chunk's W, K and U0
+#define GSX_NAME gdn_state_f
+#define GSX_NS 16
+#define GSX_LA 2
+#include "gdn_state_x.cl"
+#define GSX_NAME gdn_state_s4f
+#define GSX_NS 4
+#define GSX_LA 2
+#include "gdn_state_x.cl"
+#define GSX_NAME gdn_state_s1f
+#define GSX_NS 1
+#define GSX_LA 2
+#include "gdn_state_x.cl"
 #include "gdn_out_x.cl"
 #include "gdn_prep_x.cl"

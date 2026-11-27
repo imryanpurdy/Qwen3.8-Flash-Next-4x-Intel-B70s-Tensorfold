@@ -64,6 +64,9 @@ test {
     std.testing.refAllDecls(@This());
     _ = @import("engine_test.zig");
     _ = @import("plain_streams_test.zig");
+    _ = @import("depth_caps_test.zig");
+    _ = @import("depth_adapt_test.zig");
+    _ = @import("depth_adapt_replay_test.zig");
     _ = @import("late_draft_test.zig");
     _ = @import("long_loop.zig");
     _ = @import("long_loop_test.zig");
@@ -78,6 +81,7 @@ test {
     _ = @import("drafted_chances_test.zig");
     _ = @import("drafted_copy_test.zig");
     _ = @import("root_copy_test.zig");
+    _ = @import("copy_wide_test.zig");
     _ = @import("drafted_grammar_test.zig");
     _ = @import("windows_grammar_test.zig");
     _ = @import("grammar_time_test.zig");
@@ -101,5 +105,6 @@ pub const learned_dirs = @import("learned_dirs.zig");
 
 test {
     _ = @import("context_copy_price_test.zig");
+    _ = @import("copy_chains_test.zig");
     _ = @import("sampling_row.zig");
 }

@@ -5,7 +5,8 @@
 //   GSX_LA: 1: W / K tiles loaded three (kk, tt) steps ahead of their DPAS (a ring of 4), U0 / WE one kk ahead, the
 //           next chunk's W (both planes), K (all four 64-byte lines of a row) and U0 prefetched; 0: gdn_state's loads.
 //           The same tiles, the same DPAS chains in the same order per accumulator, the same fp32 scalar ops in the
-//           same order (FP_CONTRACT OFF): gdn_state's bits.
+//           same order (FP_CONTRACT OFF): gdn_state's bits. 2 (fn-pmisc): 1's prefetches of the next chunk, 0's
+//           loads (1's ring spills 8,960 bytes; prefetches move no data into registers).
 // GSX_NAME, GSX_NS, GSX_LA are defined by the includer and undefined here.
 KERNEL_WG(16 * GSX_NS) void GSX_NAME(global const ushort *K, global const ushort *WB, global const float *U0,
                                      global const float *LA, global const float *S0, global float *SF,
@@ -44,7 +45,7 @@ KERNEL_WG(16 * GSX_NS) void GSX_NAME(global const ushort *K, global const ushort
 #endif
       }
     }
-#if !GSX_LA
+#if GSX_LA != 1
     int es[8];
     for (int r = 0; r < 8; r++) {
       float m;
@@ -157,7 +158,7 @@ KERNEL_WG(16 * GSX_NS) void GSX_NAME(global const ushort *K, global const ushort
     }
     // S ← e^la_C·S + Σ_t a[v][t] K[t][k].
     const float dc = exp(lc);
-#if !GSX_LA
+#if GSX_LA != 1
     for (int tj = 0; tj < D / 16; tj++) {
       s[tj] *= dc;
       for (int tt = 0; tt < CK / 16; tt++) {

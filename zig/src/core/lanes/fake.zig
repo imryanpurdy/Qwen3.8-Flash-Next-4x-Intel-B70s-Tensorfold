@@ -86,6 +86,7 @@ pub const Fake = struct {
     joins: usize = 0, // prompts whose last token joined a round (`joinBackend`)
     drafts_calls: usize = 0, // `draft` calls, and the most requests one took
     drafts_most: usize = 0,
+    last_depth: u32 = 0, // the deepest request of the last `draft` call, for test clocks
     fail_runs: usize = 0, // the next this many `pieces` calls fail with error.Unbound (`runBackend`)
     runs: usize = 0, // `pieces` calls that ran
     image_words: bool = false, // an image row feeds a word of its image's identity, as a tower's row would
@@ -490,6 +491,8 @@ pub const Fake = struct {
         const x = self(ptr);
         x.drafts_calls += 1;
         x.drafts_most = @max(x.drafts_most, requests.len);
+        x.last_depth = 0;
+        for (requests) |r| x.last_depth = @max(x.last_depth, r.depth);
         for (requests) |r| {
             const l = x.lane(r.stream);
             // the head reads the last verify's kept rows (a shared round drafts before its rollback)
