@@ -33,12 +33,16 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         // qwen4_exp: the HC kernels, and the 27B attention glue/decode recompiled at 2560/24q/2kv/6qpg
         .{ "hc_q4", "zig/kernels/xpu/qwen4exp/hc.cl", " -I zig/kernels/xpu/qwen4exp -DQ27_D=2560 -DQ27_D512=5 -DQ27_AQ=24 -DQ27_AKV=2 -DQ27_GQA=12 -DQ27_QPG=6 -DQ27_QPARTS=2" },
         // the same at 128 registers a thread: the decode HC kernels only (Q4_HC_G128), the fused readout with fewer
-        // loads in flight so that none spills (Q4_UPMIXF_PF / Q4_PMX_APF: the same values)
-        .{ "rows_hc_q4", "zig/kernels/xpu/qwen4exp/hc.cl", " -I zig/kernels/xpu/qwen4exp -DQ27_D=2560 -DQ27_D512=5 -DQ27_AQ=24 -DQ27_AKV=2 -DQ27_GQA=12 -DQ27_QPG=6 -DQ27_QPARTS=2 -DQ4_UPMIXF_PF=2 -DQ4_PMX_APF=0" },
+        // loads in flight so that none spills (Q4_UPMIXF_PF / Q4_PMX_APF: the same values); fn-hcgemv's kernels with
+        // fewer blocks in flight for the same reason (Q4_HCG_PF1 / PF2 / UPF / UPF2 / UJF / UJF2: the same values)
+        .{ "rows_hc_q4", "zig/kernels/xpu/qwen4exp/hc.cl", " -I zig/kernels/xpu/qwen4exp -DQ27_D=2560 -DQ27_D512=5 -DQ27_AQ=24 -DQ27_AKV=2 -DQ27_GQA=12 -DQ27_QPG=6 -DQ27_QPARTS=2 -DQ4_UPMIXF_PF=2 -DQ4_PMX_APF=0 -DQ4_HCG_PF1=2 -DQ4_HCG_PF2=1 -DQ4_HCG_UPF=3 -DQ4_HCG_UPF2=2 -DQ4_HCG_UJF=3 -DQ4_HCG_UJF2=1" },
         .{ "ple_q4", "zig/kernels/xpu/qwen4exp/ple.cl", " -I zig/kernels/xpu/qwen4exp -DQ27_D=2560 -DQ27_D512=5 -DQ27_AQ=24 -DQ27_AKV=2 -DQ27_GQA=12 -DQ27_QPG=6 -DQ27_QPARTS=2" },
         .{ "glue_q4", "zig/kernels/xpu/qwen27/glue.cl", " -DQ27_GATE_SIGMOID -DQ27_D=2560 -DQ27_D512=5 -DQ27_AQ=24 -DQ27_AKV=2 -DQ27_GQA=12 -DQ27_QPG=6 -DQ27_QPARTS=2" },
         .{ "vision_q4", "zig/kernels/xpu/qwen4exp/vision.cl", "" },
         .{ "qsa_q4", "zig/kernels/xpu/qwen4exp/qsa.cl", " -I zig/kernels/xpu/qwen4exp -DQ27_D=2560 -DQ27_D512=5 -DQ27_AQ=24 -DQ27_AKV=2 -DQ27_GQA=12 -DQ27_QPG=6 -DQ27_QPARTS=2" },
+        // the same at 128 registers a thread (fn-qsasel): qsa_select3's 1,024-thread work-group (Q4_QSA_SEL=2) needs it
+        // (256 registers: at most 512 threads a work-group); only qsa_select3 is taken from this image
+        .{ "rows_qsa_q4", "zig/kernels/xpu/qwen4exp/qsa.cl", " -I zig/kernels/xpu/qwen4exp -DQ27_D=2560 -DQ27_D512=5 -DQ27_AQ=24 -DQ27_AKV=2 -DQ27_GQA=12 -DQ27_QPG=6 -DQ27_QPARTS=2 -DQSA_SEL1024" },
         .{ "decode_q4", "zig/kernels/xpu/qwen27/decode.cl", " -DQ27_QSA -DQ27_SPLIT=256 -DQ27_D=2560 -DQ27_D512=5 -DQ27_AQ=24 -DQ27_AKV=2 -DQ27_GQA=12 -DQ27_QPG=6 -DQ27_QPARTS=2" },
         // qwen4_exp at TP4: a card's slice is 6 query heads over 1 K/V head and 4 GDN key / 12 value heads
         .{ "glue_q4tp4", "zig/kernels/xpu/qwen27/glue.cl", " -DQ4_ROPE_MT -DQ27_GATE_SIGMOID -DQ27_TP=4 -DQ27_D=2560 -DQ27_D512=5 -DQ27_AQ=6 -DQ27_AKV=1 -DQ27_GQA=6 -DQ27_QPG=6 -DQ27_QPARTS=1" },
@@ -133,6 +137,7 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         \\pub const glue27 align(8) = @embedFile("glue.bin").*;
         \\pub const ple align(8) = @embedFile("ple_q4.bin").*;
         \\pub const qsa align(8) = @embedFile("qsa_q4.bin").*;
+        \\pub const qsa128 align(8) = @embedFile("rows_qsa_q4.bin").*; // qsa.cl at 128 registers: qsa_select3 (Q4_QSA_SEL=2)
         \\pub const vision align(8) = @embedFile("vision_q4.bin").*;
         \\pub const glue_tp4 align(8) = @embedFile("glue_q4tp4.bin").*;
         \\pub const decode_tp4 align(8) = @embedFile("decode_q4tp4.bin").*;
@@ -646,6 +651,14 @@ fn q4Imports(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         .{ .name = "fn_expert_gxbtua", .defs = " -DPASSROWS=32 -DGX -DGXPF -DGXB -DGXTIER -DGXU -DGXP0 -DGXAP" },
         .{ .name = "fn_expert_gxbtw", .defs = " -DPASSROWS=32 -DGX -DGXB -DGXTIER -DGXU -DGXP0 -DGXAP -DGXW" },
         .{ .name = "fn_expert_gxbtw0", .defs = " -DPASSROWS=32 -DGX -DGXB -DGXTIER -DGXU -DGXP0 -DGXW" },
+        // fn_expert_gx2 variants on w0 (Q4_GX2V; the same bits): A tiles one k32 group ahead (GXA1), two column blocks a
+        // sub-group (GX2N), both, and w0 / w0 + GXA1 in 128-register mode (twice the resident threads; gx2 only is taken
+        // from those, their gxgu is never loaded)
+        .{ .name = "fn_expert_gxbtw0a", .defs = " -DPASSROWS=32 -DGX -DGXB -DGXTIER -DGXU -DGXP0 -DGXW -DGXA1" },
+        .{ .name = "fn_expert_gxbtw0n", .defs = " -DPASSROWS=32 -DGX -DGXB -DGXTIER -DGXU -DGXP0 -DGXW -DGX2N" },
+        .{ .name = "fn_expert_gxbtw0na", .defs = " -DPASSROWS=32 -DGX -DGXB -DGXTIER -DGXU -DGXP0 -DGXW -DGX2N -DGXA1" },
+        .{ .name = "fn_expert_gxbtw0g", .defs = " -DPASSROWS=32 -DGX -DGXB -DGXTIER -DGXU -DGXP0 -DGXW -DGRF128" },
+        .{ .name = "fn_expert_gxbtw0ag", .defs = " -DPASSROWS=32 -DGX -DGXB -DGXTIER -DGXU -DGXP0 -DGXW -DGXA1 -DGRF128" },
         // decode experts with 8 k32 tiles loaded ahead (Q4_KX_Q=8; same bits)
         .{ .name = "fn_expert8q8", .defs = " -DPASSROWS=8 -DKXQ=8" },
         // the decode experts in 128-register mode (twice the threads an EU; Q4_KX_Q=g128; same bits)
@@ -694,6 +707,11 @@ fn q4Imports(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         \\pub const expert_gxbtua align(8) = @embedFile("fn_expert_gxbtua.bin").*;
         \\pub const expert_gxbtw align(8) = @embedFile("fn_expert_gxbtw.bin").*;
         \\pub const expert_gxbtw0 align(8) = @embedFile("fn_expert_gxbtw0.bin").*;
+        \\pub const expert_gxbtw0a align(8) = @embedFile("fn_expert_gxbtw0a.bin").*;
+        \\pub const expert_gxbtw0n align(8) = @embedFile("fn_expert_gxbtw0n.bin").*;
+        \\pub const expert_gxbtw0na align(8) = @embedFile("fn_expert_gxbtw0na.bin").*;
+        \\pub const expert_gxbtw0g align(8) = @embedFile("fn_expert_gxbtw0g.bin").*;
+        \\pub const expert_gxbtw0ag align(8) = @embedFile("fn_expert_gxbtw0ag.bin").*;
         \\pub const expert8q8 align(8) = @embedFile("fn_expert8q8.bin").*;
         \\pub const expert8g128 align(8) = @embedFile("fn_expert8g128.bin").*;
         \\pub const expert_kxv align(8) = @embedFile("fn_expert_kxv.bin").*;

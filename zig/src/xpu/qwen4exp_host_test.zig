@@ -18,6 +18,7 @@ test {
     _ = @import("qwen4exp_family.zig");
     _ = @import("qwen4exp_copy.zig"); // fn-copyfix: the harness's copy lookup and chat form
     _ = @import("qwen4exp_absorb.zig");
+    _ = @import("qwen4exp_pcut.zig"); // fn-pcut: Q4_PF_ROWS / Q4_RS_SUB layouts
 }
 
 const t = std.testing;

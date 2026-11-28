@@ -8,6 +8,7 @@
 //   export LD_LIBRARY_PATH=/opt/intel/oneapi/tbb/latest/lib:/opt/intel/oneapi/compiler/latest/lib
 //   OCL_ICD_VENDORS=/tmp/cpuicd GX_CHECK_ROUTE=zig/kernels/xpu/fn_route.cl ./gx_check zig/kernels/xpu/fn_expert.cl
 //     "-DGXPF -DGXB -DGXTIER -DGXU -DGXP0 -DGXAP" "-DGXB -DGXTIER -DGXU -DGXP0 -DGXAP -DGXW" "-DGXB -DGXTIER -DGXU -DGXP0 -DGXW"
+// GX2N variants (two blocks a sub-group) get launchGx2's grid; GX_CHECK_ND=144 runs gx2 at 9 blocks (an odd last one).
 // Shapes are cut down (gxgu n 64 k 2560, gx2 n 128 k 640: the same slice counts, fewer column blocks); items of 1 to 70
 // rows cover tiers 1-4, split passes (y groups) and the verbatim-row (ABS) blocks. The stand-ins' loops stay rolled
 // (unrolled at every DPAS site the CPU compiler took > 8 GB): run it under a memory cap, e.g. ulimit -v 4000000.
@@ -56,7 +57,9 @@ static const char *pre =
   "}\n"
   "#define intel_sub_group_f16_f16_matrix_mad_k16(a, b, c) shim_mad(a, b, c)\n";
 
-enum { NE = 16, NIT = 13, KG = 2560, NG = 64, KD = 640, ND = 128, NY = 8 };
+enum { NE = 16, NIT = 13, KG = 2560, NG = 64, KD = 640, NY = 8 };
+// gx2's n: 128 (8 blocks); GX_CHECK_ND=144 gives 9, an odd count (GX2N's lone last block)
+static int ND = 128;
 static const int cnts[NIT] = {20, 1, 5, 8, 9, 16, 24, 31, 32, 33, 40, 64, 70};
 
 typedef struct { uint8_t *w, *bases, *ab; uint16_t *ar; float *gsc; int n, k; } Mat;
@@ -128,6 +131,8 @@ static int fold_check(cl_device_id dev, cl_command_queue qu, const char *path) {
 
 int main(int argc, char **argv) {
   if (argc < 2) { fprintf(stderr, "usage: gx_check <fn_expert.cl> [variant defines...]\n"); return 2; }
+  if (getenv("GX_CHECK_ND")) ND = atoi(getenv("GX_CHECK_ND"));
+  if (ND <= 0 || ND % 16) { fprintf(stderr, "GX_CHECK_ND: a positive multiple of 16\n"); return 2; }
   cl_platform_id p; CK(clGetPlatformIDs(1, &p, NULL));
   cl_device_id dev; CK(clGetDeviceIDs(p, CL_DEVICE_TYPE_CPU, 1, &dev, NULL));
   cl_int e; ctx = clCreateContext(NULL, 1, &dev, NULL, NULL, &e); CK(e);
@@ -179,7 +184,9 @@ int main(int argc, char **argv) {
     memset(act[v], 0xa5, na * 2); memset(out[v], 0xa5, no * 4); // the sentinel: a store the default does not make shows
     cl_kernel kg = clCreateKernel(pr, "fn_expert_gxgu", &e); CK(e);
     int ai = 0;
-    const uint32_t wgu = (NG / 16 + 7) / 8, wgd = (ND / 16 + 7) / 8;
+    // GX2N images: two blocks a sub-group, so ceil(n / 16 / 16) work-groups an item (launchGx2)
+    const uint32_t bpw = strstr(vdef[v], "GX2N") ? 16 : 8;
+    const uint32_t wgu = (NG / 16 + 7) / 8, wgd = (ND / 16 + bpw - 1) / bpw;
     args(kg, &ai, xg); argu(kg, &ai, KG); args(kg, &ai, members); args(kg, &ai, items); args(kg, &ai, obd);
     args(kg, &ai, G.w); args(kg, &ai, G.bases); args(kg, &ai, G.ar); args(kg, &ai, G.ab); args(kg, &ai, G.gsc);
     args(kg, &ai, U.w); args(kg, &ai, U.bases); args(kg, &ai, U.ar); args(kg, &ai, U.ab); args(kg, &ai, U.gsc);

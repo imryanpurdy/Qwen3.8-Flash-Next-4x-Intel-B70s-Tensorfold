@@ -66,6 +66,14 @@ pub var qsa_x: u8 = 0; // 1: qsa_scores_x, 2: qsa_scores_x2
 pub var qsa_sel: u8 = 0;
 pub var qsa_win = false;
 pub var qsa_win_y: usize = 0;
+/// fn-qsasel (off by default): the decode / verify / head launches' indexer, the launches of at most QSA_DEC_ROWS rows
+/// (wider batches and prompt chunks keep today's kernels and grids, launch for launch):
+///   Q4_QSA_SEL=2 | 3: their selection as qsa_select3 (1,024 threads) / qsa_select3h (512): qsa_select2's steps on a
+///     wider work-group with 4 scores a thread an iteration, the same ids by construction (qsa.cl);
+///   Q4_QSA_WIN_YD=n: their scores' (qsa_scores_tw / qsa_scores_w) grid y size (Q4_QSA_WIN_Y's, for those launches
+///     only): each (row, block) score is still written once, by one sub-group, with the same arithmetic.
+pub var qsa_win_yd: usize = 0;
+pub const QSA_DEC_ROWS: usize = 16;
 /// Q4_QSA_ROWS=n (fn-pmisc; unset: T): a prompt chunk's XMX scores and select2 n rows a pass instead of T (a multiple of
 /// 16 up to TMAX; the score plane grows to n rows: 1,024 x ctx/4 x 4 B, 71 MB at 69,632). Each row's scores and picks
 /// are computed by the same work on the same inputs at any pass size (the scores' 2D reads clip at the pass's rows,
@@ -3513,10 +3521,29 @@ pub const Qsa = struct {
     k_select: ze.H = null, // qsa_select, or qsa_select2 (qsa_sel)
     k_scores_tw: ze.H = null, // qsa_scores_tw / qsa_scores_w (qsa_win): decode and verify rows' scores
     k_scores_w: ze.H = null,
+    k_select3: ze.H = null, // qsa_select3 / qsa_select3h (qsa_sel 2 / 3): launches of at most QSA_DEC_ROWS rows
 
     /// qsa_scores_tw / qsa_scores_w's grid y: their sub-groups stride over any context
     pub fn winY(q: *const Qsa) usize {
         return if (qsa_win_y != 0) qsa_win_y else @min(32, (q.maxblocks + 255) / 256);
+    }
+    /// The grid y of a scores launch of `n` rows: Q4_QSA_WIN_YD's for at most QSA_DEC_ROWS rows, else winY()
+    pub fn winYn(q: *const Qsa, n: usize) usize {
+        if (qsa_win_yd != 0 and n <= QSA_DEC_ROWS) {
+            dv.ran("qsa_win_yd");
+            return qsa_win_yd;
+        }
+        return q.winY();
+    }
+    /// The selection kernel of a launch of `n` rows: qsa_select3 / 3h for at most QSA_DEC_ROWS rows (Q4_QSA_SEL=2 / 3),
+    /// else k_select; its PATH-RAN marker
+    pub fn selK(q: *const Qsa, n: usize) ze.H {
+        if (q.k_select3 != null and n <= QSA_DEC_ROWS) {
+            if (qsa_sel == 3) dv.ran("qsa_select3h") else dv.ran("qsa_select3");
+            return q.k_select3;
+        }
+        if (qsa_sel >= 1) dv.ran("qsa_select2");
+        return q.k_select;
     }
     pub fn ranSel() void {
         if (qsa_sel == 1) dv.ran("qsa_select2");
@@ -3543,7 +3570,10 @@ pub const Qsa = struct {
         q.k_pool = try d.kernel(m, "qsa_pool", 128);
         q.k_scores = try d.kernel(m, "qsa_scores", 256);
         if (qsa_x != 0) q.k_scores_x = try d.kernel(m, if (qsa_x == 2) "qsa_scores_x2" else "qsa_scores_x", 64);
-        q.k_select = try d.kernel(m, if (qsa_sel == 1) "qsa_select2" else "qsa_select", 256);
+        q.k_select = try d.kernel(m, if (qsa_sel >= 1) "qsa_select2" else "qsa_select", 256);
+        // qsa_select3's 1,024 threads: from qsa.cl's 128-register image (img.qsa128); qsa_select3h from the 256-register one
+        if (qsa_sel == 2) q.k_select3 = try d.kernel(try d.module(img.qsa128[0..]), "qsa_select3", 1024);
+        if (qsa_sel == 3) q.k_select3 = try d.kernel(m, "qsa_select3h", 512);
         if (qsa_win) {
             q.k_scores_tw = try d.kernel(m, "qsa_scores_tw", 128);
             q.k_scores_w = try d.kernel(m, "qsa_scores_w", 128);
@@ -3606,14 +3636,13 @@ pub const Qsa = struct {
                 });
             } else if (q.k_scores_w != null) {
                 dv.ran("qsa_scores_w");
-                try d.launch(q.k_scores_w, .{ .x = @intCast(n), .y = @intCast(q.winY()) }, .{
+                try d.launch(q.k_scores_w, .{ .x = @intCast(n), .y = @intCast(q.winYn(n)) }, .{
                     dv.off(q.iq, r0 * 4 * 128 * 2), pooled, q.sc, @as(i32, @intCast(q.maxblocks)), p, po, @as(i32, @intCast(n)),
                 });
             } else try d.launch(q.k_scores, .{ .x = @intCast(n), .y = @intCast(ys) }, .{
                 dv.off(q.iq, r0 * 4 * 128 * 2), pooled, q.sc, @as(i32, @intCast(q.maxblocks)), p, po,
             });
-            ranSel();
-            try d.launch(q.k_select, .{ .x = @intCast(n) }, .{
+            try d.launch(q.selK(n), .{ .x = @intCast(n) }, .{
                 q.sc, dv.off(q.ids, r0 * QSA_IDW * 4), dv.off(q.nkr, r0 * 4), dv.off(q.spr, r0 * 4), @as(i32, @intCast(q.maxblocks)), p, po,
             });
         }

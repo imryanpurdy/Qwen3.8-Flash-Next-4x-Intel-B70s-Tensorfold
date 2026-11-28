@@ -2399,6 +2399,303 @@ kernel void hc_upmix_x4f(global const ushort *ACT, global const ushort *W, globa
     }
 }
 
+// ---- fn-hcgemv (Nov 26): the decode HC readout's two GEMVs at 1..16 rows (Q4_HCG_PM / Q4_HCG_UP / Q4_HCG_ACT,
+// dv.hcReadoutHcg), with more of a sub-group's loads in flight, the pre-mix over more of the card, and the up-mix in
+// one wave. Every value is the default kernels' (gemm_w16_x{MT}k32 over the stacked 324-row plane, hc_act324,
+// hc_upmix_x4 / hc_upmix_x4f): the same products, the same DPAS chains, the same sums in the same order.
+//  - hcg_slice{MT}: K slice q of gemm_w16_x{MT}k32 (its 10 blocks, k ascending, a block's two DPAS into the slice's
+//    accumulator in place). gemm_w16_x{MT}k32 issues a block's weights and activation tiles at the block (nothing in
+//    flight ahead); this keeps Q4_HCG_PF{MT} blocks of both in flight (a ring: block j + PF issues as block j's math
+//    starts). PSS set (Q4_HC_NORMF): X is the streams, each value normalized where it is read as hc_pmx_slice does.
+//  - hc_pmk{KQ}x{MT}: the 32 slices over KQ work-groups a 16-column block (grid 21 x KQ: 21 / 42 / 84 work-groups
+//    for 32 Xe cores; gemm_w16_x{MT}k32 is KQ 1). KQ 1 sums the 32 slice totals in SLM from slice 0 in order, as
+//    gemm_w16_x{MT}k32. KQ 2 / 4: each work-group stores its slices' totals to PART[slice][row][324] (hc_premix_s's
+//    planes), a device-scope release, then one atomic ticket a column block; the work-group that draws the last
+//    ticket resets it (so a replayed graph finds it zero), acquires, and sums the 32 from PART from slice 0 in order:
+//    the SLM sum's additions on the same values (an f32 stored and loaded is exact). One launch, no hc_act324s.
+//    ACT set: hc_act324's activation and inject gates in the epilogue (hc_premix_x's hc_act_col: elementwise in the
+//    column's sum); else Y alone (then hc_act324 as today).
+//  - hc_upmix_x4p{MT}: hc_upmix_x4f's arguments and values (hc_upmix_x4's DPAS chain a (stream, K half) over its 5
+//    blocks, the halves met in SLM in order, the same epilogue), Q4_HCG_UPF blocks' weights and activation tiles in
+//    flight (hc_upmix_x4f: the weights only), the epilogue's inputs issued before the math.
+//  - hc_upmix_x4j{MT}: the same with one sub-group a stream taking both K halves one after another (two accumulators,
+//    10 blocks, Q4_HCG_UJF in flight; 4 sub-groups a work-group): 640 threads, one wave at 256 registers
+//    (hc_upmix_x4's 1,280 ran in 1.25 waves). Always from this image (the 128-register image has the wave already).
+// The 128-register image (rows_hc_q4) builds these with fewer blocks in flight so that the ones it serves do not spill
+// (build xpu.zig: Q4_HCG_PF1 / PF2 / UPF / UPF2 / UJF / UJF2; the values do not depend on the depths).
+//  - XS set (both up-mixes): hc_act324's 32-group sums of the activation (hc_upmix_x4f's loop, the same values), one
+//    (row, group) a sub-group across the grid, issued before the math (hc_upmix_x4f: all in work-group 0, after it).
+#ifndef Q4_HCG_PF1
+#define Q4_HCG_PF1 5 // pre-mix blocks in flight a sub-group at <= 8 rows (of a slice's 10)
+#endif
+#ifndef Q4_HCG_PF2
+#define Q4_HCG_PF2 2 // at 9..16 rows (twice the activation tiles a block: 4 spills at 256 registers)
+#endif
+#ifndef Q4_HCG_UPF
+#define Q4_HCG_UPF 5 // hc_upmix_x4p: of a K half's 5, at <= 8 rows
+#endif
+#ifndef Q4_HCG_UPF2
+#define Q4_HCG_UPF2 5 // at 9..16 rows
+#endif
+#ifndef Q4_HCG_UJF
+#define Q4_HCG_UJF 6 // hc_upmix_x4j: of the 10, at <= 8 rows
+#endif
+#ifndef Q4_HCG_UJF2
+#define Q4_HCG_UJF2 3 // at 9..16 rows (6 spills at 256 registers)
+#endif
+#define HCG_PER (Q4_HC_WIDE / 32 / Q4_HC_PMX_KS) // 10 blocks a slice
+// one 8-row tile (rows 8 t .. 8 t + 7, past M zero) of the 16-k column block at k of X by a 2D block read: the values
+// gemm_w16_x{MT}k32's X2D_ROWS reads (the dispatch requires X2D_OK, so no per-row path and no selects)
+#define HCG_XR(X, ld, k, t, v) intel_sub_group_2d_block_read_16b_8r16x1c((global void *)(X), (ld) * 2, M, (ld) * 2, (int2)((k), 8 * (t)), (private ushort *)&(v))
+// block jb of the slice into ring slot p: weights, the activation tiles, the norm scales (fold)
+#define HCG_LOAD(MT, p, jb)                                                                         \
+  {                                                                                                 \
+    const int kk = (b0 + (jb)) * 32;                                                                \
+    wv[p] = vload16(0, (global const uint *)(wr + kk));                                             \
+    _Pragma("unroll") for (int t = 0; t < MT; ++t) { HCG_XR(X, K, kk, t, xa[p][t]); HCG_XR(X, K, kk + 16, t, xb[p][t]); } \
+    if (fold) {                                                                                     \
+      sa[p] = SCALE[kk + lane];                                                                     \
+      sb[p] = SCALE[kk + 16 + lane];                                                                \
+    }                                                                                               \
+  }
+#define HCG_SLICE(MT, PF)                                                                           \
+  static inline void hcg_slice##MT(global const ushort *X, global const ushort *W, int M, int q, int n,              \
+                                   global const float *PSS, global const float *SCALE, float eps, float8 *acc) {      \
+    const int K = Q4_HC_WIDE, lane = get_sub_group_local_id();                                     \
+    const int b0 = q * HCG_PER;                                                                     \
+    const bool fold = PSS != 0;                                                                     \
+    global const ushort *wr = W + (long)n * K;                                                      \
+    uint16 wv[PF];                                                                                  \
+    ushort8 xa[PF][MT], xb[PF][MT];                                                                 \
+    float sa[PF], sb[PF];                                                                           \
+    _Pragma("unroll") for (int j = 0; j < PF; ++j) HCG_LOAD(MT, j, j)                               \
+    /* lane m: row m's rinv for the slice's stream (a slice's 320 k lie in one stream: hc_pmx_slice's value) */ \
+    const float xr = fold ? hc_rinv_row(PSS, lane, (b0 * 32) / Q4_HC_D, min(M, 8 * MT), eps) : 0.0f; \
+    _Pragma("unroll") for (int j = 0; j < HCG_PER; ++j) {                                           \
+      const int p = j % PF;                                                                         \
+      const uint16 w = wv[p];                                                                       \
+      ushort8 u0[MT], u1[MT];                                                                       \
+      _Pragma("unroll") for (int t = 0; t < MT; ++t) { u0[t] = xa[p][t]; u1[t] = xb[p][t]; }        \
+      const float sc0 = fold ? sa[p] : 0.0f, sc1 = fold ? sb[p] : 0.0f;                             \
+      if (j + PF < HCG_PER) HCG_LOAD(MT, p, j + PF)                                                 \
+      const int8 blo = as_int8(w.lo), bhi = as_int8(w.hi);                                          \
+      _Pragma("unroll") for (int t = 0; t < MT; ++t) {                                              \
+        short8 a0 = as_short8(u0[t]), a1 = as_short8(u1[t]);                                        \
+        if (fold)                                                                                   \
+          _Pragma("unroll") for (int r = 0; r < 8; ++r) {                                           \
+            const int m = t * 8 + r;                                                                \
+            const float rv = sub_group_broadcast(xr, m);                                            \
+            const ushort x0 = f2bf(bf2f(u0[t][r]) * rv * sc0), x1 = f2bf(bf2f(u1[t][r]) * rv * sc1); \
+            a0[r] = m < M ? as_short(x0) : (short)0;                                                \
+            a1[r] = m < M ? as_short(x1) : (short)0;                                                \
+          }                                                                                         \
+        acc[t] = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, blo, acc[t]);                         \
+        acc[t] = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, bhi, acc[t]);                         \
+      }                                                                                             \
+    }                                                                                               \
+  }
+HCG_SLICE(1, Q4_HCG_PF1)
+HCG_SLICE(2, Q4_HCG_PF2)
+
+#define HCG_PMK(KQ, MT)                                                                             \
+  __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(16 * (Q4_HC_PMX_KS / KQ), 1, 1))) \
+  kernel void hc_pmk##KQ##x##MT(global const ushort *X, global const ushort *W, global float *Y, global ushort *ACT,  \
+                                global ushort *INJ, int HAS_INJ, int M, global const float *PSS,                    \
+                                global const float *SCALE, float eps, global float *PART, global int *TICK) {      \
+    enum { NSG = Q4_HC_PMX_KS / KQ };                                                               \
+    local float part[KQ == 1 ? Q4_HC_PMX_KS : 1][8 * MT][16];                                       \
+    local int last;                                                                                 \
+    const int lane = get_sub_group_local_id(), sg = get_sub_group_id(), cb = get_group_id(0);      \
+    const int q = get_group_id(1) * NSG + sg;                                                       \
+    const int n0 = cb * 16, n = min(n0 + lane, Q4_HC_NDN - 1);                                      \
+    float8 acc[MT];                                                                                 \
+    _Pragma("unroll") for (int t = 0; t < MT; ++t) acc[t] = (float8)(0.0f);                         \
+    hcg_slice##MT(X, W, M, q, n, PSS, SCALE, eps, acc);                                             \
+    if (KQ == 1) {                                                                                  \
+      _Pragma("unroll") for (int t = 0; t < MT; ++t)                                                \
+        _Pragma("unroll") for (int r = 0; r < 8; ++r) part[sg][t * 8 + r][lane] = acc[t][r];         \
+      barrier(CLK_LOCAL_MEM_FENCE);                                                                 \
+    } else {                                                                                        \
+      if (n0 + lane < Q4_HC_NDN)                                                                    \
+        _Pragma("unroll") for (int t = 0; t < MT; ++t)                                              \
+          _Pragma("unroll") for (int r = 0; r < 8; ++r) {                                           \
+            const int m = t * 8 + r;                                                                \
+            if (m < M) PART[((long)q * Q4_HC_PMX_ROWS + m) * Q4_HC_NDN + n0 + lane] = acc[t][r];    \
+          }                                                                                         \
+      /* the stores visible device-wide before the ticket; the last work-group of the column block sums */ \
+      atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_device);      \
+      work_group_barrier(CLK_LOCAL_MEM_FENCE);                                                      \
+      if (get_local_id(0) == 0) {                                                                   \
+        volatile global atomic_int *tk = (volatile global atomic_int *)(TICK + cb);                 \
+        const int got = atomic_fetch_add_explicit(tk, 1, memory_order_acq_rel, memory_scope_device); \
+        last = got == KQ - 1;                                                                       \
+        if (got == KQ - 1) atomic_store_explicit(tk, 0, memory_order_relaxed, memory_scope_device);  \
+      }                                                                                             \
+      work_group_barrier(CLK_LOCAL_MEM_FENCE);                                                      \
+      if (!last) return;                                                                            \
+      atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_device);      \
+    }                                                                                               \
+    const int nc = min(n0 + lane, Q4_HC_NDN - 1);                                                   \
+    for (int m = sg; m < M && m < 8 * MT; m += NSG) {                                               \
+      float s = 0.0f;                                                                               \
+      if (KQ == 1) {                                                                                \
+        _Pragma("unroll") for (int qq = 0; qq < Q4_HC_PMX_KS; ++qq) s += part[qq][m][lane];         \
+      } else {                                                                                      \
+        float pv[Q4_HC_PMX_KS];                                                                     \
+        _Pragma("unroll") for (int qq = 0; qq < Q4_HC_PMX_KS; ++qq)                                 \
+          pv[qq] = PART[((long)qq * Q4_HC_PMX_ROWS + m) * Q4_HC_NDN + nc];                          \
+        _Pragma("unroll") for (int qq = 0; qq < Q4_HC_PMX_KS; ++qq) s += pv[qq];                    \
+      }                                                                                             \
+      if (n0 + lane >= Q4_HC_NDN) continue;                                                         \
+      if (ACT) hc_act_col(Y, ACT, INJ, HAS_INJ, m, n0 + lane, s);                                   \
+      else Y[(long)m * Q4_HC_NDN + n0 + lane] = s;                                                  \
+    }                                                                                               \
+  }
+HCG_PMK(1, 1)
+HCG_PMK(1, 2)
+HCG_PMK(2, 1)
+HCG_PMK(2, 2)
+HCG_PMK(4, 1)
+HCG_PMK(4, 2)
+
+// the up-mixes' XS (set): hc_upmix_x4f's 32-group sum for (row, group) `it`, one a sub-group, it over the grid
+#define HCG_XS(NSG)                                                                                 \
+  if (XS != 0) {                                                                                    \
+    const int it = get_group_id(0) + get_num_groups(0) * sg;                                        \
+    if (it < M * Q4_HC_XS) {                                                                        \
+      const int r = it / Q4_HC_XS, i = it % Q4_HC_XS;                                               \
+      float sum = 0.0f;                                                                             \
+      for (int k = 0; k < 32; ++k) { const float a2 = bf2f(ACT[(long)r * Q4_HC_LOW + i * 32 + k]); sum += a2 * a2; } \
+      if (lane == 0) XS[(long)r * Q4_HC_XS + i] = sum;                                              \
+    }                                                                                               \
+  }
+// the epilogue's inputs for rows sg + e * NSG (e < NE): the normed values, or the streams and their rinv / scales
+#define HCG_EPI_PRE(NSG, NE)                                                                        \
+  ushort nvr[NE][Q4_HC_S];                                                                          \
+  float rvr[NE][Q4_HC_S], scl[Q4_HC_S];                                                             \
+  _Pragma("unroll") for (int s2 = 0; s2 < Q4_HC_S; ++s2) scl[s2] = fold ? SCALE[s2 * Q4_HC_D + d] : 0.0f; \
+  _Pragma("unroll") for (int e = 0; e < NE; ++e) {                                                  \
+    const int r = sg + e * (NSG);                                                                   \
+    _Pragma("unroll") for (int s2 = 0; s2 < Q4_HC_S; ++s2) {                                        \
+      nvr[e][s2] = 0;                                                                               \
+      rvr[e][s2] = 0.0f;                                                                            \
+    }                                                                                               \
+    if (r < M) {                                                                                    \
+      const float x = fold && lane < Q4_HC_S ? hc_rinv_row(PSS, r, lane, M, eps) : 0.0f;            \
+      _Pragma("unroll") for (int s2 = 0; s2 < Q4_HC_S; ++s2) {                                      \
+        const long at = ((long)r * Q4_HC_S + s2) * Q4_HC_D + d;                                     \
+        nvr[e][s2] = fold ? H[at] : NORMED[at];                                                     \
+        rvr[e][s2] = sub_group_broadcast(x, s2);                                                    \
+      }                                                                                             \
+    }                                                                                               \
+  }
+// hc_upmix_x4's epilogue for those rows (hc_upmix_x4f's, the fold's normed values rebuilt as hc_wb_norm stores them)
+#define HCG_EPI(NSG, NE)                                                                            \
+  _Pragma("unroll") for (int e = 0; e < NE; ++e) {                                                  \
+    const int r = sg + e * (NSG);                                                                   \
+    if (r >= M) break;                                                                              \
+    float total = 0.0f;                                                                             \
+    _Pragma("unroll") for (int s2 = 0; s2 < Q4_HC_S; ++s2) {                                        \
+      float g = part[0][s2][r][lane];                                                               \
+      _Pragma("unroll") for (int qq = 1; qq < KSU; ++qq) g += part[qq][s2][r][lane];                \
+      const float gated = rbf(sigmoid_f(rbf(g)));                                                   \
+      const float nv = fold ? bf2f(f2bf(bf2f(nvr[e][s2]) * rvr[e][s2] * scl[s2])) : bf2f(nvr[e][s2]); \
+      total += rbf(gated * nv);                                                                     \
+    }                                                                                               \
+    const float mv = rbf(total / (float)Q4_HC_S);                                                   \
+    MIXED[(long)r * Q4_HC_D + d] = f2bf(mv);                                                        \
+    if (X16) X16[(long)r * Q4_HC_D + d] = convert_half(mv);                                         \
+  }
+// up-mix block (global block index bb of the 10) into ring slot p: weights and activation tiles
+#define HCG_ULOAD(MT, p, bb)                                                                        \
+  {                                                                                                 \
+    wv[p] = vload16(0, (global const uint *)(wr + (bb) * 32));                                      \
+    _Pragma("unroll") for (int t = 0; t < MT; ++t) { HCG_XR(ACT, Q4_HC_LOW, (bb) * 32, t, xa[p][t]); HCG_XR(ACT, Q4_HC_LOW, (bb) * 32 + 16, t, xb[p][t]); } \
+  }
+// the math of block bb from ring slot p into accumulators A (hc_upmix_x4's per-block DPAS pair a row tile; its
+// activation rows past M are the 2D read's zeros, the values its selects give)
+#define HCG_UMATH(MT, p, bb, A)                                                                     \
+  {                                                                                                 \
+    const uint16 w = wv[p];                                                                         \
+    ushort8 u0[MT], u1[MT];                                                                         \
+    _Pragma("unroll") for (int t = 0; t < MT; ++t) { u0[t] = xa[p][t]; u1[t] = xb[p][t]; }          \
+    NEXT                                                                                            \
+    const int8 wl = as_int8(w.lo), wh = as_int8(w.hi);                                              \
+    _Pragma("unroll") for (int t = 0; t < MT; ++t) {                                                \
+      A[t] = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(u0[t]), wl, A[t]);                  \
+      A[t] = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(u1[t]), wh, A[t]);                  \
+    }                                                                                               \
+  }
+#define HCG_UPX(MT)                                                                                 \
+  __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(16 * KSU * Q4_HC_S, 1, 1)))      \
+  kernel void hc_upmix_x4p##MT(global const ushort *ACT, global const ushort *W, global const ushort *NORMED,        \
+                               global ushort *MIXED, global half *X16, int M, global const ushort *H,               \
+                               global const float *PSS, global const float *SCALE, float eps, global float *XS) {   \
+    enum { PF = MT == 1 ? Q4_HCG_UPF : Q4_HCG_UPF2, MTV = MT };                                                       \
+    local float part[KSU][Q4_HC_S][16][16];                                                         \
+    const int lane = get_sub_group_local_id(), sg = get_sub_group_id(), kq = sg % KSU, s = sg / KSU; \
+    const int d = get_group_id(0) * 16 + lane;                                                      \
+    const int b0 = kq * Q4_UPMIX_NB;                                                                \
+    const bool fold = PSS != 0;                                                                     \
+    global const ushort *wr = W + (long)(s * Q4_HC_D + d) * Q4_HC_LOW;                              \
+    uint16 wv[PF];                                                                                  \
+    ushort8 xa[PF][MT], xb[PF][MT];                                                                 \
+    _Pragma("unroll") for (int j = 0; j < PF; ++j) HCG_ULOAD(MT, j, b0 + j)                         \
+    HCG_EPI_PRE(KSU * Q4_HC_S, MT)                                                                  \
+    HCG_XS(KSU * Q4_HC_S)                                                                           \
+    float8 acc[MT];                                                                                 \
+    _Pragma("unroll") for (int t = 0; t < MT; ++t) acc[t] = (float8)(0.0f);                         \
+    _Pragma("unroll") for (int j = 0; j < Q4_UPMIX_NB; ++j) {                                       \
+      const int p = j % PF;                                                                         \
+      HCG_UMATH(MT, p, b0 + j, acc)                                                                 \
+    }                                                                                               \
+    _Pragma("unroll") for (int t = 0; t < MT; ++t)                                                  \
+      _Pragma("unroll") for (int r = 0; r < 8; ++r) part[kq][s][t * 8 + r][lane] = acc[t][r];        \
+    barrier(CLK_LOCAL_MEM_FENCE);                                                                   \
+    HCG_EPI(KSU * Q4_HC_S, MT)                                                                      \
+  }
+// NEXT: the ring's refill at block j (expanded inside the kernels: MTV, PF, b0, j, p are theirs)
+#define NEXT if (j + PF < Q4_UPMIX_NB) HCG_ULOAD(MTV, p, b0 + j + PF)
+HCG_UPX(1)
+HCG_UPX(2)
+#undef NEXT
+
+#define HCG_UPJ(MT)                                                                                 \
+  __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(16 * Q4_HC_S, 1, 1)))            \
+  kernel void hc_upmix_x4j##MT(global const ushort *ACT, global const ushort *W, global const ushort *NORMED,        \
+                               global ushort *MIXED, global half *X16, int M, global const ushort *H,               \
+                               global const float *PSS, global const float *SCALE, float eps, global float *XS) {   \
+    enum { PF = MT == 1 ? Q4_HCG_UJF : Q4_HCG_UJF2, NB2 = KSU * Q4_UPMIX_NB, MTV = MT };                                 \
+    local float part[KSU][Q4_HC_S][16][16];                                                         \
+    const int lane = get_sub_group_local_id(), sg = get_sub_group_id(), s = sg;                     \
+    const int d = get_group_id(0) * 16 + lane;                                                      \
+    const bool fold = PSS != 0;                                                                     \
+    global const ushort *wr = W + (long)(s * Q4_HC_D + d) * Q4_HC_LOW;                              \
+    uint16 wv[PF];                                                                                  \
+    ushort8 xa[PF][MT], xb[PF][MT];                                                                 \
+    _Pragma("unroll") for (int j = 0; j < PF; ++j) HCG_ULOAD(MT, j, j)                              \
+    HCG_EPI_PRE(Q4_HC_S, 2 * MT)                                                                    \
+    HCG_XS(Q4_HC_S)                                                                                 \
+    /* K half kq's chain into acc[kq], as hc_upmix_x4's sub-group (kq, s) */                        \
+    float8 acc[KSU][MT];                                                                            \
+    _Pragma("unroll") for (int h = 0; h < KSU; ++h)                                                 \
+      _Pragma("unroll") for (int t = 0; t < MT; ++t) acc[h][t] = (float8)(0.0f);                    \
+    _Pragma("unroll") for (int j = 0; j < NB2; ++j) {                                               \
+      const int p = j % PF;                                                                         \
+      HCG_UMATH(MT, p, j, acc[j / Q4_UPMIX_NB])                                                     \
+    }                                                                                               \
+    _Pragma("unroll") for (int h = 0; h < KSU; ++h) {                                               \
+      _Pragma("unroll") for (int t = 0; t < MT; ++t)                                                \
+        _Pragma("unroll") for (int r = 0; r < 8; ++r) part[h][s][t * 8 + r][lane] = acc[h][t][r];    \
+    }                                                                                               \
+    barrier(CLK_LOCAL_MEM_FENCE);                                                                   \
+    HCG_EPI(Q4_HC_S, 2 * MT)                                                                        \
+  }
+#define NEXT if (j + PF < NB2) HCG_ULOAD(MTV, p, j + PF)
+HCG_UPJ(1)
+HCG_UPJ(2)
+#undef NEXT
+
 // ---- keepWindows in two launches a card: every (window, GDN layer) entry of TAB (10 u64 each: Q, K, V, G, BETA, S,
 // CIN, P, kept rows, 0) at once. gdn_keep_step: gdn_step's recurrence over the entry's kept rows, the stream's state
 // in place (grid 16, GV, entries); gdn_keep_conv: the conv window moved over them (grid n / 256, entries).

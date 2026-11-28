@@ -722,3 +722,20 @@ kernel void moe_plan_rank_s(__global const ushort *pick, __global const float *w
     obd[i] = 0;
   }
 }
+
+// moe_union_stat (Q4_EXP_UNION=1, fn-memk; diagnostics, no output a forward reads): after a layer's plan, this card's
+// distinct experts (the items with a count) and its pairs, added into ST[3 slot .. 3 slot + 2] with the call count.
+// The decode experts' bytes a card a layer are the distinct count x an expert's bytes (the floor note's "union").
+__attribute__((intel_reqd_sub_group_size(SGL))) __attribute__((reqd_work_group_size(16, 1, 1)))
+kernel void moe_union_stat(__global const uint *items, uint maxitems, __global uint *st, uint slot) {
+  if (get_local_id(0) != 0) return;
+  uint n = 0u, pairs = 0u;
+  for (uint i = 0; i < maxitems; i++) {
+    const uint c = items[i * 3u + 2u];
+    n += c != 0u ? 1u : 0u;
+    pairs += c;
+  }
+  st[slot * 3u] += n;
+  st[slot * 3u + 1u] += pairs;
+  st[slot * 3u + 2u] += 1u;
+}

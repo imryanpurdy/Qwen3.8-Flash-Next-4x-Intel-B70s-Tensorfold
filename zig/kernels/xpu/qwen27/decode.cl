@@ -339,6 +339,183 @@ ATTN_DECODE_P(attn_decode_p2h, 2, 1)
 ATTN_DECODE_P(attn_decode_p3h, 3, 1)
 ATTN_DECODE_P(attn_decode_p4h, 4, 1)
 #undef ATTN_DECODE_P
+
+// attn_decode_wg<H> (Q4_ATTN_WG=<H>, qwen4_exp TP4): attn_decode's slices -- the same keys, slices, PM / PL / PO and
+// attn_merge -- with a slice's work spread over one work-group of sub-groups for H query heads, instead of one
+// sub-group a head walking the slice's 256 keys one after another (latency-bound: ~4 keys' loads in flight a sub-group,
+// each K / V row re-read by every head). Why the bits cannot move: in attn_decode's key loop only l = l * al + p and
+// o = o * al + p * v round serially. The running max m_j = fmax(m_{j-1}, s_j) is a prefix max, exact in any grouping
+// (fmax returns one of its inputs; a NaN is skipped either way), and al_j = exp(m_{j-1} - m_j), p_j = exp(s_j - m_j)
+// are functions of (m_{j-1}, m_j, s_j) alone. So, per (slice, H heads, row):
+//   1. scores: sub-group g scores keys g, g + NSG, ...: the key's K row read once for the H heads, each head's dot
+//      attn_decode_p<D>h's (lane = dims 16 i + lane and 128 + 16 i + lane, the i-order chain from 0.0f,
+//      sub_group_reduce_add at SIMD16, then times scale); the key's V row prefetched into the cache, its cache row kept;
+//   2. per head (sub-group a < H): the prefix max over the slice (16 keys a row of lanes, a 4-step shuffle scan, the
+//      carry of the earlier rows), then al_j and p_j with attn_decode's expressions, into local memory;
+//   3. the recurrences in key order from attn_decode's init (o = 0, l = 0, m = -inf): sub-group g < NSG - 1 holds dims
+//      16 DPL g + 16 i + lane (i < DPL) of o for the H heads, o = o * al + p * v key by key; the last sub-group runs
+//      l = l * al + p for the H heads. FP_CONTRACT is off (this file), so each is a mul, a mul and an add as in 4h.
+// The one value that may differ in its bits is a zero's sign in m (fmax(-0, +0) keeps its first operand), and it only
+// reaches exp(x - m) (exp(+-0) = 1) and PM (attn_merge takes exp(PM - max)): no output bit. int8 caches (cap > 0) are
+// not covered (the TP4 hosts never pass one). Grid (NS, Q27_AKV x Q27_GQA / H, rows); 16 (16 / DPL + 1) work-items.
+#if defined(Q27_QSA) && Q27_GQA == 6
+static inline void attn_wg(global const ushort *Q, global const ushort *KC, global const ushort *VC, global float *PM,
+                           global float *PL, global float *PO, int p0, int NS, float scale, global const int *TREE,
+                           global const ulong *MT, global const int *POS, local float *SP, local float *AL,
+                           local int *KR, local float *MF, const int H, const int DPL QSA_ARGS) {
+  const int NSG = 16 / DPL + 1, parts = Q27_GQA / H;
+  const int sp = get_group_id(0), hk = get_group_id(1) / parts, t = get_group_id(2);
+  const int lane = get_sub_group_local_id(), g = get_sub_group_id();
+  const int qh0 = hk * Q27_GQA + (get_group_id(1) % parts) * H;
+  int base = p0, wf = 0;
+  if (MT) {
+    KC = (global const ushort *)MT[t * 8];
+    VC = (global const ushort *)MT[t * 8 + 1];
+    wf = (int)MT[t * 8 + 6];
+    base = TREE ? POS[wf] : 0x7fffffff;
+  }
+  int last = MT ? POS[t] : p0 + DEPTH(t);
+  const bool sparse = SPR && SPR[t];
+  if (sparse) last = NKR[t] - 1;
+  const int j0 = sp * SPLIT, n = min(j0 + SPLIT, last + 1) - j0; // keys of this slice (<= 0: none)
+#define KROW(j) (sparse ? (long)IDS[(long)t * QSA_IDW + (j)] : ((j) < base ? (j) : base + ANC(t, (j) - base) - wf))
+  // 1. scores
+  {
+    float q[Q27_GQA][16];
+    __attribute__((opencl_unroll_hint)) for (int a = 0; a < Q27_GQA; a++) if (a < H)
+      __attribute__((opencl_unroll_hint)) for (int i = 0; i < 16; i++)
+        q[a][i] = bf2f(Q[((long)t * Q27_AQ + qh0 + a) * 256 + i * 16 + lane]);
+    for (int k0 = g; k0 < n; k0 += 4 * NSG) {
+      ushort8 ka[4], kb[4];
+      int kr[4];
+      __attribute__((opencl_unroll_hint)) for (int u = 0; u < 4; u++) {
+        kr[u] = (int)KROW(j0 + min(k0 + u * NSG, n - 1)); // past the slice: its last key again, never used
+        const long r_ = ((long)kr[u] * Q27_AKV + hk) * 256;
+        ka[u] = intel_sub_group_block_read_us8(KC + r_);
+        kb[u] = intel_sub_group_block_read_us8(KC + r_ + 128);
+        intel_sub_group_block_prefetch_us8(VC + r_);
+        intel_sub_group_block_prefetch_us8(VC + r_ + 128);
+      }
+      __attribute__((opencl_unroll_hint)) for (int u = 0; u < 4; u++) {
+        const int idx = k0 + u * NSG;
+        if (idx < n) {
+          __attribute__((opencl_unroll_hint)) for (int a = 0; a < Q27_GQA; a++) if (a < H) {
+            float d = 0.0f;
+            for (int i = 0; i < 8; i++) d += q[a][i] * bf2f(ka[u][i]);
+            for (int i = 0; i < 8; i++) d += q[a][8 + i] * bf2f(kb[u][i]);
+            const float s = sub_group_reduce_add(d) * scale;
+            if (lane == 0) SP[a * SPLIT + idx] = s;
+          }
+          if (lane == 0) KR[idx] = kr[u];
+        }
+      }
+    }
+  }
+#undef KROW
+  barrier(CLK_LOCAL_MEM_FENCE);
+  // 2. the prefix max and al, p (p over the score, in place)
+  if (g < H) {
+    const int a = g;
+    float carry = -INFINITY; // m before the row: attn_decode's m at the row's first key
+    for (int r0 = 0; r0 < n; r0 += 16) {
+      const int idx = r0 + lane;
+      const float s = idx < n ? SP[a * SPLIT + idx] : -INFINITY;
+      float inc = s;
+      __attribute__((opencl_unroll_hint)) for (int dd = 1; dd < 16; dd <<= 1) {
+        const float y = intel_sub_group_shuffle(inc, (uint)max(lane - dd, 0));
+        if (lane >= dd) inc = fmax(inc, y);
+      }
+      const float prv = intel_sub_group_shuffle(inc, (uint)max(lane - 1, 0));
+      const float mn = fmax(carry, inc);                     // m after key idx
+      const float m = lane == 0 ? carry : fmax(carry, prv);  // m before it
+      if (idx < n) {
+        AL[a * SPLIT + idx] = exp(m - mn);
+        SP[a * SPLIT + idx] = exp(s - mn);
+      }
+      carry = fmax(carry, sub_group_broadcast(inc, 15));
+    }
+    if (lane == 0) MF[a] = carry;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  // 3. the recurrences, key by key
+  if (g < NSG - 1) {
+    const int dim0 = g * 16 * DPL;
+    float o[Q27_GQA][4];
+    __attribute__((opencl_unroll_hint)) for (int a = 0; a < Q27_GQA; a++)
+      __attribute__((opencl_unroll_hint)) for (int i = 0; i < 4; i++) o[a][i] = 0.0f;
+    for (int r0 = 0; r0 < n; r0 += 16) {
+      const int idx = min(r0 + lane, n - 1);
+      const int krl = KR[idx];
+      float alr[Q27_GQA], pr[Q27_GQA];
+      __attribute__((opencl_unroll_hint)) for (int a = 0; a < Q27_GQA; a++) if (a < H) {
+        alr[a] = AL[a * SPLIT + idx];
+        pr[a] = SP[a * SPLIT + idx];
+      }
+      ushort vv[16][4];
+      __attribute__((opencl_unroll_hint)) for (int k = 0; k < 16; k++) {
+        const global ushort *vp = VC + ((long)sub_group_broadcast(krl, k) * Q27_AKV + hk) * 256 + dim0;
+        if (DPL == 4) {
+          const ushort4 x = intel_sub_group_block_read_us4(vp);
+          vv[k][0] = x.s0; vv[k][1] = x.s1; vv[k][2] = x.s2; vv[k][3] = x.s3;
+        } else if (DPL == 2) {
+          const ushort2 x = intel_sub_group_block_read_us2(vp);
+          vv[k][0] = x.s0; vv[k][1] = x.s1;
+        } else vv[k][0] = intel_sub_group_block_read_us(vp);
+      }
+      __attribute__((opencl_unroll_hint)) for (int k = 0; k < 16; k++) if (r0 + k < n) {
+        __attribute__((opencl_unroll_hint)) for (int a = 0; a < Q27_GQA; a++) if (a < H) {
+          const float al = sub_group_broadcast(alr[a], k), p = sub_group_broadcast(pr[a], k);
+          __attribute__((opencl_unroll_hint)) for (int i = 0; i < 4; i++) if (i < DPL)
+            o[a][i] = o[a][i] * al + p * bf2f(vv[k][i]);
+        }
+      }
+    }
+    __attribute__((opencl_unroll_hint)) for (int a = 0; a < Q27_GQA; a++) if (a < H) {
+      const long ob = ((long)t * Q27_AQ + qh0 + a) * NS + sp;
+      __attribute__((opencl_unroll_hint)) for (int i = 0; i < 4; i++) if (i < DPL)
+        PO[ob * 256 + dim0 + 16 * i + lane] = o[a][i];
+    }
+  } else {
+    float l[Q27_GQA];
+    __attribute__((opencl_unroll_hint)) for (int a = 0; a < Q27_GQA; a++) l[a] = 0.0f;
+    for (int r0 = 0; r0 < n; r0 += 16) {
+      const int idx = min(r0 + lane, n - 1);
+      float alr[Q27_GQA], pr[Q27_GQA];
+      __attribute__((opencl_unroll_hint)) for (int a = 0; a < Q27_GQA; a++) if (a < H) {
+        alr[a] = AL[a * SPLIT + idx];
+        pr[a] = SP[a * SPLIT + idx];
+      }
+      __attribute__((opencl_unroll_hint)) for (int k = 0; k < 16; k++) if (r0 + k < n) {
+        __attribute__((opencl_unroll_hint)) for (int a = 0; a < Q27_GQA; a++) if (a < H) {
+          const float al = sub_group_broadcast(alr[a], k), p = sub_group_broadcast(pr[a], k);
+          l[a] = l[a] * al + p;
+        }
+      }
+    }
+    __attribute__((opencl_unroll_hint)) for (int a = 0; a < Q27_GQA; a++) if (a < H) {
+      const long ob = ((long)t * Q27_AQ + qh0 + a) * NS + sp;
+      if (lane == 0) {
+        PM[ob] = MF[a];
+        PL[ob] = l[a];
+      }
+    }
+  }
+}
+
+#define ATTN_DECODE_WG(NAME, H, DPL)                                                                                    \
+  KERNEL(16 * (16 / DPL + 1)) void NAME(global const ushort *Q, global const ushort *KC, global const ushort *VC,       \
+                                        global float *PM, global float *PL, global float *PO, int p0, int NS,           \
+                                        float scale, global const int *TREE, global const ulong *MT,                   \
+                                        global const int *POS, int cap QSA_ARGS) {                                      \
+    local float SP[H * SPLIT], AL[H * SPLIT], MF[H];                                                                    \
+    local int KR[SPLIT];                                                                                                \
+    attn_wg(Q, KC, VC, PM, PL, PO, p0, NS, scale, TREE, MT, POS, SP, AL, KR, MF, H, DPL QSA_PASS);                      \
+  }
+ATTN_DECODE_WG(attn_decode_wg6, 6, 1)
+ATTN_DECODE_WG(attn_decode_wg3, 3, 2)
+ATTN_DECODE_WG(attn_decode_wg2, 2, 4)
+#undef ATTN_DECODE_WG
+#endif // Q27_QSA && Q27_GQA == 6
 #endif // Q27_QPG <= 2
 
 // Merge of the slices, in order: O bf16 [T, Q27_AQ, 256]. One subgroup per (head, row).

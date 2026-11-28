@@ -899,3 +899,214 @@ KERNEL(128) void qsa_scores_w(global const ushort *IQ, global const ushort *POOL
   if (row % QSA_G) return;
   qsa_scores_rows(IQ, POOLED, SC, maxblocks, pos0, POS, row, min(QSA_G, nrows - row));
 }
+
+// ------------------------------------------------------------------ selection, wide form (Q4_QSA_SEL=2 / 3)
+
+// qsa_select3 (1,024 threads) / qsa_select3h (512): qsa_select2's algorithm step for step on a wider work-group, for
+// the decode / verify / head launches (at most QSA_DEC_ROWS rows: one Xe core a row, so a long row's sweeps were one
+// core's 256 threads walking every score ~6 times, 244 iterations a sweep at 250K). Every sweep reads 4 consecutive
+// scores a thread an iteration (vload4: 4-byte alignment) and the work-group is 2 / 4x wider: 8 / 16x fewer serial
+// iterations a sweep. What it computes is qsa_select2's, value for value:
+//   - the same min / max (max and min are order-free), so the same common prefix and the same first digit;
+//   - the same 11-bit digits from the same bit; each pass's histogram is an exact integer count of the same keys
+//     (local atomics, any order), so the same cut bin, `need` and early stop at every pass;
+//   - the emit: thread t owns a contiguous run of blocks (a multiple of 4 long), its above-cut / at-cut counts are
+//     scanned in thread order (integer sums), so a pick's slot is its rank among the picks in ascending block order,
+//     as in qsa_select2; the same int4 stores, the same tail ids, NKR and SPR.
+// The picks are the TOP largest keys, ties at the cut to the lowest blocks: the same set and the same ids by
+// construction (any exact search for that set gives them), and here even the same intermediate states.
+#define QSA_S3SG 64 // sg_l's half: room for 1,024 / 16 sub-groups
+
+// a work-group inclusive scan of (a, t) in thread order (nsg sub-groups of 16); sg_l: 2 x QSA_S3SG uints, free on return
+static inline uint2 qsa_wg_scan2n(uint a, uint t, local uint *sg_l) {
+  const uint sa = sub_group_scan_inclusive_add(a), st = sub_group_scan_inclusive_add(t);
+  const int sg = get_sub_group_id(), sl = get_sub_group_local_id();
+  if (sl == 15) {
+    sg_l[sg] = sa;
+    sg_l[QSA_S3SG + sg] = st;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  uint ba = 0u, bt = 0u;
+  for (int i = sl; i < sg; i += 16) {
+    ba += sg_l[i];
+    bt += sg_l[QSA_S3SG + i];
+  }
+  ba = sub_group_reduce_add(ba);
+  bt = sub_group_reduce_add(bt);
+  barrier(CLK_LOCAL_MEM_FENCE);
+  return (uint2)(ba + sa, bt + st);
+}
+
+// scores b .. b + 3 of the row (b a multiple of 4), the ones at or past lim read as 0 (and never counted by the caller)
+static inline float4 qsa_ld4(const global float *sc, int b, int lim) {
+  if (b + 3 < lim) return vload4(0, sc + b);
+  float4 v = (float4)(0.0f);
+  if (b < lim) v.s0 = sc[b];
+  if (b + 1 < lim) v.s1 = sc[b + 1];
+  if (b + 2 < lim) v.s2 = sc[b + 2];
+  return v;
+}
+
+// one key of a histogram pass: qsa_select2's sub-group-led add (every lane of the sub-group calls it)
+static inline void qsa_hist1(local uint *hist, uint k, bool valid, int hi, uint ph, int sh, uint mask, int sl) {
+  const bool in = valid && qsa_shr(k, hi) == ph;
+  const uint bin = in ? ((k >> sh) & mask) : (uint)QSA_SB;
+  const uint lead = sub_group_broadcast(bin, 0);
+  const bool same = bin == lead;
+  const uint cnt = sub_group_reduce_add(same ? 1u : 0u);
+  if (sl == 0 && lead < QSA_SB) atomic_add((volatile __local uint *)&hist[lead], cnt);
+  if (!same && bin < QSA_SB) atomic_inc((volatile __local uint *)&hist[bin]);
+}
+
+static inline void qsa_select3_run(const int NT, global const float *SC, global int *IDS, global int *NKR, global int *SPR,
+                                   int maxblocks, int pos0, global const int *POS, local uint *hist, local uint *sg_l,
+                                   local uint *res_l) {
+  const int row = get_group_id(0);
+  const int tid = get_local_id(0), sg = get_sub_group_id(), sl = get_sub_group_local_id();
+  const int nsg = NT / 16, spt = QSA_SB / NT, step = 4 * NT;
+  const int end = (POS ? POS[row] : pos0 + row) + 1;
+  const int complete = end / QSA_RATIO;
+  if (complete <= QSA_TOP) {
+    if (tid == 0) {
+      NKR[row] = end;
+      SPR[row] = 0;
+    }
+    return; // dense: IDS untouched, as the reference leaves it
+  }
+  const global float *sc = SC + (long)row * maxblocks;
+  uint kmax = 0u, kmin = 0xFFFFFFFFu;
+  for (int b = 4 * tid; b < complete; b += step) {
+    const float4 v = qsa_ld4(sc, b, complete);
+    const uint k0 = qsa_key(v.s0), k1 = qsa_key(v.s1), k2 = qsa_key(v.s2), k3 = qsa_key(v.s3);
+    kmax = max(kmax, k0);
+    kmin = min(kmin, k0);
+    if (b + 1 < complete) {
+      kmax = max(kmax, k1);
+      kmin = min(kmin, k1);
+    }
+    if (b + 2 < complete) {
+      kmax = max(kmax, k2);
+      kmin = min(kmin, k2);
+    }
+    if (b + 3 < complete) {
+      kmax = max(kmax, k3);
+      kmin = min(kmin, k3);
+    }
+  }
+  kmax = sub_group_reduce_max(kmax);
+  kmin = sub_group_reduce_min(kmin);
+  if (sl == 0) {
+    sg_l[sg] = kmax;
+    sg_l[QSA_S3SG + sg] = kmin;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  uint mx = 0u, mn = 0xFFFFFFFFu;
+  for (int i = sl; i < nsg; i += 16) {
+    mx = max(mx, sg_l[i]);
+    mn = min(mn, sg_l[QSA_S3SG + i]);
+  }
+  mx = sub_group_reduce_max(mx);
+  mn = sub_group_reduce_min(mn);
+  barrier(CLK_LOCAL_MEM_FENCE);
+  int hi = (mx == mn) ? 0 : 32 - (int)clz(mx ^ mn); // bits [hi, 32) are common
+  uint prefix = hi >= 32 ? 0u : (mx >> hi) << hi;
+  uint need = QSA_TOP;
+#pragma unroll 1
+  while (hi > 0) {
+    const int sh = max(hi - QSA_SW, 0);
+    const uint mask = (1u << (hi - sh)) - 1u;
+    for (int i = tid; i < QSA_SB; i += NT) hist[i] = 0u;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const uint ph = qsa_shr(prefix, hi);
+    for (int b0 = 0; b0 < complete; b0 += step) { // uniform trip count: the sub-group calls below need every lane
+      const int b = b0 + 4 * tid;
+      const float4 v = qsa_ld4(sc, b, complete);
+      qsa_hist1(hist, qsa_key(v.s0), b < complete, hi, ph, sh, mask, sl);
+      qsa_hist1(hist, qsa_key(v.s1), b + 1 < complete, hi, ph, sh, mask, sl);
+      qsa_hist1(hist, qsa_key(v.s2), b + 2 < complete, hi, ph, sh, mask, sl);
+      qsa_hist1(hist, qsa_key(v.s3), b + 3 < complete, hi, ph, sh, mask, sl);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    // keys in bins >= c, c descending: thread t owns bins top - spt t .. top - spt t - (spt - 1)
+    const int top = QSA_SB - 1 - spt * tid;
+    uint own = 0u;
+    for (int j = 0; j < spt; ++j) own += hist[top - j];
+    const uint s_in = qsa_wg_scan2n(own, 0u, sg_l).x;
+    const uint s_ex = s_in - own;
+    if (s_ex < need && need <= s_in) {
+      uint cum = s_ex;
+      int c = top;
+      for (int j = 0; j < spt; ++j, --c) {
+        const uint h = hist[c];
+        if (cum + h >= need) break;
+        cum += h;
+      }
+      res_l[0] = prefix | ((uint)c << sh);
+      res_l[1] = need - cum;
+      res_l[2] = hist[c];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    prefix = res_l[0];
+    need = res_l[1];
+    const uint grp = res_l[2];
+    hi = sh;
+    if (need == grp) break; // the cut bin taken whole: the picks are fixed at prefix bits [hi, 32)
+  }
+  // the emit: thread tid's blocks [c0, c1) (a multiple of 4 long but the last), the counts scanned, a pick's slot its
+  // rank among the picks
+  const uint cutp = qsa_shr(prefix, hi);
+  global int *ids = IDS + (long)row * QSA_IDW;
+  const int per = ((complete + step - 1) / step) * 4;
+  const int c0 = min(tid * per, complete), c1 = min(c0 + per, complete);
+  uint na = 0u, nt = 0u;
+  for (int b = c0; b < c1; b += 4) {
+    const float4 v = qsa_ld4(sc, b, c1);
+    const uint k[4] = {qsa_shr(qsa_key(v.s0), hi), qsa_shr(qsa_key(v.s1), hi), qsa_shr(qsa_key(v.s2), hi), qsa_shr(qsa_key(v.s3), hi)};
+    for (int j = 0; j < 4 && b + j < c1; ++j) {
+      if (k[j] > cutp) na++;
+      else if (k[j] == cutp) nt++;
+    }
+  }
+  const uint2 inc = qsa_wg_scan2n(na, nt, sg_l);
+  uint ab = inc.x - na, tb = inc.y - nt;
+  for (int b = c0; b < c1; b += 4) {
+    const float4 v = qsa_ld4(sc, b, c1);
+    const uint k[4] = {qsa_shr(qsa_key(v.s0), hi), qsa_shr(qsa_key(v.s1), hi), qsa_shr(qsa_key(v.s2), hi), qsa_shr(qsa_key(v.s3), hi)};
+    for (int j = 0; j < 4 && b + j < c1; ++j) {
+      const int bb = b + j;
+      int at = -1;
+      if (k[j] > cutp) {
+        at = (int)(ab + min(tb, need));
+        ab++;
+      } else if (k[j] == cutp) {
+        if (tb < need) at = (int)(ab + tb);
+        tb++;
+      }
+      if (at >= 0) vstore4((int4)(bb * QSA_RATIO, bb * QSA_RATIO + 1, bb * QSA_RATIO + 2, bb * QSA_RATIO + 3), at, ids);
+    }
+  }
+  if (tid == 0) {
+    for (int t = QSA_RATIO * complete; t < end; ++t) ids[QSA_TOP * QSA_RATIO + (t - QSA_RATIO * complete)] = t;
+    NKR[row] = QSA_TOP * QSA_RATIO + (end - QSA_RATIO * complete);
+    SPR[row] = 1;
+  }
+}
+
+// 1,024 threads need 128 registers a thread: built only into the 128-register image (rows_qsa_q4, -DQSA_SEL1024)
+#ifdef QSA_SEL1024
+KERNEL(1024) void qsa_select3(global const float *SC, global int *IDS, global int *NKR, global int *SPR, int maxblocks,
+                              int pos0, global const int *POS) {
+  local uint hist[QSA_SB];
+  local uint sg_l[2 * QSA_S3SG];
+  local uint res_l[3];
+  qsa_select3_run(1024, SC, IDS, NKR, SPR, maxblocks, pos0, POS, hist, sg_l, res_l);
+}
+#endif
+
+KERNEL(512) void qsa_select3h(global const float *SC, global int *IDS, global int *NKR, global int *SPR, int maxblocks,
+                              int pos0, global const int *POS) {
+  local uint hist[QSA_SB];
+  local uint sg_l[2 * QSA_S3SG];
+  local uint res_l[3];
+  qsa_select3_run(512, SC, IDS, NKR, SPR, maxblocks, pos0, POS, hist, sg_l, res_l);
+}

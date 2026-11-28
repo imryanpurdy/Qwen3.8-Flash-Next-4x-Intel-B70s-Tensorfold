@@ -24,6 +24,7 @@ const core = @import("core");
 const tile = @import("nvfp4_tile");
 const kvp = @import("qwen4exp_pool.zig");
 const copyx = @import("qwen4exp_copy.zig");
+const pcut = @import("qwen4exp_pcut.zig");
 
 const gpa = std.heap.page_allocator;
 pub const R: usize = 4;
@@ -62,6 +63,8 @@ const OD_L: usize = AQ_L * 256; // 1536
 const SH_L: usize = MOE / R; // 160
 const ATT_QPARTS: u32 = 3; // decode_q4tp4's Q27_QPARTS: sub-groups a slice (2 query heads each)
 const NEX: usize = 4 * NLY + 16; // exchange rounds a forward (a prompt chunk's reduce-scatter + all-gather takes 2)
+/// The prompt MoE's expert gather plane (Card.xg): [TMAX * TOPK][HID] fp16, allocated at a card's first gathered MoE.
+const XG_BYTES: usize = TMAX * TOPK * HID * 2;
 
 const TLayer = struct {
     dA: dv.HcW,
@@ -116,6 +119,8 @@ pub const Card = struct {
     kpart: ze.H,
     kpfold: ze.H, // fn_moe_partial_fold
     kplan1: ze.H, // fn_route_plan1
+    kustat: ze.H = null, // Q4_EXP_UNION=1: moe_union_stat after each plan (fn-memk; diagnostics)
+    ustat: ?*anyopaque = null, // its counters: [UST_ROWS][NLY + 1] x (distinct experts, pairs, plans)
     kgu: ze.H, // fn_expert_gemv1_gu: a decode row's gate and up in one launch
     kks: ze.H, // fn_expert_ks: K split over 4 sub-groups (Q4_EXP_KS; reorders the K sum)
     kx1: ze.H, // fn_expert_kx1: XMX decode experts without the K split (the plain-expert setup)
@@ -433,6 +438,10 @@ pub const Gen4 = struct {
     pxev: []ze.H = &.{},
     plev: []ze.H = &.{},
     pused: [NEX]bool = @splat(false),
+    // Q4_RS_SUB: [NEX][R][R][RS_SMAX] pxs[i][r][q][s] card r's sub-block s of round i's piece landed on card q; psub[i]
+    // round i's sub-blocks (0: whole pieces, pxev)
+    pxs: []ze.H = &.{},
+    psub: [NEX]u8 = @splat(0),
     ovl: ?Ovl = null, // a row-sharded chunk's mixer or MoE with Q4_POVL=1 slabs (seqShard)
     ple: ?*plem.Ple = null,
     hist: [2]u32 = .{ pleref.eos, pleref.eos },
@@ -559,6 +568,28 @@ pub const Gen4 = struct {
         // 16-byte pushes, or each card's pull of its quarter), and every card's layer-1 init on its quarter only
         pf_whole = envOn("Q4_PF_WHOLE");
         pf_host = envOn("Q4_PF_HOST");
+        // fn-pcut, off by default, each the default's bits by construction: Q4_PF_ROWS=P attn_pf passes of up to P rows
+        // (a multiple of T, more than T) with the partials in the expert gather plane (pfParts); Q4_ATT_OVL=1 the
+        // row-sharded chunk's attention, gate and out-projection a row quarter at a time in the reduce-scatter's order
+        // (attnOvl); Q4_RS_SUB=2|4 the reduce-scatters' pieces and the writeback / readout after them by sub-blocks of a
+        // quarter (rsCe, wbSub)
+        if (std.c.getenv("Q4_PF_ROWS")) |v| {
+            const n = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
+            if (n <= T or n % T != 0 or n > TMAX) {
+                std.debug.print("Q4_PF_ROWS={s}: a multiple of {d} above {d}, up to {d}\n", .{ std.mem.span(v), T, T, TMAX });
+                return error.BadPfRows;
+            }
+            pf_rows = n;
+        }
+        att_ovl = envOn("Q4_ATT_OVL");
+        if (std.c.getenv("Q4_RS_SUB")) |v| {
+            const n = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
+            if (n != 1 and n != 2 and n != 4) {
+                std.debug.print("Q4_RS_SUB={s}: 1, 2 or 4\n", .{std.mem.span(v)});
+                return error.BadRsSub;
+            }
+            rs_sub = n;
+        }
         // Q4_QSA_ROWS=n: the prompt indexer's scores / select n rows a pass (l1.qsa_rows: a multiple of 16, at most TMAX)
         if (std.c.getenv("Q4_QSA_ROWS")) |v| {
             const n = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
@@ -569,6 +600,13 @@ pub const Gen4 = struct {
             l1.qsa_rows = n;
         }
         ple_hq = if (std.c.getenv("Q4_PLE_HQ")) |v| std.meta.stringToEnum(PleHq, std.mem.span(v)) orelse .off else .off;
+        // fn-hcgemv (off; dv.hcReadoutHcg, every value the default's): Q4_HCG_PM=p|k2|k4 the pre-mix by hc_pmk{1,2,4}
+        // (a slice's loads in flight, the K slices over 1 / 2 / 4 work-groups a column block, one launch),
+        // Q4_HCG_UP=p|j the up-mix by hc_upmix_x4p / x4j, Q4_HCG_ACT=1 (with PM) hc_act324 folded into the pair;
+        // read when the cards open (the kernels, the ticket buffer)
+        dv.hcg_pm = if (std.c.getenv("Q4_HCG_PM")) |v| std.meta.stringToEnum(dv.HcgPm, std.mem.span(v)) orelse .off else .off;
+        dv.hcg_up = if (std.c.getenv("Q4_HCG_UP")) |v| std.meta.stringToEnum(dv.HcgUp, std.mem.span(v)) orelse .off else .off;
+        dv.hcg_act = envOn("Q4_HCG_ACT") and dv.hcg_pm != .off;
         // Q4_ATTN_PD=1|2|3|1h|2h|3h|4h: the decode attention slices with D keys' loads in flight (attn_decode_p<v>, the
         // same bits; h: one head a sub-group); 0: attn_decode. Unset: 4h, the fastest at every row count with the same
         // bits (Nov 25 window 8b: 1-stream MTP round 26.4 -> 24.8 ms, 4 streams 48.8 -> 47.4, 16-row step 30.4 -> 29.1,
@@ -586,6 +624,17 @@ pub const Gen4 = struct {
                 return error.BadAttnPd;
             }
         };
+        // Q4_ATTN_WG=6|3|2 (fn-memk, off by default): the decode attention slices through attn_decode_wg<H>, a work-group
+        // a (slice, H query heads, row) with the slice's keys scored in parallel and the recurrences in attn_decode's
+        // key order (the same bits); unset or 0: attn_pd's kernel
+        dv.attn_wg = 0;
+        if (std.c.getenv("Q4_ATTN_WG")) |v| {
+            const w = std.mem.span(v);
+            if (std.mem.eql(u8, w, "6")) dv.attn_wg = 6 else if (std.mem.eql(u8, w, "3")) dv.attn_wg = 3 else if (std.mem.eql(u8, w, "2")) dv.attn_wg = 2 else if (!std.mem.eql(u8, w, "0")) {
+                std.debug.print("Q4_ATTN_WG={s}: no such variant (6 3 2, 0 off)\n", .{w});
+                return error.BadAttnWg;
+            }
+        }
         const g = try gpa.create(Gen4);
         g.* = .{ .c = c, .tp = undefined, .dr = undefined, .vs = undefined, .layers = undefined, .mixW = undefined, .cd = undefined, .evs = undefined };
         g.xcheck = std.c.getenv("Q4_TP_XCHECK") != null;
@@ -616,7 +665,10 @@ pub const Gen4 = struct {
                 }
             }
         }
-        l1.plan_scan = std.c.getenv("Q4_PLAN_SCAN") != null;
+        // the decode / prompt plan: moe_plan_rank_s by default (its two work-group scans in place of moe_plan_rank's
+        // serial 512-step thread-0 scan: the same base / nz / items integers; batch5 dx: 4.7 vs 9.1 us at 16 rows);
+        // Q4_PLAN_SCAN=0: moe_plan_rank (prod e031375e1935's default)
+        l1.plan_scan = envDef("Q4_PLAN_SCAN", true);
         kxv_g = if (std.c.getenv("Q4_KXV_G")) |v| std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0 else 0;
         g.unfused_moe = std.c.getenv("Q4_MOE_UNFUSED") != null;
         g.mx_x16 = std.c.getenv("Q4_MX_X16") != null;
@@ -628,7 +680,8 @@ pub const Gen4 = struct {
         // pre-mix's K slices over 2 / 4 work-groups a column block, then hc_act324s); Q4_HC_NORMF=1 with 1 / s2 / s4:
         // the readout normalizes on the fly and the writeback stops at hc_wb_pss4. Off until measured
         dv.hc_pmx = if (std.c.getenv("Q4_HC_PMX")) |v| (if (std.mem.eql(u8, std.mem.span(v), "1")) .fused else std.meta.stringToEnum(dv.HcPmx, std.mem.span(v)) orelse .off) else .off;
-        dv.hc_normf = envOn("Q4_HC_NORMF") and (dv.hc_pmx == .fused or dv.hc_pmx == .s2 or dv.hc_pmx == .s4);
+        // (fn-hcgemv: also with Q4_HCG_PM + Q4_HCG_ACT, hcReadoutHcg's fold; dv.normFolded decides both sides)
+        dv.hc_normf = envOn("Q4_HC_NORMF") and (dv.hc_pmx == .fused or dv.hc_pmx == .s2 or dv.hc_pmx == .s4 or (dv.hcg_pm != .off and dv.hcg_act));
         // batched decode rows past 16 keep their one-row bits (dv.dec_rows): on, Q4_ROWS_OLD=1 the old picks; their
         // A/Bs: Q4_ROWS_SLM64=1 (x4k32 / x8k16 in one launch), Q4_HC_UPMIX_SLAB=1 (hc_upmix_x4 a 16-row slab)
         dv.dec_rows_on = std.c.getenv("Q4_ROWS_OLD") == null;
@@ -679,6 +732,13 @@ pub const Gen4 = struct {
         // chunk 310.2 -> 301.4 ms, 16-row step 31.0 -> 30.2 ms; Q4_QSA_SEL=0 / Q4_QSA_WIN=0 the old kernels
         // (Q4_QSA_WIN_Y=n: their grid's y size)
         l1.qsa_sel = if (envDef("Q4_QSA_SEL", true)) 1 else 0;
+        // fn-qsasel, off by default: Q4_QSA_SEL=2 | 3 (qsa_select3 / 3h for launches of at most l1.QSA_DEC_ROWS rows) and
+        // Q4_QSA_WIN_YD=n (those launches' scores grid y); qwen4exp_l1.zig's qsa_win_yd
+        if (std.c.getenv("Q4_QSA_SEL")) |v| {
+            if (std.mem.eql(u8, std.mem.span(v), "2")) l1.qsa_sel = 2;
+            if (std.mem.eql(u8, std.mem.span(v), "3")) l1.qsa_sel = 3;
+        }
+        l1.qsa_win_yd = if (std.c.getenv("Q4_QSA_WIN_YD")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0 else 0;
         l1.qsa_win = envDef("Q4_QSA_WIN", true);
         l1.qsa_win_y = if (std.c.getenv("Q4_QSA_WIN_Y")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0 else 0;
         // prompt chunks' attention slices on the XMX (attn_pf, P exact) by default: the 4K gate PASS and the 64K
@@ -720,6 +780,7 @@ pub const Gen4 = struct {
             .pfold_h = envOn("Q4_PFOLD_H"),
             .topk_sg = envDef("Q4_TOPK_SG", true),
         };
+        pexp.gx2v = gx2vSel(pexp.btab, pexp.pre32);
         dv.mxr_wide = if (std.c.getenv("Q4_MXR_WIDE") != null) 1 else 0;
         dv.mx_dpas = if (std.c.getenv("Q4_MX_DPAS")) |v| std.fmt.parseInt(u8, std.mem.span(v), 10) catch 1 else 0;
         if (std.c.getenv("Q4_GEN_HDUMP")) |e| g.hdump = std.mem.span(e);
@@ -807,6 +868,10 @@ pub const Gen4 = struct {
             g.plev = try gpa.alloc(ze.H, NEX * R * R);
             try ze.Gpu.sharedEventsScope(gs[0..], g.pxev, 4);
             try ze.Gpu.sharedEventsScope(gs[0..], g.plev, 4);
+            if (rs_sub > 1) {
+                g.pxs = try gpa.alloc(ze.H, NEX * R * R * RS_SMAX);
+                try ze.Gpu.sharedEventsScope(gs[0..], g.pxs, 4);
+            }
             for (0..R) |r| {
                 g.xl[r] = try g.dev(r).g.immediate(1, 0);
                 g.psink[r] = try g.dev(r).alloc(64);
@@ -1378,7 +1443,7 @@ fn initCard(g: *Gen4, r: usize) !void {
         .kgx = if (gxOn()) try d.kernel(try d.module(if (gx64()) kb.expert_gx64[0..] else kb.expert_gx[0..]), "fn_expert_gx", 128) else null,
         .kxgather = if (gxOn()) try d.kernel(try d.module(kb.expert_gx[0..]), "exp_gather", 256) else null,
         // the prompt-chunk MoE A/Bs (pexp, initOpts): every one but Q4_GX_PRE32 the default's bits by construction
-        .kgx2 = if (gxOn() and (pexp.gx2 or pexp.pre32 or pexp.pf or pexp.btab != 0)) try d.kernel(try d.module(pexp.image()), "fn_expert_gx2", 128) else null,
+        .kgx2 = if (gxOn() and (pexp.gx2 or pexp.pre32 or pexp.pf or pexp.btab != 0)) try d.kernel(try d.module(pexp.image2()), "fn_expert_gx2", 128) else null,
         .kgxgu = if (gxOn() and pexp.gu) try d.kernel(try d.module(pexp.image()), "fn_expert_gxgu", 128) else null,
         .kxgatherp = if (gxOn() and pexp.gather_p) try d.kernel(try d.module(kb.expert_gx[0..]), "exp_gather_p", 256) else null,
         .kpfold4 = if (pexp.pfold4) try d.kernel(mr, "fn_moe_partial_fold4", 128) else null,
@@ -1488,6 +1553,16 @@ fn initCard(g: *Gen4, r: usize) !void {
         cd.mt[HL] = hc.mt;
         cd.qsa.ikc[HL] = hc.ikc;
         cd.qsa.pooled[HL] = hc.pooled;
+    }
+    if (std.c.getenv("Q4_EXP_UNION") != null) {
+        dv.ran("exp_union");
+        cd.kustat = try d.kernel(mr, "moe_union_stat", 16);
+        const n = UST_ROWS * (NLY + 1) * 3;
+        cd.ustat = try d.alloc(n * 4);
+        const zero = try gpa.alloc(u32, n);
+        defer gpa.free(zero);
+        @memset(zero, 0);
+        try d.copyIn(cd.ustat.?, std.mem.sliceAsBytes(zero));
     }
     g.cd[r] = cd;
     g.st[r][0] = .{ .s0 = cd.s0, .cin = cd.cin, .kc = cd.kc, .vc = cd.vc, .mt = cd.mt, .ikc = cd.qsa.ikc, .pooled = cd.qsa.pooled };
@@ -1930,14 +2005,25 @@ fn ev3(a: []ze.H, i: usize, r: usize, q: usize) ze.H {
     return a[(i * R + r) * R + q];
 }
 
+/// Q4_RS_SUB's most sub-blocks a quarter, and pxs[i][r][q][s].
+const RS_SMAX: usize = 4;
+fn ev4(a: []ze.H, i: usize, r: usize, q: usize, s: usize) ze.H {
+    return a[((i * R + r) * R + q) * RS_SMAX + s];
+}
+
 /// Card r's piece of round i (`bytes` at src) into dst on card q by r's copy engine: the copy, a read-back of the
 /// last word it wrote (the push kernels' fence: the read does not pass the posted writes), then pxev[i][r][q].
 fn cePiece(g: *Gen4, r: usize, q: usize, i: usize, dst: *anyopaque, src: *anyopaque, bytes: usize, kind: u8) !void {
+    return cePieceEv(g, r, q, ev3(g.pxev, i, r, q), dst, src, bytes, kind);
+}
+
+/// cePiece with the landed event given (Q4_RS_SUB's sub-pieces: pxs).
+fn cePieceEv(g: *Gen4, r: usize, q: usize, ev: ze.H, dst: *anyopaque, src: *anyopaque, bytes: usize, kind: u8) !void {
     const d = g.dev(r);
     const l = g.xl[r];
     try ze.check(d.g.api.zeCommandListAppendMemoryCopy(l, dst, src, bytes, try dv.kprofCopy(d, kind, q), 0, null));
     try ze.check(d.g.api.zeCommandListAppendMemoryCopy(l, dv.off(g.psink[r].?, q * 4), dv.off(dst, bytes - 4), 4, null, 0, null));
-    try ze.check(d.g.api.zeCommandListAppendSignalEvent(l, ev3(g.pxev, i, r, q)));
+    try ze.check(d.g.api.zeCommandListAppendSignalEvent(l, ev));
 }
 
 fn ceWait(g: *Gen4, l: ze.H, e: ze.H) !void {
@@ -1990,6 +2076,26 @@ fn rsCe(g: *Gen4, rows: usize, out: ?[R]*anyopaque, slabbed: bool) !void {
     g.pused[i] = true;
     const b = i & 1;
     const nq = rows * D / 4;
+    const sub = rsSubN(g, rows, out, slabbed);
+    g.psub[i] = 0;
+    if (sub > 1) {
+        // Q4_RS_SUB=S: each card's three pieces as S sub-blocks of rows, sub-block s to r + 1, r + 2, r + 3 before
+        // sub-block s + 1 (the order the owners can start on), each with its own read-back and landed event (pxs);
+        // the copy waits for each quarter's producer slab as before. The same bytes into the same slots; the caller
+        // waits a sub-block at a time (wbSub)
+        dv.ran("rs_sub");
+        if (sub == 2) dv.ran("rs_sub2") else dv.ran("rs_sub4");
+        g.psub[i] = @intCast(sub);
+        const nqs = nq / sub;
+        if (nqs * sub != nq) return error.RsSubRows;
+        for (0..R) |r| for (0..sub) |s| for (1..R) |j| {
+            const q = (r + j) % R;
+            if (s == 0) try ceWait(g, g.xl[r], ev3(g.plev, i, r, q));
+            const o = pcut.subOff(q, s, nq, sub) * 4;
+            try cePieceEv(g, r, q, ev4(g.pxs, i, r, q, s), dv.off(g.cd[q].slot[b][r], o), dv.off(g.cd[r].slot[b][r], o), nqs * 4, 'R');
+        };
+        return;
+    }
     for (0..R) |r| {
         const d = g.dev(r);
         if (!slabbed) {
@@ -2005,6 +2111,56 @@ fn rsCe(g: *Gen4, rows: usize, out: ?[R]*anyopaque, slabbed: bool) !void {
     for (0..R) |r| {
         try ceWaitAll(g, r, i);
         if (out) |o| try rsSum(g, r, b, nq, o[r]);
+    }
+}
+
+/// Q4_RS_SUB: rsCe's sub-blocks a quarter for this round, or 1 (whole pieces): the slabs' copies (Q4_POVL=1), the
+/// writeback summing the slots (out null: Q4_WB_SUM4), the events allocated, and sub-blocks of whole 64-row tiles
+/// (a 1,024-row chunk's 256-row quarter: 2 x 128 or 4 x 64), each past the decode kernels' rows.
+fn rsSubN(g: *Gen4, rows: usize, out: ?[R]*anyopaque, slabbed: bool) usize {
+    if (rs_sub <= 1 or !slabbed or out != null or g.pxs.len == 0) return 1;
+    const rq = rows / 4;
+    if (rq % (rs_sub * 64) != 0 or rq / rs_sub <= dv.hcDecRows()) return 1;
+    return rs_sub;
+}
+
+/// Card r's compute list waits for the three peers' sub-block s of round i (Q4_RS_SUB).
+fn rsSubWait(g: *Gen4, r: usize, i: usize, s: usize) !void {
+    var w: [3]ze.H = undefined;
+    var k: usize = 0;
+    for (0..R) |q| if (q != r) {
+        w[k] = ev4(g.pxs, i, q, r, s);
+        k += 1;
+    };
+    try ze.check(g.dev(r).g.api.zeCommandListAppendWaitOnEvents(g.dev(r).list, 3, &w));
+}
+
+/// The round just run by rsCe: its sub-blocks (Q4_RS_SUB), or 1.
+fn lastSub(g: *Gen4) usize {
+    return @max(1, g.psub[g.xr - 1]);
+}
+
+/// Q4_RS_SUB: card r's writeback of its quarter (hcWritebackSum4, next layer group `nx`) and, with `ro`, the readout
+/// after it (hcReadoutX: the mixer's for the MoE with x16, or the next layer's), a sub-block of rows at a time as its
+/// three peers' sub-pieces land, so the earlier sub-blocks' HC work runs under the later sub-pieces' copies. Each
+/// kernel is per row (the writeback, hc_act324) or a tile GEMM whose element sums are its row's and column's (the
+/// readout's down GEMM, hc_upf); dv.row_slab keeps every path pick at the quarter's rows (pathRows), so each row's bits
+/// are the whole quarter's.
+fn wbSub(g: *Gen4, r: usize, rq: usize, nx: dv.HcW, ro: ?dv.HcW, x16: ?*anyopaque) !void {
+    const sub = lastSub(g);
+    const d = g.dev(r);
+    const i = g.xr - 1;
+    const rs = rq / sub;
+    const sl = slotRows(g, r, rq);
+    dv.row_slab = .{ .rows = rq, .unpack = true };
+    defer dv.row_slab = null;
+    for (0..sub) |s| {
+        try rsSubWait(g, r, i, s);
+        const v = dv.hcRows(g.cd[r].a, r * rq + s * rs);
+        var ss: [4]*anyopaque = undefined;
+        for (sl, 0..) |p, k| ss[k] = dv.off(p, s * rs * D * 4);
+        try dv.hcWritebackSum4(d, v, nx, rs, ss);
+        if (ro) |w| try dv.hcReadoutX(d, v, w, rs, true, x16);
     }
 }
 
@@ -2057,6 +2213,36 @@ const MxSlabs = struct {
         dv.row_slab = .{ .rows = s.rows, .unpack = first };
         defer dv.row_slab = null;
         try dv.gemmMx(s.d, dv.off(s.x, r0 * s.k * 2), s.w, dv.off(s.y, r0 * s.yld * outBytes(s.om)), nr, s.n, s.k, s.om, s.yld, s.f16);
+    }
+};
+
+/// AHI / ALO's row pitch in attn_gate's out_rows (glue_q4tp4: Q27_GSTRIDE(Q27_OD / 64) halves).
+const GATE_GP: usize = @max(32, ((OD_L / 64) + 7) & ~@as(usize, 7));
+
+/// Q4_ATT_OVL=1 (attnCard under Q4_POVL slabs, attn_pf): one row quarter's attention slices and merge (attnSlicesRange),
+/// its gate (attn_gate over the quarter's rows: a work-group a row, the views at the rows' offsets), then its
+/// out-projection slab (MxSlabs), so rsSlabs hands each quarter to the copy engine while the next quarter's attention
+/// runs. Each row's attention reads the chunk's K/V (attn_prep wrote every row's first) and its own selection; every
+/// kernel is per row: the whole launches' bits.
+const AttOvl = struct {
+    d: *dv.Dev,
+    a: dv.AttnA,
+    q: *const l1.Qsa,
+    mtl: *anyopaque,
+    ns: usize,
+    sparse: bool,
+    xg: ?*anyopaque,
+    wo: MxSlabs,
+    fn run(s: AttOvl, r0: usize, nr: usize, first: bool) !void {
+        try attnSlicesRange(s.d, s.a, s.q, s.mtl, r0, nr, s.ns, s.sparse, true, s.xg);
+        var v = s.a;
+        v.y = dv.off(s.a.y, r0 * OD_L * 2);
+        v.p = dv.off(s.a.p, r0 * ATT_IN_L * 2);
+        v.h = dv.off(s.a.h, r0 * OD_L * 2);
+        v.ahi = dv.off(s.a.ahi, r0 * GATE_GP * 2);
+        v.alo = dv.off(s.a.alo, r0 * GATE_GP * 2);
+        try dv.attnGate(s.d, v, nr);
+        try s.wo.run(r0, nr, first);
     }
 };
 
@@ -2138,6 +2324,14 @@ fn endForward(g: *Gen4) !void {
             for (g.plev[i * R * R ..][0 .. R * R]) |e| try ze.check(g.dev(0).g.api.zeEventHostReset(e));
             g.pused[i] = false;
             nr += 2 * R * R;
+            if (g.psub[i] > 1) {
+                // Q4_RS_SUB: the round's landed sub-piece events (q != r)
+                for (0..R) |r| for (0..R) |q| if (q != r) for (0..g.psub[i]) |s| {
+                    try ze.check(g.dev(0).g.api.zeEventHostReset(ev4(g.pxs, i, r, q, s)));
+                    nr += 1;
+                };
+                g.psub[i] = 0;
+            }
         };
         if (nr > 0 and !povl_said) {
             povl_said = true;
@@ -2286,11 +2480,19 @@ fn attnCard(g: *Gen4, r: usize, li: usize, rows: usize, pos0: usize) !void {
     // a prompt with images (g.vis): the image path's gates ran on attn_decode, and attn_pf failed the image set
     // (Nov 25: the price image "19.99" read "10.99"; fp32 reads "19.99", its margin 0.18 at the flipped digit)
     const pf = pf_attn > 0 and rows > T and d.k.attn_pf != null and g.vis == null;
-    if (pf and r == 0 and pf_check != null and pf_check.? == pos0) {
-        try pfCheck(d, a, q, mtl, li, rows, pos0, ns, sparse);
-    } else try attnSlicesRun(d, a, q, mtl, rows, ns, sparse, pf);
-    try dv.attnGate(d, a, rows);
+    const checked = pf and r == 0 and pf_check != null and pf_check.? == pos0;
     const wo = MxSlabs{ .d = d, .x = a.h, .w = (L.awo orelse return error.NotLoaded), .y = sendBuf(g, r), .rows = rows, .n = D, .k = OD_L, .om = 0, .yld = D, .f16 = true };
+    if (att_ovl and pf and !checked and g.ovl != null) {
+        // Q4_ATT_OVL=1: attention, gate and out-projection a row quarter at a time in rsSlabs' order (attnOvl)
+        dv.ran("pf_attn");
+        dv.ran("att_ovl");
+        dv.ran("povl_attn_out");
+        return rsSlabs(g, r, AttOvl{ .d = d, .a = a, .q = q, .mtl = mtl, .ns = ns, .sparse = sparse, .xg = cd.xg, .wo = wo });
+    }
+    if (checked) {
+        try pfCheck(d, a, q, mtl, li, rows, pos0, ns, sparse);
+    } else try attnSlicesRun(d, a, q, mtl, rows, ns, sparse, pf, cd.xg);
+    try dv.attnGate(d, a, rows);
     if (g.ovl != null) {
         // Q4_POVL=1: the peers' quarters first, each one's copy under the next quarter
         dv.ran("povl_attn_out");
@@ -2332,6 +2534,12 @@ pub var pf_check: ?usize = null;
 /// chunk's rows (grid z = rows) instead of T rows a pass; PM / PL / PO hold TMAX rows. The same work-groups on the same
 /// rows and keys: attn_pf's bits. With Q4_PF_ATTN_CHECK the checked chunk's attn_pf runs whole too.
 pub var pf_whole = false;
+/// Q4_PF_ROWS=P (0: off, the default): attnSlicesRange's attn_pf passes up to P rows (pfParts).
+pub var pf_rows: usize = 0;
+/// Q4_ATT_OVL=1 (off by default): attnCard under Q4_POVL slabs runs attention, gate and out-projection by quarters (attnOvl).
+pub var att_ovl = false;
+/// Q4_RS_SUB=S (1: off, the default): rsCe's pieces and seqShard's writeback / readout by S sub-blocks a quarter (wbSub).
+pub var rs_sub: usize = 1;
 /// Q4_PF_HOST=1: seqShard prints the profiled chunk's host append timeline (fn-pmisc instrumentation, no device change).
 pub var pf_host = false;
 /// Q4_EXP_HIST=pos (debug, with the prompt experts): after each layer's routing plan of the prompt chunk that starts at
@@ -2389,12 +2597,22 @@ pub const Pexp = struct {
     pfold4: bool = false,
     pfold_h: bool = false,
     topk_sg: bool = false,
+    gx2v: u8 = 0, // Q4_GX2V: 0 off, else 1 + its index in gx2v_vars (only on top of Q4_GX_B=w0)
 
     /// the image fn_expert_gx2 / fn_expert_gxgu come from
     fn image(p: Pexp) []const u8 {
         if (p.pre32) return kb.expert_gxp32[0..];
         if (p.btab != 0) return gxb_vars[p.btab - 1].img;
         return if (p.pf) kb.expert_gxpf[0..] else kb.expert_gx[0..];
+    }
+    /// the image fn_expert_gx2 comes from: a Q4_GX2V variant's, else image()
+    fn image2(p: Pexp) []const u8 {
+        if (p.gx2v != 0) return gx2v_vars[p.gx2v - 1].img;
+        return p.image();
+    }
+    /// 16-column blocks a fn_expert_gx2 sub-group owns (2 with the GX2N images)
+    fn gx2Blocks(p: Pexp) u32 {
+        return if (p.gx2v != 0 and gx2v_vars[p.gx2v - 1].n2) 2 else 1;
     }
 };
 pub var pexp: Pexp = .{};
@@ -2426,6 +2644,51 @@ fn gxbRan() void {
     inline for (gxb_vars, 0..) |gv, i| if (pexp.btab == i + 1) dv.ran(gv.mark);
 }
 
+/// Q4_GX2V's variants (Pexp.gx2v; fn_expert.cl GXA1 / GX2N): fn_expert_gx2 (the prompt experts' down GEMM) from an
+/// image built on w0's, every one w0's sums op for op (the same bits); fn_expert_gxgu stays w0's. The env value, the
+/// image, its PATH-RAN marker, whether a sub-group owns two column blocks (the grid's x halves).
+///   a: the A tiles one k32 group ahead in registers; n2: two column blocks a sub-group (A shared, half the
+///   work-groups); n2a: both; g / ga: w0 / a in 128-register mode (twice the resident threads, no spills at 128).
+const gx2v_vars = [_]struct { name: []const u8, img: []const u8, mark: []const u8, n2: bool }{
+    .{ .name = "a", .img = kb.expert_gxbtw0a[0..], .mark = "gx2v_a", .n2 = false },
+    .{ .name = "n2", .img = kb.expert_gxbtw0n[0..], .mark = "gx2v_n2", .n2 = true },
+    .{ .name = "n2a", .img = kb.expert_gxbtw0na[0..], .mark = "gx2v_n2a", .n2 = true },
+    .{ .name = "g", .img = kb.expert_gxbtw0g[0..], .mark = "gx2v_g", .n2 = false },
+    .{ .name = "ga", .img = kb.expert_gxbtw0ag[0..], .mark = "gx2v_ga", .n2 = false },
+};
+
+/// Q4_GX2V: unset or "0" off; else one of gx2v_vars, only with Q4_GX_B=w0 (its base) and without Q4_GX_PRE32
+/// (an unknown value or another base: off, with a message; the window's marker check then shows MISSING)
+fn gx2vSel(btab: u8, pre32: bool) u8 {
+    const v = std.mem.span(std.c.getenv("Q4_GX2V") orelse return 0);
+    if (std.mem.eql(u8, v, "0")) return 0;
+    const w0 = for (gxb_vars, 0..) |gv, i| {
+        if (std.mem.eql(u8, gv.name, "w0")) break i + 1;
+    } else unreachable;
+    if (btab != w0 or pre32) {
+        std.debug.print("Q4_GX2V={s}: needs Q4_GX_B=w0 (and no Q4_GX_PRE32); off\n", .{v});
+        return 0;
+    }
+    for (gx2v_vars, 0..) |gv, i| if (std.mem.eql(u8, v, gv.name)) return @intCast(i + 1);
+    std.debug.print("Q4_GX2V={s}: no such variant (a, n2, n2a, g, ga); off\n", .{v});
+    return 0;
+}
+
+/// fn_expert_gx2's launch (launchExpertY's arguments): with a two-block Q4_GX2V image, half the x work-groups an item;
+/// PATH-RAN gx2v_<variant>
+fn launchGx2(d: *dv.Dev, k: ze.H, p: *const l1.ExpMat, xdev: *anyopaque, x_stride: u32, members: *anyopaque,
+    items: *anyopaque, out_base: *anyopaque, out: *anyopaque, dlut: *anyopaque, item_count: u32, ny: u32) !void {
+    if (pexp.gx2v != 0) inline for (gx2v_vars, 0..) |gv, i| if (pexp.gx2v == i + 1) dv.ran(gv.mark);
+    const bpw: u32 = 8 * pexp.gx2Blocks();
+    const wgs: u32 = @intCast((p.n / 16 + bpw - 1) / bpw);
+    try d.launch(k, .{ .x = item_count * wgs, .y = ny }, .{
+        xdev, x_stride, members, items, out_base,
+        p.w, p.bases, p.abs_rows, p.abs_bytes, dlut, out,
+        @as(u32, @intCast(p.n)), @as(u32, @intCast(p.k)), @as(u32, @intCast(p.k / 32)),
+        wgs, @as(f32, 0), p.gsc, item_count,
+    });
+}
+
 fn envOn(name: [*:0]const u8) bool {
     return envDef(name, false);
 }
@@ -2448,15 +2711,87 @@ fn ranPd() void {
     }
 }
 
+/// Q4_EXP_UNION's row buckets: plans of 1..UST_ROWS - 1 rows, and UST_ROWS or more
+const UST_ROWS: usize = 17;
+/// Q4_EXP_UNION=1: the distinct routed experts each card's plans held, per row count (the decode experts' bytes a card
+/// a layer = that count x an expert's 2.718 MB), the trunk's 48 layers and the MTP head apart. One line a row count a
+/// card, then the cards side by side (EP balance: the experts' time is the busiest card's). No-op when off.
+fn unionReport(g: *Gen4) !void {
+    if (g.cd[0].kustat == null) return;
+    const n = UST_ROWS * (NLY + 1) * 3;
+    const buf = try gpa.alloc(u32, n);
+    defer gpa.free(buf);
+    var mean: [4][UST_ROWS]f64 = @splat(@splat(0));
+    var plans: [UST_ROWS]u64 = @splat(0);
+    for (0..R) |r| {
+        const d = g.dev(r);
+        try d.sync();
+        try d.read(g.cd[r].ustat.?, std.mem.sliceAsBytes(buf));
+        for (0..UST_ROWS) |b| {
+            var dist: u64 = 0;
+            var pairs: u64 = 0;
+            var calls: u64 = 0;
+            var lmax: f64 = 0;
+            var head: f64 = 0;
+            for (0..NLY + 1) |li| {
+                const o = (b * (NLY + 1) + li) * 3;
+                if (buf[o + 2] == 0) continue;
+                const m = @as(f64, @floatFromInt(buf[o])) / @as(f64, @floatFromInt(buf[o + 2]));
+                if (li == NLY) {
+                    head = m;
+                    continue;
+                }
+                dist += buf[o];
+                pairs += buf[o + 1];
+                calls += buf[o + 2];
+                lmax = @max(lmax, m);
+            }
+            if (calls == 0) continue;
+            const cf: f64 = @floatFromInt(calls);
+            mean[r][b] = @as(f64, @floatFromInt(dist)) / cf;
+            plans[b] = calls / NLY;
+            std.debug.print("exp-union rows {d}{s}: card {d}: {d:.2} distinct experts a layer (max layer {d:.2}), {d:.2} pairs, {d} plans a layer; head {d:.2}; {d:.1} MB a step of expert bytes\n", .{
+                b + 1, if (b + 1 == UST_ROWS) "+" else "", r, mean[r][b], lmax, @as(f64, @floatFromInt(pairs)) / cf, calls / NLY, head, mean[r][b] * NLY * 2.718,
+            });
+        }
+    }
+    for (0..UST_ROWS) |b| if (plans[b] != 0) {
+        var mx: f64 = 0;
+        var sum: f64 = 0;
+        for (0..R) |r| {
+            mx = @max(mx, mean[r][b]);
+            sum += mean[r][b];
+        }
+        std.debug.print("exp-union rows {d}: cards {d:.2} / {d:.2} / {d:.2} / {d:.2}, mean {d:.2}, busiest {d:.2} ({d:.2}x the mean)\n", .{ b + 1, mean[0][b], mean[1][b], mean[2][b], mean[3][b], sum / 4, mx, mx / @max(1e-9, sum / 4) });
+    };
+}
+
 /// d.k.attn_decode's grid y: ATT_QPARTS sub-groups a slice, or one a query head (Q4_ATTN_PD=<D>h)
 fn attnParts() u32 {
     return if (dv.attnPdHead()) @as(u32, @intCast(AQ_L)) else ATT_QPARTS;
 }
 
-/// A chunk's attention, T rows a pass: the slices (attn_decode, or attn_pf when `pf`), then attn_merge.
-fn attnSlicesRun(d: *dv.Dev, a: dv.AttnA, q: *const l1.Qsa, mtl: *anyopaque, rows: usize, ns: usize, sparse: bool, pf: bool) !void {
-    if (pf) dv.ran("pf_attn") else ranPd();
-    if (pf and pf_whole) {
+/// The decode attention slices (rows `n`, `ns` slices) through attn_decode_wg<H> when Q4_ATTN_WG picked one (grid y:
+/// AQ_L / H head groups, the kernel's own work-group), else d.k.attn_decode (attnParts); the same arguments.
+fn attnSlicesLaunch(d: *dv.Dev, ns: usize, n: usize, args: anytype) !void {
+    if (d.k.attn_wg) |k| {
+        switch (dv.attn_wg) {
+            6 => dv.ran("attn_wg6"),
+            3 => dv.ran("attn_wg3"),
+            else => dv.ran("attn_wg2"),
+        }
+        return d.launch(k, .{ .x = @intCast(ns), .y = @intCast(AQ_L / dv.attn_wg), .z = @intCast(n) }, args);
+    }
+    ranPd();
+    return d.launch(d.k.attn_decode, .{ .x = @intCast(ns), .y = attnParts(), .z = @intCast(n) }, args);
+}
+
+/// A chunk's attention, T rows a pass: the slices (attn_decode, or attn_pf when `pf`), then attn_merge. `xg`: the card's
+/// expert gather plane (Q4_PF_ROWS's partials), or null.
+fn attnSlicesRun(d: *dv.Dev, a: dv.AttnA, q: *const l1.Qsa, mtl: *anyopaque, rows: usize, ns: usize, sparse: bool, pf: bool, xg: ?*anyopaque) !void {
+    if (pf) dv.ran("pf_attn");
+    if (!(pf and pf_whole)) return attnSlicesRange(d, a, q, mtl, 0, rows, ns, sparse, pf, xg);
+    {
         // Q4_PF_WHOLE: every row of the chunk in one attn_pf and one attn_merge (the T-row passes ran 9 x 64 work-groups
         // a launch, a little over one wave at 256 registers); each work-group's rows, keys and order are a pass's
         dv.ran("pf_whole");
@@ -2469,9 +2804,39 @@ fn attnSlicesRun(d: *dv.Dev, a: dv.AttnA, q: *const l1.Qsa, mtl: *anyopaque, row
             @as(?*anyopaque, null), a.pos, if (sparse) q.ids else null, if (sparse) q.nkr else null, if (sparse) q.spr else null,
         });
     }
-    var r0: usize = 0;
-    while (r0 < rows) : (r0 += T) {
-        const n = @min(T, rows - r0);
+}
+
+/// Q4_PF_ROWS: the attention partials (PO, then PM, PL) for `n` rows a pass inside the expert gather plane xg.
+const PfParts = struct { n: usize, pm: *anyopaque, pl: *anyopaque, po: *anyopaque };
+
+/// Q4_PF_ROWS=P: where attn_pf's passes of up to P rows keep their partials, or null (the T-row passes): xg, the card's
+/// expert gather plane, [TMAX * TOPK][HID] fp16, written by exp_gather_b and read by the gx GEMMs of a prompt chunk's
+/// MoE only. A card's work runs in order on its one compute queue (attention between one layer's MoE and the next's),
+/// no copy engine or peer touches xg, and the merge of a pass reads its partials before the next pass writes them, as
+/// in the T-row loop: no page of the KV pool. The pass the largest multiple of T up to P whose partials fit (the slice
+/// count ns at this context); none past T: null.
+fn pfParts(xg: ?*anyopaque, ns: usize) ?PfParts {
+    const p = xg orelse return null;
+    const fit = pcut.pfFit(pf_rows, T, XG_BYTES, AQ_L, ns);
+    if (fit == 0) return null;
+    const l = pcut.pfLayout(fit, AQ_L, ns);
+    return .{ .n = fit, .po = dv.off(p, l.po), .pm = dv.off(p, l.pm), .pl = dv.off(p, l.pl) };
+}
+
+/// Rows [row0, row0 + rows) of a chunk's attention (attnSlicesRun's T-row passes, or Q4_PF_ROWS's longer ones for
+/// attn_pf): each pass's slices, then its merge, the offsets of its rows as the T-row loop takes them. Every row's
+/// work-groups, keys and order are a T-row pass's (Q4_PF_WHOLE's argument): attn_pf's bits at any pass length and any
+/// row0 (Q4_ATT_OVL's quarters).
+fn attnSlicesRange(d: *dv.Dev, a: dv.AttnA, q: *const l1.Qsa, mtl: *anyopaque, row0: usize, rows: usize, ns: usize, sparse: bool, pf: bool, xg: ?*anyopaque) !void {
+    const pp: ?PfParts = if (pf) pfParts(xg, ns) else null;
+    if (pp != null) dv.ran("pf_rows");
+    const step = if (pp) |p| p.n else T;
+    const pm = if (pp) |p| p.pm else a.pm;
+    const pl = if (pp) |p| p.pl else a.pl;
+    const pa = if (pp) |p| p.po else a.po;
+    var r0: usize = row0;
+    while (r0 < row0 + rows) : (r0 += step) {
+        const n = @min(step, row0 + rows - r0);
         const qo = dv.off(a.q, r0 * AQ_L * 256 * 2);
         const yo = dv.off(a.y, r0 * AQ_L * 256 * 2);
         const po = dv.off(a.pos, r0 * 4);
@@ -2482,15 +2847,15 @@ fn attnSlicesRun(d: *dv.Dev, a: dv.AttnA, q: *const l1.Qsa, mtl: *anyopaque, row
         if (pf) {
             // one work-group of 2 sub-groups a (slice, K/V head, row): all 6 heads, half the dims each
             try d.launch(d.k.attn_pf, .{ .x = @intCast(ns), .y = 1, .z = @intCast(n) }, .{
-                qo, a.pm, a.pl, a.po, @as(i32, @intCast(ns)), @as(f32, 1.0 / 16.0),
+                qo, pm, pl, pa, @as(i32, @intCast(ns)), @as(f32, 1.0 / 16.0),
                 mt, po, ids, nkr, spr, @as(i32, pf_attn),
             });
-        } else try d.launch(d.k.attn_decode, .{ .x = @intCast(ns), .y = attnParts(), .z = @intCast(n) }, .{
+        } else try attnSlicesLaunch(d, ns, n, .{
             qo, a.kc, a.vc, a.pm, a.pl, a.po, @as(i32, 0), @as(i32, @intCast(ns)), @as(f32, 1.0 / 16.0),
             @as(?*anyopaque, null), mt, po, @as(i32, 0), ids, nkr, spr,
         });
         try d.launch(d.k.attn_merge, .{ .x = AQ_L, .y = @intCast(n) }, .{
-            a.pm, a.pl, a.po, yo, @as(i32, 0), @as(i32, @intCast(ns)),
+            pm, pl, pa, yo, @as(i32, 0), @as(i32, @intCast(ns)),
             @as(?*anyopaque, null), po, ids, nkr, spr,
         });
     }
@@ -2504,9 +2869,9 @@ fn pfCheck(d: *dv.Dev, a: dv.AttnA, q: *const l1.Qsa, mtl: *anyopaque, li: usize
     defer gpa.free(ref);
     const got = try gpa.alloc(u16, n);
     defer gpa.free(got);
-    try attnSlicesRun(d, a, q, mtl, rows, ns, sparse, false);
+    try attnSlicesRun(d, a, q, mtl, rows, ns, sparse, false, null);
     try d.read(a.y, std.mem.sliceAsBytes(ref));
-    try attnSlicesRun(d, a, q, mtl, rows, ns, sparse, true);
+    try attnSlicesRun(d, a, q, mtl, rows, ns, sparse, true, null);
     try d.read(a.y, std.mem.sliceAsBytes(got));
     var nsp: usize = 0; // rows that attend to their indexer's selection (SPR set); the rest are dense
     if (sparse) {
@@ -2651,12 +3016,13 @@ fn moeCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
             dv.ran("topk_sg");
             try d.launch(cd.ktopsg, .{ .x = @intCast((rows + 7) / 8) }, .{ cd.logits, @as(u32, NEP), @as(u32, NE), @as(u32, TOPK), @as(u32, SLOTS), cd.pick, cd.wts, @as(u32, 1), @as(u32, @intCast(rows)) });
         } else try d.launch(cd.ktop, .{ .x = @intCast(rows) }, .{ cd.logits, @as(u32, NEP), @as(u32, NE), @as(u32, TOPK), @as(u32, SLOTS), cd.pick, cd.wts, @as(u32, 1) });
-        if (l1.plan_scan) dv.ran("plan_scan");
+        if (l1.plan_scan) dv.ran("plan_scan") else dv.ran("plan_serial");
         try d.launch(dr.plan[r], .{ .x = 1 }, .{
             cd.pick, cd.wts, @as(u32, @intCast(rows)), @as(u32, TOPK), @as(u32, SLOTS), @as(u32, @intCast(r * NLOC512)), @as(u32, NLOC512), maxitems,
             tp.items[r], tp.members[r], tp.obd[r], dr.rs[r], dr.rw[r],
         });
     }
+    if (cd.kustat) |k| try d.launch(k, .{ .x = 1 }, .{ tp.items[r], maxitems, cd.ustat.?, @as(u32, @intCast(@min(rows, UST_ROWS) - 1)) * @as(u32, NLY + 1) + @as(u32, @intCast(li)) });
     const gm = expView(g, r, li, 0);
     const um = expView(g, r, li, 1);
     const dm_ = expView(g, r, li, 2);
@@ -2700,7 +3066,7 @@ fn moeCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
         if (ek == cd.kgemm32 and cd.kgx != null) {
             dv.ran("exp_gx");
             if (gx64()) dv.ran("exp_gx64");
-            if (cd.xg == null) cd.xg = try d.alloc(TMAX * TOPK * HID * 2);
+            if (cd.xg == null) cd.xg = try d.alloc(XG_BYTES);
             const pairs: u32 = @intCast(rows * TOPK);
             if (cd.kxgatherb) |kg| {
                 // exp_gather_p's pairs, 8 a work-group, a row's loads all issued before its stores
@@ -2728,12 +3094,14 @@ fn moeCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
                     tp.dlut[r], tp.actd[r], @as(u32, @intCast(gm.n)), @as(u32, @intCast(gm.k)), @as(u32, @intCast(gm.k / 32)), wgs, maxitems,
                 });
             } else {
-                const kx = if (cd.kgx2) |k2| blk: {
+                if (cd.kgx2) |k2| {
                     dv.ran("gx2");
-                    break :blk k2;
-                } else cd.kgx;
-                try l1.launchExpertY(d, kx, &gm, cd.xg.?, @intCast(HID), tp.members[r], tp.items[r], tp.obd[r], tp.gbuf[r], tp.dlut[r], maxitems, ny);
-                try l1.launchExpertY(d, kx, &um, cd.xg.?, @intCast(HID), tp.members[r], tp.items[r], tp.obd[r], tp.ubuf[r], tp.dlut[r], maxitems, ny);
+                    try launchGx2(d, k2, &gm, cd.xg.?, @intCast(HID), tp.members[r], tp.items[r], tp.obd[r], tp.gbuf[r], tp.dlut[r], maxitems, ny);
+                    try launchGx2(d, k2, &um, cd.xg.?, @intCast(HID), tp.members[r], tp.items[r], tp.obd[r], tp.ubuf[r], tp.dlut[r], maxitems, ny);
+                } else {
+                    try l1.launchExpertY(d, cd.kgx, &gm, cd.xg.?, @intCast(HID), tp.members[r], tp.items[r], tp.obd[r], tp.gbuf[r], tp.dlut[r], maxitems, ny);
+                    try l1.launchExpertY(d, cd.kgx, &um, cd.xg.?, @intCast(HID), tp.members[r], tp.items[r], tp.obd[r], tp.ubuf[r], tp.dlut[r], maxitems, ny);
+                }
             }
         } else {
             try l1.launchExpertY(d, ek, &gm, tp.x16[r], @intCast(HID), tp.members[r], tp.items[r], tp.obd[r], tp.gbuf[r], tp.dlut[r], maxitems, ny);
@@ -2756,8 +3124,10 @@ fn moeCard(g: *Gen4, r: usize, li: usize, rows: usize) !void {
         if (ek == cd.kgemm32) if (cd.kshadow) |sk| try l1.launchExpertY(d, sk, &dm_, tp.actd[r], @intCast(MOE), tp.slotd[r], tp.items[r], tp.obd[r], tp.ey[r], tp.dlut[r], maxitems, cd.gemm32_y);
         // fn_expert_gx reads actd's rows in pair order directly (slotd is the identity)
         const dk = if (ek == cd.kgemm32 and cd.kgx != null) (cd.kgx2 orelse cd.kgx) else ek;
-        if (ek == cd.kgemm32 and cd.kgx != null and cd.kgx2 != null) dv.ran("gx2");
-        try l1.launchExpertY(d, dk, &dm_, tp.actd[r], @intCast(MOE), tp.slotd[r], tp.items[r], tp.obd[r], tp.ey[r], tp.dlut[r], maxitems, if (ek == cd.kgemm32) cd.gemm32_y else 1);
+        if (ek == cd.kgemm32 and cd.kgx != null and cd.kgx2 != null) {
+            dv.ran("gx2");
+            try launchGx2(d, dk, &dm_, tp.actd[r], @intCast(MOE), tp.slotd[r], tp.items[r], tp.obd[r], tp.ey[r], tp.dlut[r], maxitems, cd.gemm32_y);
+        } else try l1.launchExpertY(d, dk, &dm_, tp.actd[r], @intCast(MOE), tp.slotd[r], tp.items[r], tp.obd[r], tp.ey[r], tp.dlut[r], maxitems, if (ek == cd.kgemm32) cd.gemm32_y else 1);
     }
     const part = sendBuf(g, r);
     // the shared expert's slice: 160 gate/up rows, the matching 160 columns of down
@@ -3187,6 +3557,7 @@ fn seqShard(g: *Gen4, rows: usize, pos0: usize, want: usize) !void {
     const host = pf_host and dv.kp.dev != null;
     var th: [NLY + 1]i64 = undefined;
     const t0 = l1.nowNs();
+    var ro_done = false;
     for (0..NLY) |li| {
         defer if (host) {
             th[li] = l1.nowNs();
@@ -3195,13 +3566,17 @@ fn seqShard(g: *Gen4, rows: usize, pos0: usize, want: usize) !void {
             try agRows(g, rows, hPlanes(g), WIDE * 2);
             if (ple_hq != .off and p.mode == .stream and !g.plerun) try pleLayer1Hq(g, p, rows, views) else try pleLayer1B(g, p, rows, null);
         };
-        for (0..R) |r| try dv.hcReadout(g.dev(r), views[r], g.layers[li][r].dA, rq, true);
+        // Q4_RS_SUB: the previous MoE reduce-scatter's sub-blocks ran this layer's readout already (wbSub)
+        if (!ro_done) for (0..R) |r| try dv.hcReadout(g.dev(r), views[r], g.layers[li][r].dA, rq, true);
+        ro_done = false;
         try agMixed(g, rows, ov);
         for (0..R) |r| {
             if (l1.isAttnLayer(li)) try attnCard(g, r, li, rows, pos0) else try gdnCard(g, r, li, rows);
         }
         try rsBranch(g, rows, ov, out);
-        for (0..R) |r| {
+        if (lastSub(g) > 1) {
+            for (0..R) |r| try wbSub(g, r, rq, g.layers[li][r].dM, g.layers[li][r].dM, g.tp.x16[r]);
+        } else for (0..R) |r| {
             const d = g.dev(r);
             if (sum4) try dv.hcWritebackSum4(d, views[r], g.layers[li][r].dM, rq, slotRows(g, r, rq)) else try dv.hcWriteback(d, views[r], g.layers[li][r].dM, rq);
             try dv.hcReadoutX(d, views[r], g.layers[li][r].dM, rq, true, g.tp.x16[r]);
@@ -3210,7 +3585,16 @@ fn seqShard(g: *Gen4, rows: usize, pos0: usize, want: usize) !void {
         for (0..R) |r| try moeCard(g, r, li, rows);
         if (exp_hist) |ph| if (ph == pos0) try expHist(g, li, rows);
         try rsBranch(g, rows, ov, out);
-        for (0..R) |r| {
+        if (lastSub(g) > 1) {
+            // the next layer's readout with each sub-block, unless it is the last layer (the head's readout follows the
+            // h all-gather) or layer 1's PLE comes between (it rewrites h first)
+            const fuse = li + 1 < NLY and !(li + 1 == 1 and g.ple != null);
+            for (0..R) |r| {
+                const nx = if (li + 1 < NLY) g.layers[li + 1][r].dA else g.mixW[r];
+                try wbSub(g, r, rq, nx, if (fuse) nx else null, null);
+            }
+            ro_done = fuse;
+        } else for (0..R) |r| {
             const nx = if (li + 1 < NLY) g.layers[li + 1][r].dA else g.mixW[r];
             if (sum4) try dv.hcWritebackSum4(g.dev(r), views[r], nx, rq, slotRows(g, r, rq)) else try dv.hcWriteback(g.dev(r), views[r], nx, rq);
         }
@@ -3243,7 +3627,11 @@ fn agMixed(g: *Gen4, rows: usize, ov: Povl) !void {
 /// seqShard's reduce-scatter into the branch planes: exchangeRs, or under Q4_POVL rsCe; out null (Q4_WB_SUM4): either
 /// stops at its waits and the writeback sums the round's four slots (slotRows: where both put them).
 fn rsBranch(g: *Gen4, rows: usize, ov: Povl, out: ?[R]*anyopaque) !void {
-    if (ov == .off) return exchangeRs(g, rows, out);
+    if (ov == .off) {
+        try exchangeRs(g, rows, out);
+        g.psub[g.xr - 1] = 0; // whole (lastSub)
+        return;
+    }
     try rsCe(g, rows, out, ov == .slab);
     g.ovl = null;
 }
@@ -3961,10 +4349,9 @@ fn attnMulti(g: *Gen4, r: usize, li: usize, bt: []const Row) !void {
         try d.launch(q.k_pool_t, .{ .x = @intCast(B) }, .{ mt, gk, cd.aa.invf, @as(i32, 0), cd.aa.pos, q.ring });
         if (q.k_scores_tw != null) {
             dv.ran("qsa_scores_tw");
-            try d.launch(q.k_scores_tw, .{ .x = @intCast(B), .y = @intCast(q.winY()) }, .{ q.iq, mt, q.sc, @as(i32, @intCast(q.maxblocks)), @as(i32, 0), cd.aa.pos });
+            try d.launch(q.k_scores_tw, .{ .x = @intCast(B), .y = @intCast(q.winYn(B)) }, .{ q.iq, mt, q.sc, @as(i32, @intCast(q.maxblocks)), @as(i32, 0), cd.aa.pos });
         } else try d.launch(q.k_scores_t, .{ .x = @intCast(B), .y = @intCast(ys) }, .{ q.iq, mt, q.sc, @as(i32, @intCast(q.maxblocks)), @as(i32, 0), cd.aa.pos });
-        l1.Qsa.ranSel();
-        try d.launch(q.k_select, .{ .x = @intCast(B) }, .{ q.sc, q.ids, q.nkr, q.spr, @as(i32, @intCast(q.maxblocks)), @as(i32, 0), cd.aa.pos });
+        try d.launch(q.selK(B), .{ .x = @intCast(B) }, .{ q.sc, q.ids, q.nkr, q.spr, @as(i32, @intCast(q.maxblocks)), @as(i32, 0), cd.aa.pos });
     } else if (q.on) for (bt, 0..) |row, b| {
         if (wf[b] != b) continue;
         const w: usize = ww[b];
@@ -3981,10 +4368,9 @@ fn attnMulti(g: *Gen4, r: usize, li: usize, bt: []const Row) !void {
         try d.launch(q.k_pool, .{ .x = @intCast(w) }, .{ ikc, gk, cd.aa.invf, pooled, @as(i32, 0), po, mo, @as(?*anyopaque, null), q.ring });
         if (q.k_scores_w != null) {
             dv.ran("qsa_scores_w");
-            try d.launch(q.k_scores_w, .{ .x = @intCast(w), .y = @intCast(q.winY()) }, .{ iq, pooled, q.sc, @as(i32, @intCast(q.maxblocks)), @as(i32, 0), po, wn });
+            try d.launch(q.k_scores_w, .{ .x = @intCast(w), .y = @intCast(q.winYn(w)) }, .{ iq, pooled, q.sc, @as(i32, @intCast(q.maxblocks)), @as(i32, 0), po, wn });
         } else try d.launch(q.k_scores, .{ .x = @intCast(w), .y = @intCast(ys) }, .{ iq, pooled, q.sc, @as(i32, @intCast(q.maxblocks)), @as(i32, 0), po });
-        l1.Qsa.ranSel();
-        try d.launch(q.k_select, .{ .x = @intCast(w) }, .{
+        try d.launch(q.selK(w), .{ .x = @intCast(w) }, .{
             q.sc, dv.off(q.ids, b * l1.QSA_IDW * 4), dv.off(q.nkr, b * 4), dv.off(q.spr, b * 4), @as(i32, @intCast(q.maxblocks)), @as(i32, 0), po,
         });
     };
@@ -4007,8 +4393,7 @@ fn attnMulti(g: *Gen4, r: usize, li: usize, bt: []const Row) !void {
     const ids: ?*anyopaque = if (q.on) q.ids else null;
     const nkr: ?*anyopaque = if (q.on) q.nkr else null;
     const spr: ?*anyopaque = if (q.on) q.spr else null;
-    ranPd();
-    try d.launch(d.k.attn_decode, .{ .x = @intCast(ns), .y = attnParts(), .z = @intCast(B) }, .{
+    try attnSlicesLaunch(d, ns, B, .{
         a.q, a.p, a.p, a.pm, a.pl, a.po, @as(i32, 0), @as(i32, @intCast(ns)), @as(f32, 1.0 / 16.0),
         @as(?*anyopaque, null), mt, a.pos, @as(i32, 0), ids, nkr, spr,
     });
@@ -5743,6 +6128,7 @@ fn runMtp(g: *Gen4, tok: anytype, base: []const u8, k: usize, steps: usize) !voi
             std.debug.print("\n", .{});
             std.debug.print("TREE PROBE: {d} rounds, {d} with a rejected draft; a top-2 branch at depths 1-2 holds the trunk's token in {d}: >= {d:.3} more tokens a round (one row each, before the branch's own drafts)\n", .{ rounds, nrej, top2, @as(f64, @floatFromInt(top2)) / @as(f64, @floatFromInt(@max(1, rounds * N))) });
         }
+        try unionReport(g);
     }
     std.debug.print("MTP {s}: {d} streams, k={d}, {d} steps, {d} tokens differ from plain greedy\n", .{ if (bad == 0) "PASS" else "FAIL", N, k, steps, bad });
 }
@@ -6537,6 +6923,8 @@ pub fn runGen4() !void {
     }
     // the dense GEMM probe opens card 0 alone: no model, no pool
     if (std.c.getenv("Q4_XMX_PROBE") != null) return runXmxProbe();
+    // fn-hcgemv: the decode HC readout's kernels, card 0 alone (qwen4exp_hcprobe.zig)
+    if (std.c.getenv("Q4_HC_PROBE") != null) return @import("qwen4exp_hcprobe.zig").run();
     if (std.c.getenv("Q4_CTX")) |v| l1.setContext(std.fmt.parseInt(usize, std.mem.span(v), 10) catch 4096);
     const t0 = l1.nowNs();
     var c = try ck.Ck.open(gpa, l1.MODEL);

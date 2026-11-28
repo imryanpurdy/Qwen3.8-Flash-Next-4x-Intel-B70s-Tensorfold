@@ -1258,6 +1258,7 @@ inline float2 gx_scales_w(bool anyabs, uint base, uint ord, uint nib, __local co
   return gx_scales((uchar)base, ord, (uchar)nib, lut_s, abs_bytes, cols, g);
 }
 
+
 __attribute__((always_inline)) inline void gx2_pass_w(const uint nt, uint r0, uint cnt, uint k, uint x_stride, uint n,
                                                      uint cb, uint lane, uint ob, uint cols, uchar base, uint ord,
                                                      float gs, __global const uchar *wp, __global const uchar *abs_bytes,
@@ -1316,9 +1317,223 @@ __attribute__((always_inline)) inline void gx2_pass_w(const uint nt, uint r0, ui
     }
   }
 }
+
+#ifdef GX2N
+#ifndef GXU
+#error "GX2N: with GXW and GXU"
+#endif
+// GX2N (the fn_expert_gxbtw0n / w0na images, Q4_GX2V=n2 / n2a; with GXW; the same bits): fn_expert_gx2's sub-group
+// owns two adjacent 16-column blocks cb0, cb0 + 1 (their weights are back to back: [e][cb][groups][272]) instead of
+// one, so each k16's A tiles (one pair of 2D reads a k32 group) feed 2 x nt DPAS instead of nt, both blocks' next
+// groups load together, and the grid is half the work-groups (half the dead y groups, half the LUT / table prologues).
+// fn_expert_gxgu does the same with gate and up. Per output element (block m, row, column): k ascending, a DPAS from
+// zero a k16, acc = fma(partial, scale, acc), x the block's weight_scale_2: gx2_pass_w's arithmetic op for op.
+// acc 2 x GXT float8 = 64 GRF (gxgu's).
+__attribute__((always_inline)) inline void gx2_pass_w2(const uint nt, uint r0, uint cnt, uint k, uint x_stride, uint n,
+                                                      uint cb0, uint lane, uint ob, uint cols, __private const uint *bu,
+                                                      __private const uint *ord, __private const float *gs,
+                                                      __global const uchar *__private const *wp,
+                                                      __global const uchar *abs_bytes, __global const ushort *xa,
+                                                      __local const float *lut_s, __global float *out GX_BT_PARAM,
+                                                      __private const bool *anyabs) {
+  float8 acc[2][GXT];
+#pragma unroll
+  for (uint m = 0; m < 2; m++)
+#pragma unroll
+    for (uint h = 0; h < GXT; h++) acc[m][h] = 0.0f;
+  const uint ns = k / 128u, groups = k / 32u;
+  uint4 wq[2];
+  uint nq[2];
+#pragma unroll
+  for (uint m = 0; m < 2; m++) gx_wload1(&wq[m], &nq[m], wp[m], 0u, lane);
+  for (uint s = 0; s < ns; s++) {
+    if (s + 2u < ns) {
+#pragma unroll
+      for (uint m = 0; m < 2; m++) gx_wpref(wp[m], s + 1u);
+    }
+#pragma unroll
+    for (uint gg = 0; gg < 4; gg++) {
+      const uint g = s * 4u + gg;
+      uint4 wn[2];
+      uint nn[2];
+      if (g + 1u < groups) {
+#pragma unroll
+        for (uint m = 0; m < 2; m++) gx_wload1(&wn[m], &nn[m], wp[m], g + 1u, lane);
+      }
+      float2 sc[2];
+#pragma unroll
+      for (uint m = 0; m < 2; m++) sc[m] = gx_scales_w(anyabs[m], bu[m], ord[m], nq[m], lut_s, abs_bytes, cols, g);
+      ushort a64[2][GXR];
+#pragma unroll
+      for (uint t = 0; t < 2; t++) gx_aread(a64[t], xa, k, cnt, x_stride, g * 32u + t * 16u, r0);
+#pragma unroll
+      for (uint t = 0; t < 2; t++) {
+#pragma unroll
+        for (uint m = 0; m < 2; m++) {
+          const int8 b = t ? GX_DEC16(wq[m].z, wq[m].w) : GX_DEC16(wq[m].x, wq[m].y);
+          const float sv = t ? sc[m].y : sc[m].x;
+#pragma unroll
+          for (uint h = 0; h < GXT; h++) {
+            if (h < nt) {
+              short8 a;
+#pragma unroll
+              for (uint q = 0; q < 8; q++) a[q] = as_short(a64[t][h * 8 + q]);
+              const float8 p = intel_sub_group_f16_f16_matrix_mad_k16(a, b, (float8)(0.0f));
+              acc[m][h] = fma(p, (float8)(sv), acc[m][h]);
+            }
+          }
+        }
+      }
+      if (g + 1u < groups) {
+#pragma unroll
+        for (uint m = 0; m < 2; m++) {
+          wq[m] = wn[m];
+          nq[m] = nn[m];
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (uint h = 0; h < GXT; h++) {
+    if (h >= nt) continue;
+#pragma unroll
+    for (uint m = 0; m < 2; m++) {
+      const float8 gv = acc[m][h] * gs[m];
+#pragma unroll
+      for (uint i = 0; i < 8; i++) {
+        const uint r = r0 + 8 * h + i;
+        if (r < cnt) out[(ulong)(ob + r) * n + (cb0 + m) * 16u + lane] = gv[i];
+      }
+    }
+  }
+}
 #endif
 
-#ifdef GXW
+#ifdef GXA1
+#ifndef GXU
+#error "GXA1: with GXW and GXU"
+#endif
+// GXA1 (the fn_expert_gxbtw0a / w0na / w0ag images, Q4_GX2V=a / n2a / ga; with GXW; the same bits): fn_expert_gx2's k32
+// groups with their A tiles read one group ahead into registers, so the two 2D block reads' latency runs under the
+// group before's decode, DPAS and folds. In w0 they issue right before the group's first DPAS and the sub-group waits
+// on them every group (its ISA: one sync.allwr on both 2D reads and the 16 table gathers, then the DPAS). Two buffers
+// alternate by name (gx2_pass_wa calls gx2_grp_a four times a slice: ab0 -> ab1, ab1 -> ab0, ...), so nothing is
+// copied (an indexed / selected buffer compiled to ~190 more movs a tier-3 slice). nbk (1, or 2 with GX2N) blocks share
+// the tiles as in gx2_pass_w2. Per output element: k ascending, a DPAS from zero a k16, acc = fma(partial, scale,
+// acc), x weight_scale_2: gx2_pass_w's arithmetic op for op, on the same A values (rows past the item read as zero).
+__attribute__((always_inline)) inline void gx2_grp_a(const uint nbk, const uint nt, const uint g, uint groups, uint k,
+                                                    uint cnt, uint x_stride, uint r0, uint cols, uint lane,
+                                                    __private float8 (*acc)[GXT], __private uint4 *wq, __private uint *nq,
+                                                    __private const uint *bu, __private const uint *ord,
+                                                    __global const uchar *__private const *wp,
+                                                    __global const uchar *abs_bytes, __global const ushort *xa,
+                                                    __local const float *lut_s, __private ushort (*cur)[GXR],
+                                                    __private ushort (*nxt)[GXR] GX_BT_PARAM,
+                                                    __private const bool *anyabs) {
+  uint4 wn[2];
+  uint nn[2];
+  if (g + 1u < groups) {
+#pragma unroll
+    for (uint m = 0; m < nbk; m++) gx_wload1(&wn[m], &nn[m], wp[m], g + 1u, lane);
+  }
+  float2 sc[2];
+#pragma unroll
+  for (uint m = 0; m < nbk; m++) sc[m] = gx_scales_w(anyabs[m], bu[m], ord[m], nq[m], lut_s, abs_bytes, cols, g);
+  if (g + 1u < groups) {
+#pragma unroll
+    for (uint t = 0; t < 2; t++) gx_aread(nxt[t], xa, k, cnt, x_stride, (g + 1u) * 32u + t * 16u, r0);
+  }
+#pragma unroll
+  for (uint t = 0; t < 2; t++) {
+#pragma unroll
+    for (uint m = 0; m < nbk; m++) {
+      const int8 b = t ? GX_DEC16(wq[m].z, wq[m].w) : GX_DEC16(wq[m].x, wq[m].y);
+      const float sv = t ? sc[m].y : sc[m].x;
+#pragma unroll
+      for (uint h = 0; h < GXT; h++) {
+        if (h < nt) {
+          short8 a;
+#pragma unroll
+          for (uint q = 0; q < 8; q++) a[q] = as_short(cur[t][h * 8 + q]);
+          const float8 p = intel_sub_group_f16_f16_matrix_mad_k16(a, b, (float8)(0.0f));
+          acc[m][h] = fma(p, (float8)(sv), acc[m][h]);
+        }
+      }
+    }
+  }
+  if (g + 1u < groups) {
+#pragma unroll
+    for (uint m = 0; m < nbk; m++) {
+      wq[m] = wn[m];
+      nq[m] = nn[m];
+    }
+  }
+}
+
+__attribute__((always_inline)) inline void gx2_pass_wa(const uint nbk, const uint nt, uint r0, uint cnt, uint k,
+                                                      uint x_stride, uint n, uint cb0, uint lane, uint ob, uint cols,
+                                                      __private const uint *bu, __private const uint *ord,
+                                                      __private const float *gs,
+                                                      __global const uchar *__private const *wp,
+                                                      __global const uchar *abs_bytes, __global const ushort *xa,
+                                                      __local const float *lut_s, __global float *out GX_BT_PARAM,
+                                                      __private const bool *anyabs) {
+  float8 acc[2][GXT];
+#pragma unroll
+  for (uint m = 0; m < 2; m++)
+#pragma unroll
+    for (uint h = 0; h < GXT; h++) acc[m][h] = 0.0f;
+  const uint ns = k / 128u, groups = k / 32u;
+  uint4 wq[2];
+  uint nq[2];
+#pragma unroll
+  for (uint m = 0; m < nbk; m++) gx_wload1(&wq[m], &nq[m], wp[m], 0u, lane);
+  ushort ab0[2][GXR], ab1[2][GXR];
+#pragma unroll
+  for (uint t = 0; t < 2; t++) gx_aread(ab0[t], xa, k, cnt, x_stride, t * 16u, r0);
+  for (uint s = 0; s < ns; s++) {
+    if (s + 2u < ns) {
+#pragma unroll
+      for (uint m = 0; m < nbk; m++) gx_wpref(wp[m], s + 1u);
+    }
+    gx2_grp_a(nbk, nt, s * 4u + 0u, groups, k, cnt, x_stride, r0, cols, lane, acc, wq, nq, bu, ord, wp, abs_bytes, xa, lut_s, ab0, ab1 GX_BT_ARG, anyabs);
+    gx2_grp_a(nbk, nt, s * 4u + 1u, groups, k, cnt, x_stride, r0, cols, lane, acc, wq, nq, bu, ord, wp, abs_bytes, xa, lut_s, ab1, ab0 GX_BT_ARG, anyabs);
+    gx2_grp_a(nbk, nt, s * 4u + 2u, groups, k, cnt, x_stride, r0, cols, lane, acc, wq, nq, bu, ord, wp, abs_bytes, xa, lut_s, ab0, ab1 GX_BT_ARG, anyabs);
+    gx2_grp_a(nbk, nt, s * 4u + 3u, groups, k, cnt, x_stride, r0, cols, lane, acc, wq, nq, bu, ord, wp, abs_bytes, xa, lut_s, ab1, ab0 GX_BT_ARG, anyabs);
+  }
+#pragma unroll
+  for (uint h = 0; h < GXT; h++) {
+    if (h >= nt) continue;
+#pragma unroll
+    for (uint m = 0; m < nbk; m++) {
+      const float8 gv = acc[m][h] * gs[m];
+#pragma unroll
+      for (uint i = 0; i < 8; i++) {
+        const uint r = r0 + 8 * h + i;
+        if (r < cnt) out[(ulong)(ob + r) * n + (cb0 + m) * 16u + lane] = gv[i];
+      }
+    }
+  }
+}
+
+// gx2_pass_wa for one block with gx2_pass_w's arguments (the one-block fn_expert_gx2 entry's GX2_PASS)
+__attribute__((always_inline)) inline void gx2_pass_wa1(const uint nt, uint r0, uint cnt, uint k, uint x_stride, uint n,
+                                                       uint cb, uint lane, uint ob, uint cols, uchar base, uint ord,
+                                                       float gs, __global const uchar *wp, __global const uchar *abs_bytes,
+                                                       __global const ushort *xa, __local const float *lut_s,
+                                                       __global float *out GX_BT_PARAM GX_ANY_PARAM) {
+  const uint bu1[2] = {base, base}, ord1[2] = {ord, ord};
+  const float gs1[2] = {gs, gs};
+  __global const uchar *wp1[2] = {wp, wp};
+  const bool any1[2] = {anyabs, anyabs};
+  gx2_pass_wa(1u, nt, r0, cnt, k, x_stride, n, cb, lane, ob, cols, bu1, ord1, gs1, wp1, abs_bytes, xa, lut_s, out GX_BT_ARG, any1);
+}
+#endif
+#endif
+
+#ifdef GXA1
+#define GX2_PASS gx2_pass_wa1
+#elif defined(GXW)
 #define GX2_PASS gx2_pass_w
 #else
 #define GX2_PASS gx2_pass
@@ -1338,6 +1553,8 @@ __attribute__((always_inline)) inline void gx2_pass_w(const uint nt, uint r0, ui
 // both k16 halves' A tiles of a k32 group read before its first DPAS (fn_expert_gx waits on each load where it is used).
 // GXB (the fn_expert_gxb / fn_expert_gxbr4 images, Q4_GX_B; with GXPF; the same bits): B from the SLM byte table above.
 // GXU / GXP0 / GXAP / GXW (the fn_expert_gxbtua / gxbtw / gxbtw0 images, Q4_GX_B=ua / w / w0; the same bits): above.
+// GX2N (Q4_GX2V=n2 / n2a): two blocks a sub-group (gx2_pass_w2); grid x = items * ceil(n / 16 / (2 SGW)).
+#ifndef GX2N
 __attribute__((intel_reqd_sub_group_size(SG))) __attribute__((reqd_work_group_size(WGL, 1, 1)))
 kernel void fn_expert_gx2(__global const ushort *x, uint x_stride, __global const uint *members,
                           __global const uint *items, __global const uint *out_base,
@@ -1390,6 +1607,79 @@ kernel void fn_expert_gx2(__global const ushort *x, uint x_stride, __global cons
 #endif
   }
 }
+#else
+#ifndef GXTIER
+#error "GX2N: with GXTIER"
+#endif
+// fn_expert_gx2 with GX2N: sub-group sg of work-group (it, j) owns blocks cb0 = 2 (j SGW + sg) and cb0 + 1; an odd last
+// block (n / 16 odd) runs alone through gx2_pass_w. The same arguments as the one-block form (wgs is the caller's
+// ceil(n / 16 / (2 SGW))).
+__attribute__((intel_reqd_sub_group_size(SG))) __attribute__((reqd_work_group_size(WGL, 1, 1)))
+kernel void fn_expert_gx2(__global const ushort *x, uint x_stride, __global const uint *members,
+                          __global const uint *items, __global const uint *out_base,
+                          __global const uchar *w, __global const uchar *bases,
+                          __global const ushort *abs_rows, __global const uchar *abs_bytes,
+                          __global const float *lut, __global float *out,
+                          uint n, uint k, uint groups, uint wgs, float gscale,
+                          __global const float *gscales, uint item_count) {
+  __local float lut_s[256];
+  const uint tid = get_local_id(0);
+  const uint lane = get_sub_group_local_id();
+  const uint sg = get_sub_group_id();
+  const uint it = get_group_id(0) / wgs;
+  const uint cnt = items[3 * it + 2];
+  GX_BT_DECL
+  if (get_group_id(1) * GXR >= cnt) return; // no pass of this item here: the whole work-group, before its barrier
+  const uint nblk = n / 16u;
+  const uint cb0 = ((get_group_id(0) % wgs) * SGW + sg) * 2u;
+  const uint nb2 = (cb0 + 1u < nblk) ? 2u : 1u; // blocks this sub-group owns (0 past the matrix: returns below)
+#ifdef GXP0
+  for (uint m = 0; m < nb2; m++)
+    if (cb0 + m < nblk) gx_wpref(w + ((ulong)items[3 * it] * nblk + cb0 + m) * (ulong)groups * 272u, 0u);
+#endif
+  for (uint i = tid; i < 256u; i += WGL) lut_s[i] = lut[i];
+  GX_BT_FILL
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const uint cols = k / 16u;
+  const uint e = items[3 * it];
+  const uint first = items[3 * it + 1];
+  const uint ob = out_base[it];
+  if (cb0 >= nblk) return;
+  float gs[2];
+  uint bu[2], ord[2];
+  bool anyabs[2];
+  __global const uchar *wp[2];
+#pragma unroll
+  for (uint m = 0; m < 2; m++) {
+    const uint cb = min(cb0 + m, nblk - 1u); // a lone last block: m = 1 mirrors it (never stored)
+    gs[m] = (gscales == 0) ? gscale : gscales[(ulong)e * nblk + cb];
+    wp[m] = w + ((ulong)e * nblk + cb) * (ulong)groups * 272u;
+    const uchar base = intel_sub_group_block_read_uc((__global uchar *)(bases + (ulong)e * n + cb * 16u));
+    bu[m] = base;
+    ord[m] = (base == ABS_BASE) ? abs_rows[(ulong)e * n + cb * 16u + lane] : 0;
+    anyabs[m] = sub_group_any(base == ABS_BASE);
+  }
+  __global const ushort *xa = x + (ulong)first * x_stride;
+  for (uint r0 = get_group_id(1) * GXR; r0 < cnt; r0 += GXR * get_num_groups(1)) {
+    const uint nt = min((cnt - r0 + 7u) / 8u, (uint)GXT); // the pass's live m8 tiles
+    if (nb2 == 2u) {
+#ifdef GXA1
+      if (nt == 1u) gx2_pass_wa(2u, 1u, r0, cnt, k, x_stride, n, cb0, lane, ob, cols, bu, ord, gs, wp, abs_bytes, xa, lut_s, out GX_BT_ARG, anyabs);
+      else if (nt == 2u) gx2_pass_wa(2u, 2u, r0, cnt, k, x_stride, n, cb0, lane, ob, cols, bu, ord, gs, wp, abs_bytes, xa, lut_s, out GX_BT_ARG, anyabs);
+      else if (nt == 3u) gx2_pass_wa(2u, 3u, r0, cnt, k, x_stride, n, cb0, lane, ob, cols, bu, ord, gs, wp, abs_bytes, xa, lut_s, out GX_BT_ARG, anyabs);
+      else gx2_pass_wa(2u, (uint)GXT, r0, cnt, k, x_stride, n, cb0, lane, ob, cols, bu, ord, gs, wp, abs_bytes, xa, lut_s, out GX_BT_ARG, anyabs);
+#else
+      if (nt == 1u) gx2_pass_w2(1u, r0, cnt, k, x_stride, n, cb0, lane, ob, cols, bu, ord, gs, wp, abs_bytes, xa, lut_s, out GX_BT_ARG, anyabs);
+      else if (nt == 2u) gx2_pass_w2(2u, r0, cnt, k, x_stride, n, cb0, lane, ob, cols, bu, ord, gs, wp, abs_bytes, xa, lut_s, out GX_BT_ARG, anyabs);
+      else if (nt == 3u) gx2_pass_w2(3u, r0, cnt, k, x_stride, n, cb0, lane, ob, cols, bu, ord, gs, wp, abs_bytes, xa, lut_s, out GX_BT_ARG, anyabs);
+      else gx2_pass_w2((uint)GXT, r0, cnt, k, x_stride, n, cb0, lane, ob, cols, bu, ord, gs, wp, abs_bytes, xa, lut_s, out GX_BT_ARG, anyabs);
+#endif
+    } else {
+      gx2_pass_w(nt, r0, cnt, k, x_stride, n, cb0, lane, ob, cols, (uchar)bu[0], ord[0], gs[0], wp[0], abs_bytes, xa, lut_s, out GX_BT_ARG, anyabs[0]);
+    }
+  }
+}
+#endif
 
 // fn_expert_gxgu's pass: rows r0 .. r0 + 8 nt - 1 of the item (nt live m8 tiles), gate and up summed and the swiglu
 // stored. GXTIER calls it with a constant nt (1 to GXT): the tile loops then hold no branch, so a k16's DPAS go out

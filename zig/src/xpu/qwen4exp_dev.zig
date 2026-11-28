@@ -62,6 +62,9 @@ pub const Kernels = struct {
     hc_premix_s: [2][2]ze.H = @splat(@splat(null)),
     hc_act324s: ze.H = null,
     hc_upmix_x4f: ze.H = null,
+    // fn-hcgemv (hcReadoutHcg): hc_pmk{KQ}x{MT} [KQ 1 / 2 / 4][MT 1 / 2], hc_upmix_x4{p,j}{MT} [p / j][MT 1 / 2]
+    hcg_pmk: [3][2]ze.H = @splat(@splat(null)),
+    hcg_up: [2][2]ze.H = @splat(@splat(null)),
     r16_bf: [3]ze.H = @splat(null), // lm_head (bf16 weights)
     r16_f16: [3]ze.H = @splat(null), // the router (fp16 weights)
     hc_writeback_norm: ze.H = null,
@@ -124,6 +127,7 @@ pub const Kernels = struct {
     gdn_state: ze.H = null,
     gdn_out: ze.H = null,
     attn_decode: ze.H = null,
+    attn_wg: ze.H = null, // TP4 images only: attn_decode_wg<H> (Q4_ATTN_WG), null when off
     attn_merge: ze.H = null,
     attn_pf: ze.H = null, // TP4 images only: a prompt chunk's attention slices on the XMX (decode.cl, Q4_PF_ATTN)
     attn_prep27: ze.H = null,
@@ -169,6 +173,20 @@ pub const attn_pd_vars = [_][]const u8{ "1", "2", "3", "1h", "2h", "3h", "4h" };
 pub fn attnPdHead() bool {
     return attn_pd > 3;
 }
+/// TP4 (Q4_ATTN_WG=6|3|2, fn-memk): the decode attention slices through attn_decode_wg<H> (decode.cl): one work-group
+/// of 16 (16 / DPL + 1) work-items a (slice, H query heads, row) -- scores of the slice's keys in parallel (each K row
+/// read once for the H heads), the exact prefix max and al / p, then o and l key by key in attn_decode's order (the
+/// same bits). 0: off (attn_decode / attn_decode_p<v> as attn_pd picks). Set before openPeers.
+pub var attn_wg: u8 = 0;
+/// attn_wg's work-group size: H 6 -> DPL 1 (17 sub-groups), 3 -> 2 (9), 2 -> 4 (5)
+pub fn attnWgLocal() u32 {
+    const dpl: u32 = switch (attn_wg) {
+        6 => 1,
+        3 => 2,
+        else => 4,
+    };
+    return 16 * (16 / dpl + 1);
+}
 /// gemmMx at 3..8 rows: 4 columns a sub-group (Q4_MX_M2=1: 2).
 pub var mx_m4 = true;
 /// A batched decode forward past 16 rows (forwardMulti, the head's passes: tp4 raises dec_rows around them, when
@@ -202,6 +220,27 @@ pub var hc_normf = false;
 /// up-mix's 160 work-groups and the writeback's 160 ran in more than one wave). Same source: the same bits. Set
 /// before openPeers (Q4_HC_G128=1).
 pub var hc_g128 = false;
+/// fn-hcgemv (Nov 26; hc.cl's fn-hcgemv section), each off by default, set before openPeers. The XMX decode readout
+/// at 1..16 rows with the default path's values (gemm_w16_x{1,2}k32, hc_act324, hc_upmix_x4 / x4f), every sum in its
+/// order (hcReadoutHcg):
+///  - Q4_HCG_PM=p|k2|k4: the pre-mix (the 324 x 10,240 GEMV) by hc_pmk{1,2,4}: each slice's 10 blocks with up to 5
+///    blocks' weights and activation tiles in flight (gemm_w16_x{MT}k32: none), the 32 K slices over 1 / 2 / 4
+///    work-groups a column block (21 / 42 / 84 work-groups); k2 / k4 in one launch, the last work-group of a column
+///    block summing the 32 slice totals from `part` in slice order (a self-resetting ticket a block in `tick`);
+///  - Q4_HCG_UP=p|j: the up-mix by hc_upmix_x4p (the 5 blocks' weights and activation tiles in flight) or
+///    hc_upmix_x4j (one sub-group a stream over both K halves: one wave at 256 registers), drop-ins for hc_upmix_x4
+///    and, on the Q4_HC_PMX paths, hc_upmix_x4f;
+///  - Q4_HCG_ACT=1 (with Q4_HCG_PM): hc_act324's activation and inject gates in the pre-mix's epilogue and its XS sums
+///    in the up-mix (one launch fewer a readout); Q4_HC_NORMF=1 then also composes (the readout normalizes on the fly,
+///    the writeback stops at hc_wb_pss4).
+/// Q4_HC_G128=1 loads hc_upmix_x4p from the 128-register image too; hc_pmk and hc_upmix_x4j always come from hc.cl's
+/// own (256 registers): the pre-mix's 21 x 32 / 42 x 16 / 84 x 8 threads fit the card at 256, and the 128-register
+/// build keeps fewer of its blocks in flight.
+pub const HcgPm = enum { off, p, k2, k4 };
+pub var hcg_pm: HcgPm = .off;
+pub const HcgUp = enum { off, p, j };
+pub var hcg_up: HcgUp = .off;
+pub var hcg_act = false;
 
 /// Q4_WBN=h | h128 (off by default): the writeback and init at prompt rows (past hcDecRows) as hc_wbn_h, hc_writeback_norm
 /// with the row's loads issued before its first store (hc.cl's own image, or its 128-register image: twice the resident
@@ -424,6 +463,11 @@ pub const Dev = struct {
             .gdn_state = try d.kern(mgdn, "gdn_state", 256),
             .gdn_out = try d.kern(mgdn, "gdn_out", 128),
             .attn_decode = try d.kern(mdec, if (tp4_images and attn_pd != 0) attn_pd_names[attn_pd - 1] else "attn_decode", 16),
+            .attn_wg = if (tp4_images and attn_wg != 0) try d.kern(mdec, switch (attn_wg) {
+                6 => "attn_decode_wg6",
+                3 => "attn_decode_wg3",
+                else => "attn_decode_wg2",
+            }, attnWgLocal()) else null,
             .attn_merge = try d.kern(mdec, "attn_merge", 16),
             .attn_pf = if (tp4_images) try d.kern(mdec, "attn_pf", 32) else null,
             .attn_prep27 = try d.kern(m27, "attn_prep", 256),
@@ -459,8 +503,16 @@ pub const Dev = struct {
             d.k.hc_wbn_h = try d.kern(m, "hc_wbn_h", 256);
             d.k.hc_wbn_h4 = try d.kern(m, "hc_wbn_h4", 256);
         }
+        if (hcg_pm != .off) inline for (.{ "1", "2", "4" }, .{ 1, 2, 4 }, 0..) |kqs, kq, i| inline for (.{ "1", "2" }, 0..) |mts, j| {
+            d.k.hcg_pmk[i][j] = try d.kern(mhc, "hc_pmk" ++ kqs ++ "x" ++ mts, 16 * (32 / kq));
+        };
+        if (hcg_up != .off) inline for (.{ "1", "2" }, 0..) |mts, j| {
+            d.k.hcg_up[0][j] = try d.kern(mhq, "hc_upmix_x4p" ++ mts, 128);
+            d.k.hcg_up[1][j] = try d.kern(mhc, "hc_upmix_x4j" ++ mts, 64);
+        };
         for ([_]ze.H{ d.k.attn_prep, d.k.attn_decode, d.k.gdn_pre }) |k| try d.g.indirect(k);
         if (d.k.attn_pf != null) try d.g.indirect(d.k.attn_pf); // K / V through the stream table, as attn_decode
+        if (d.k.attn_wg != null) try d.g.indirect(d.k.attn_wg); // the same
     }
 
     pub fn deinit(d: *Dev) void {
@@ -897,6 +949,7 @@ pub const HcA = struct {
     yi: *anyopaque, // [rows][16] f32: and inject sums
     g: *anyopaque, // [rows][10240] f32: and up projections
     part_rows: usize = 0, // the rows `part` holds (hc_premix_s's 32 slice planes of 16 rows take part_rows >= 128)
+    tick: ?*anyopaque = null, // [32] i32, zero at rest: hc_pmk2 / hc_pmk4's ticket a column block (each launch resets it)
 };
 
 /// The planes of `a` from row r0 on (row-major planes; part, a decode-only plane, stays whole).
@@ -906,6 +959,7 @@ pub fn hcRows(a: HcA, r0: usize) HcA {
         .normed = off(a.normed, r0 * WIDE * 2),
         .part = a.part,
         .part_rows = a.part_rows,
+        .tick = a.tick,
         .act = off(a.act, r0 * LOW * 2),
         .xs = off(a.xs, r0 * XS * 4),
         .inj = off(a.inj, r0 * S * 2),
@@ -935,6 +989,7 @@ pub fn hcAlloc(d: *Dev, rows: usize) !HcA {
         .yi = try d.alloc(rows * 16 * 4),
         .g = try d.alloc(rows * WIDE * 4),
         .part_rows = rows,
+        .tick = if (hcg_pm == .k2 or hcg_pm == .k4) try d.upload(&(@as([128]u8, @splat(0)))) else null,
     };
 }
 
@@ -965,6 +1020,7 @@ pub fn hcReadoutX(d: *Dev, a: HcA, w: HcW, rows: usize, has_inj: bool, x16: ?*an
     // the XMX in one kernel (with mixed's fp16 copy when the fused readout owes it)
     if (xmx_on and rows <= hcDecRows() and w.injp != null) {
         if (pmxPath(a, w, rows)) return hcReadoutPmx(d, a, w, rows, has_inj, x16);
+        if (hcgPath(a, w, rows)) return hcReadoutHcg(d, a, w, rows, has_inj, x16);
         try gemmBf16(d, a.normed, w.down, a.yd, rows, NDN, WIDE, 0, NDN);
         try d.launch(d.k.hc_act324, .{ .x = @intCast(rows) }, .{ a.yd, a.act, a.xs, a.inj, @as(i32, @intFromBool(has_inj)) });
         if (rows > 16) {
@@ -985,8 +1041,12 @@ pub fn hcReadoutX(d: *Dev, a: HcA, w: HcW, rows: usize, has_inj: bool, x16: ?*an
         }
         if (hc_pmx == .u) {
             // hc_upmix_x4's values with its weight blocks in flight before the math (normed as stored, XS by hc_act324)
-            ran("hc_upmix4f");
-            return d.launch(d.k.hc_upmix_x4f, .{ .x = @intCast(D / 16) }, .{
+            // (Q4_HCG_UP: hc_upmix_x4p / x4j, the same arguments and values)
+            const k = hcgUp(d, rows) orelse blk: {
+                ran("hc_upmix4f");
+                break :blk d.k.hc_upmix_x4f;
+            };
+            return d.launch(k, .{ .x = @intCast(D / 16) }, .{
                 a.act, w.up, a.normed, a.mixed, if (hcWritesX16(rows)) x16 else null, @as(i32, @intCast(rows)), a.h, @as(?*anyopaque, null), w.norm, EPS, @as(?*anyopaque, null),
             });
         }
@@ -1036,8 +1096,80 @@ fn pmxPath(a: HcA, w: HcW, rows: usize) bool {
 }
 
 /// Whether the readout after this writeback normalizes on the fly (hc_normf): the writeback then stores no normed rows.
+/// The same predicate hcReadoutX takes the folding readouts by (pmxPath, then hcgFolds), so the two always agree.
 fn normFolded(a: HcA, next: HcW, rows: usize) bool {
-    return hc_normf and pmxPath(a, next, rows);
+    return hc_normf and (pmxPath(a, next, rows) or hcgFolds(a, next, rows));
+}
+
+/// Whether hcReadoutX takes fn-hcgemv's readout (hcReadoutHcg) at these rows: a Q4_HCG switch on, the XMX decode
+/// readout at 1..16 rows, the activations 64-byte aligned for the kernels' 2D block reads (X2D_OK; the pitches are
+/// constant), and for k2 / k4 the ticket and the 32 slice planes of 16 rows in `part` (hc_premix_s's gate).
+/// A pure function of (rows, the switches, the buffers): a recorded graph replays the same launches.
+fn hcgPath(a: HcA, w: HcW, rows: usize) bool {
+    if (!xmx_on or rows == 0 or rows > 16 or w.injp == null) return false;
+    if (hcg_pm == .off and hcg_up == .off) return false;
+    if (@intFromPtr(a.normed) % 64 != 0 or @intFromPtr(a.h) % 64 != 0 or @intFromPtr(a.act) % 64 != 0) return false;
+    if ((hcg_pm == .k2 or hcg_pm == .k4) and (a.tick == null or a.part_rows * S < 32 * 16)) return false;
+    return true;
+}
+
+/// Whether fn-hcgemv's readout normalizes on the fly here (Q4_HC_NORMF with Q4_HCG_PM and Q4_HCG_ACT; pmxPath first,
+/// as hcReadoutX orders them).
+fn hcgFolds(a: HcA, w: HcW, rows: usize) bool {
+    return hcg_pm != .off and hcg_act and !pmxPath(a, w, rows) and hcgPath(a, w, rows);
+}
+
+/// fn-hcgemv's up-mix for `rows` (null: off), the hc_upmix_x4f arguments' kernel
+fn hcgUp(d: *Dev, rows: usize) ze.H {
+    if (hcg_up == .off or rows == 0 or rows > 16) return null;
+    if (hcg_up == .p) ran("hcg_up_p") else ran("hcg_up_j");
+    return d.k.hcg_up[@intFromBool(hcg_up == .j)][@intFromBool(rows > 8)];
+}
+
+/// fn-hcgemv's decode readout (hcgPath): the pre-mix (Q4_HCG_PM: hc_pmk{1,2,4}, else gemm_w16_x{1,2}k32), the
+/// activation (hc_act324, or with Q4_HCG_ACT the pre-mix's epilogue and the up-mix's XS), the up-mix (Q4_HCG_UP:
+/// hc_upmix_x4p / x4j, else hc_upmix_x4, or hc_upmix_x4f where XS or the fold needs it). Every value the default's.
+fn hcReadoutHcg(d: *Dev, a: HcA, w: HcW, rows: usize, has_inj: bool, x16: ?*anyopaque) !void {
+    const fold = hc_normf and hcgFolds(a, w, rows);
+    if (fold) ran("hc_normf");
+    const pss: ?*anyopaque = if (fold) a.pss else null;
+    const inj: i32 = @intFromBool(has_inj);
+    const m: i32 = @intCast(rows);
+    const mt: usize = @intFromBool(rows > 8);
+    const act = hcg_pm != .off and hcg_act;
+    if (hcg_pm == .off) {
+        try gemmBf16(d, a.normed, w.down, a.yd, rows, NDN, WIDE, 0, NDN);
+    } else {
+        const kq: usize = switch (hcg_pm) {
+            .p => 0,
+            .k2 => 1,
+            .k4 => 2,
+            .off => unreachable,
+        };
+        switch (hcg_pm) {
+            .p => ran("hcg_pm_p"),
+            .k2 => ran("hcg_pm_k2"),
+            .k4 => ran("hcg_pm_k4"),
+            .off => unreachable,
+        }
+        if (act) ran("hcg_act");
+        kp_shape = .{ @intCast(rows), @intCast(NDN), @intCast(WIDE) }; // the profile's GEMM line for the pre-mix
+        try d.launch(d.k.hcg_pmk[kq][mt], .{ .x = @intCast((NDN + 15) / 16), .y = @as(u32, 1) << @intCast(kq) }, .{
+            if (fold) a.h else a.normed, w.down,            a.yd, if (act) a.act else null, a.inj, inj, m, pss, w.norm, EPS,
+            a.part,                      a.tick orelse a.part,
+        });
+    }
+    if (!act) try d.launch(d.k.hc_act324, .{ .x = @intCast(rows) }, .{ a.yd, a.act, a.xs, a.inj, inj });
+    const xs: ?*anyopaque = if (act) a.xs else null;
+    const xo: ?*anyopaque = if (hcWritesX16(rows)) x16 else null;
+    if (hcgUp(d, rows)) |k| return d.launch(k, .{ .x = @intCast(D / 16) }, .{ a.act, w.up, a.normed, a.mixed, xo, m, a.h, pss, w.norm, EPS, xs });
+    if (xs != null or fold) {
+        ran("hc_upmix4f");
+        return d.launch(d.k.hc_upmix_x4f, .{ .x = @intCast(D / 16) }, .{ a.act, w.up, a.normed, a.mixed, xo, m, a.h, pss, w.norm, EPS, xs });
+    }
+    // hc_upmix_x4 (Q4_HC_UPMIX1=1: hc_upmix_x), as the default path
+    if (!upmix1) ran("hc_upmix4");
+    return d.launch(if (upmix1) d.k.hc_upmix_x else d.k.hc_upmix_x4, .{ .x = @intCast(D / 16) }, .{ a.act, w.up, a.normed, a.mixed, xo, m });
 }
 
 /// The fused decode readout (hc_pmx): the pre-mix with hc_act324 in its epilogue (.fused) or over 2 / 4 work-groups a
@@ -1065,9 +1197,13 @@ fn hcReadoutPmx(d: *Dev, a: HcA, w: HcW, rows: usize, has_inj: bool, x16: ?*anyo
         },
         .off, .u => unreachable,
     }
-    ran("hc_upmix4f");
     const xs: ?*anyopaque = if (hc_pmx == .fused) a.xs else null; // .s2 / .s4: hc_act324s wrote XS
-    try d.launch(d.k.hc_upmix_x4f, .{ .x = @intCast(D / 16) }, .{
+    // Q4_HCG_UP: hc_upmix_x4p / x4j in hc_upmix_x4f's place (the same arguments and values)
+    const ku = hcgUp(d, rows) orelse blk: {
+        ran("hc_upmix4f");
+        break :blk d.k.hc_upmix_x4f;
+    };
+    try d.launch(ku, .{ .x = @intCast(D / 16) }, .{
         a.act, w.up, a.normed, a.mixed, if (hcWritesX16(rows)) x16 else null, m, a.h, pss, w.norm, EPS, xs,
     });
 }
