@@ -207,6 +207,11 @@ ENGINE_ENV=(
   Q4_PF_ROWS=512 Q4_ATT_OVL=1 Q4_RS_SUB=2
   # decode: attention over one work-group a slice and row, the indexer select kernel, the HC readout GEMVs
   Q4_ATTN_WG=3 Q4_QSA_SEL=2 Q4_QSA_WIN_YD=256 Q4_HCG_PM=p Q4_HCG_UP=j Q4_HCG_ACT=1
+  # decode: the sparse attention select split across heads
+  Q4_QSA_SPLIT=1
+  # the shared KV pool's fair scheduling: a prompt pass starts only when its pages fit, a long prompt's chunks are cut
+  # to 512 rows while other streams decode, no prompt bursts
+  TF_FLASH_POOL_FAIR=1 TF_FLASH_POOL_START_NEED=1 TF_FLASH_POOL_CHUNK_DECODE=512 TENSORFOLD_PREFILL_BURST_MS=0
   # the host prompt-cache tier: states stay after a restore (LRU only), and states past the VRAM tier are written
   # straight to a host arena of --host-cache-gib pinned at start
   TF_FLASH_HOST_KEEP=1 TF_FLASH_SNAP_DIRECT_HOST=1
@@ -215,8 +220,10 @@ if [ "$HOST_CACHE" = 0 ]; then # both host-tier switches need the tier
   ENGINE_ENV=("${ENGINE_ENV[@]/TF_FLASH_HOST_KEEP=1/TF_FLASH_HOST_KEEP=0}")
   ENGINE_ENV=("${ENGINE_ENV[@]/TF_FLASH_SNAP_DIRECT_HOST=1/TF_FLASH_SNAP_DIRECT_HOST=0}")
 fi
+# --decode-share 0.45: decoding streams get 45 % of the GPU's time while a long prompt fills (the prompt 55 %). It is a
+# flag, not an env: this engine ignores TENSORFOLD_PREFILL_SHARE whenever it sets the share itself
 env "${ENGINE_ENV[@]}" nohup "$BIN" serve "$CK" --tp 4 --host "$HOST" --port "$PORT" --name "$NAME" --context "$CONTEXT" --parallel "$PARALLEL" \
-  --prompt-cache-gib 2 --prompt-cache-host-gib "$HOST_CACHE" --no-update-check "${VISION[@]}" > "$LOG" 2>&1 &
+  --prompt-cache-gib 2 --prompt-cache-host-gib "$HOST_CACHE" --decode-share 0.45 --no-update-check "${VISION[@]}" > "$LOG" 2>&1 &
 echo $! > "$STATE/serve.pid"
 echo "  pid $(cat "$STATE/serve.pid"), log .state/serve.log; loading (1-3 min, longer on the first start while the page cache fills)"
 for _ in $(seq 1 180); do

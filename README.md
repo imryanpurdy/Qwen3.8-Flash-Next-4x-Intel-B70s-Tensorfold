@@ -52,14 +52,14 @@ off, 256 tokens a reply.
 
 | Concurrent streams | Aggregate | Per stream | Each reply identical to the same request alone |
 | ---: | ---: | ---: | ---: |
-| 1 | 191.1 tok/s | 197.1 tok/s | 1/1 |
-| 4 | 335.8 tok/s | 98.0 tok/s | 4/4 |
-| 8 | 376.6 tok/s | 57.3 tok/s | 8/8 |
-| 16 | 537.3 tok/s | 35.3 tok/s | 16/16 |
+| 1 | 181.1 tok/s | 186.4 tok/s | 1/1 |
+| 4 | 330.5 tok/s | 97.0 tok/s | 4/4 |
+| 8 | 374.3 tok/s | 57.8 tok/s | 8/8 |
+| 16 | 538.3 tok/s | 35.3 tok/s | 16/16 |
 
-Single stream, 12 different chats one after another: 174.8 tok/s mean greedy; 169.4 tok/s sampled at the server's
+Single stream, 12 different chats one after another: 174.9 tok/s mean greedy; 169.0 tok/s sampled at the server's
 default sampling (temperature 1.0, top_k 20, top_p 0.95). 16 sampled streams at once (256 tokens each, 3 rounds):
-498.3 tok/s aggregate, 33.2 tok/s a stream, no errors. MTP drafting runs up to 11 tokens ahead: a lone greedy
+497.0 tok/s aggregate, 33.2 tok/s a stream, no errors. MTP drafting runs up to 11 tokens ahead: a lone greedy
 stream picks its draft depth from its own acceptance against the measured cost of each round (a depth other than 3
 must win by 3 %), and draft windows are extended with tokens copied from the prompt or the reply where they match
 (at 16 streams each stream gets one plain row a round). Sampled drafts are drawn from the MTP head's own distribution and kept by
@@ -71,9 +71,9 @@ medians of 2 runs):
 
 | Prompt | Time to first token | Prefill | Decode after it |
 | ---: | ---: | ---: | ---: |
-| 31,627 tokens | 7.05 s | 4,486 tok/s | 169.6 tok/s |
-| 127,956 tokens | 28.24 s | 4,531 tok/s | 162.3 tok/s |
-| 249,731 tokens | 61.05 s | 4,091 tok/s | 158.6 tok/s |
+| 31,627 tokens | 6.60 s | 4,790 tok/s | 167.8 tok/s |
+| 127,956 tokens | 28.56 s | 4,480 tok/s | 167.0 tok/s |
+| 249,731 tokens | 61.14 s | 4,084 tok/s | 167.6 tok/s |
 
 Under a burst of long prompts the KV pool spills streams to a host tier: a spilled stream waits with its host copy
 until pages are free (no stream is dropped), spills are held to a pinned-RAM budget set at boot from MemAvailable, and
@@ -100,11 +100,20 @@ shipped configuration is `g64_tp4`).
 | 4K, 1,024 steps | 5 / 0.99813 / 0.97598 / 4.788 | 5 / 0.99818 / 0.98153 / 4.805 |
 | 64K, 256 steps | 6 / 0.99466 / 0.95388 / 4.637 | 5 / 0.99468 / 0.95833 / 4.637 |
 
+Long prompts beside decoding streams (three 105K-125K prompts looping beside 12 decode streams, 30 minutes): each
+decoding stream kept at least 14.1 tok/s (p10), the longest gap between two tokens of any stream was 1.42 s (p99 per
+stream at most 0.27 s), short chats got their first token within 0.27 s (p99), and a 125K prompt's first token came in
+190 s at p90. A 250K document beside 12 decode streams was answered correctly (needle, facts, summary).
+
+A full KV pool no longer fails a request: a prompt pass starts only when its pages fit, a spilled stream's return is
+reserved so it always comes back, and a chunk whose pages did not arrive runs again. Errors are never returned inside
+an HTTP 200: before streaming they get a proper status (503 with Retry-After when the server is busy, 400 when a
+request does not fit the context), and after streaming starts an error event and finish_reason "error".
+
 ## Known issues
 
-- When the KV pool is full, a large waiting or spilled request can fail with a pool-full error, or wait without bound
-  while other requests keep being admitted. A fix is in progress: a progress guarantee for waiting and spilled
-  streams, and a stall watchdog.
+- With the KV pool capped far below its default (a test setting), streams moved to the host tier can wait up to about
+  a minute for pages; no stream is lost or cut.
 
 ## Credits
 
