@@ -86,8 +86,8 @@ With the KV pool capped to force spills (1-2 GiB a card), spilled and resumed st
 the reference's own greedy path and scored on top-1 agreement (gaps under 0.1 logit count as ties), logit cosine and
 top-5 overlap, each against a single-card control run of the same engine. The served configuration passes at 4K
 (1,024 steps) and 64K (256 steps). The gate files below were run on an earlier build; every engine switch added
-since gives the same device bits as the path it replaces (checked at 4K over 1,024 steps and at 64K) before it is
-served.
+since gives the same device bits as the path it replaces (checked on the 4K, 1,024-step run, and with MTP drafting
+on) before it is served.
 [results/gate-4k-1024-steps.txt](results/gate-4k-1024-steps.txt) (the shipped configuration is the `puretile0` row;
 the other rows are rejected alternatives), [results/gate-64k-256-steps.txt](results/gate-64k-256-steps.txt) (the
 shipped configuration is `g64_tp4`).
