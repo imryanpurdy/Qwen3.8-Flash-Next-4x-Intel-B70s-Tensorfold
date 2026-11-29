@@ -184,7 +184,12 @@ ENGINE_ENV=(
   TF_FLASH_MTP_K=11 TF_FLASH_DEPTH_ADAPT=1 TF_FLASH_COPY=alt
   # prompt chunks: PLE pushes, weight-block norms and sums, the GDN state layout, dense and expert GEMM variants
   Q4_PLE_HQ=push Q4_WBN=h Q4_WB_SUM4=1 Q4_GDN_STATE=f Q4_TQ_SMALL=41p:2 Q4_TQ_BIG=42p:8:2:1 Q4_HC_UPF=1 Q4_PQKV=1
-  Q4_XGATHER_B=1 Q4_GX_B=w0 Q4_PFOLD_H=1
+  Q4_XGATHER_B=1 Q4_GX_B=w0 Q4_PFOLD_H=1 Q4_GX2V=n2
+  # prompt chunks: attention passes of 512 rows, attention by row quarters under the reduce-scatter, reduce-scatter
+  # pieces in two sub-blocks
+  Q4_PF_ROWS=512 Q4_ATT_OVL=1 Q4_RS_SUB=2
+  # decode: attention over one work-group a slice and row, the indexer select kernel, the HC readout GEMVs
+  Q4_ATTN_WG=3 Q4_QSA_SEL=2 Q4_QSA_WIN_YD=256 Q4_HCG_PM=p Q4_HCG_UP=j Q4_HCG_ACT=1
   # the host prompt-cache tier: states stay after a restore (LRU only), and states past the VRAM tier are written
   # straight to a host arena of --host-cache-gib pinned at start
   TF_FLASH_HOST_KEEP=1 TF_FLASH_SNAP_DIRECT_HOST=1
