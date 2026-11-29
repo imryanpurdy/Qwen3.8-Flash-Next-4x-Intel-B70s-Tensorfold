@@ -40,6 +40,9 @@ membership of the `render` group, `python3-venv`. From a fresh clone on this box
 ~65 MB/s (unauthenticated; set `HF_TOKEN` for Hugging Face's higher limits), then serving ~90 s after `./start.sh` (about 30 s of it copying the PLE table into RAM).
 `--prepare` does the build and download while another engine still holds the cards. `start.sh` refuses to start
 while anything else has the cards open.
+`start.sh` sets the server's open-files and stack limits (`ulimit -n 1048576`, `ulimit -s 16384`) before launching
+and refuses to start if the hard limits are lower. A systemd unit that runs it needs `LimitNOFILE=1048576` and
+`LimitSTACK=16M` (system units do not read `/etc/security/limits.conf`).
 
 ## Results
 

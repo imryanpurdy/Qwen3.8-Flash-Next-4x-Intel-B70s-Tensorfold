@@ -44,6 +44,19 @@ TESTED_KERNEL=6.17.0-1010-intel
 die() { echo "start.sh: $*" >&2; exit 1; }
 warn() { echo "start.sh: warning: $*" >&2; }
 gib() { awk -v b="$1" 'BEGIN { printf "%.1f", b / 1073741824 }'; }
+# limit FLAG VALUE: raise the soft limit (ulimit -FLAG) to VALUE, refusing if the hard limit is lower
+limit() {
+  local hard what item key
+  case "$1" in
+    n) what="open-files" item=nofile key="LimitNOFILE=$2" ;;
+    s) what="stack-size (KiB)" item=stack key="LimitSTACK=$(($2 / 1024))M" ;;
+  esac
+  hard=$(ulimit -H"$1")
+  if [ "$hard" != unlimited ] && [ "$hard" -lt "$2" ]; then
+    die "the hard $what limit (ulimit -H$1) is $hard; the server needs $2. Raise it: in /etc/security/limits.conf ('* hard $item $2', then log in again), or with $key in the systemd unit that runs start.sh"
+  fi
+  ulimit -S"$1" "$2"
+}
 
 if [ -f "$STATE/serve.pid" ] && kill -0 "$(cat "$STATE/serve.pid")" 2>/dev/null; then
   die "already running (pid $(cat "$STATE/serve.pid")); ./stop.sh first"
@@ -51,6 +64,10 @@ fi
 
 # ---------------------------------------------------------------- 1. the host
 echo "== host"
+# the server's open-files and stack limits
+limit n 1048576
+limit s 16384
+echo "  open-files limit: $(ulimit -Sn), stack limit: $(ulimit -Ss) KiB"
 for t in git curl python3 ocloc findmnt; do command -v "$t" > /dev/null || die "needs '$t' on PATH (ocloc: Intel's intel-ocloc package)"; done
 python3 -c 'import ensurepip, venv' 2> /dev/null || die "python3 cannot make virtual environments: install python3-venv"
 CARDS=()
