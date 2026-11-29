@@ -74,6 +74,17 @@ pub var qsa_win_y: usize = 0;
 ///     only): each (row, block) score is still written once, by one sub-group, with the same arithmetic.
 pub var qsa_win_yd: usize = 0;
 pub const QSA_DEC_ROWS: usize = 16;
+/// fn-headsel (off by default): Q4_QSA_SPLIT=1: the selection of those launches (at most QSA_DEC_ROWS rows) as
+/// qsa_sp_part over an (n, qsaSplitG(n)) grid, each work-group a chunk of its row's scores, then qsa_sp_merge, one
+/// work-group a row over the chunks' picks (qsa.cl -DQSA_SPLIT: qsa_select3's ids, NKR and SPR by construction; a row
+/// of at most 8,192 complete blocks is qsa_select3 itself on one work-group). Wider batches and prompt chunks: unchanged
+pub var qsa_split = false;
+pub const QSA_SP_GMAX: usize = 16;
+/// The work-groups a row of a split launch of `n` rows: at most 32 a launch (B70: 32 Xe cores, one 1,024-thread
+/// work-group each), at most QSA_SP_GMAX (the scratch's room a row)
+pub fn qsaSplitG(n: usize) usize {
+    return @max(1, @min(QSA_SP_GMAX, 32 / @max(n, 1)));
+}
 /// Q4_QSA_ROWS=n (fn-pmisc; unset: T): a prompt chunk's XMX scores and select2 n rows a pass instead of T (a multiple of
 /// 16 up to TMAX; the score plane grows to n rows: 1,024 x ctx/4 x 4 B, 71 MB at 69,632). Each row's scores and picks
 /// are computed by the same work on the same inputs at any pass size (the scores' 2D reads clip at the pass's rows,
@@ -3522,6 +3533,10 @@ pub const Qsa = struct {
     k_scores_tw: ze.H = null, // qsa_scores_tw / qsa_scores_w (qsa_win): decode and verify rows' scores
     k_scores_w: ze.H = null,
     k_select3: ze.H = null, // qsa_select3 / qsa_select3h (qsa_sel 2 / 3): launches of at most QSA_DEC_ROWS rows
+    k_sp_part: ze.H = null, // qsa_sp_part / qsa_sp_merge (qsa_split): launches of at most QSA_DEC_ROWS rows
+    k_sp_merge: ze.H = null,
+    sp_ck: ?*anyopaque = null, // [QSA_DEC_ROWS][QSA_SP_GMAX][TOP] u32: the chunks' picks' keys (qsa_split)
+    sp_cb: ?*anyopaque = null, // the same, their blocks (i32)
 
     /// qsa_scores_tw / qsa_scores_w's grid y: their sub-groups stride over any context
     pub fn winY(q: *const Qsa) usize {
@@ -3547,6 +3562,21 @@ pub const Qsa = struct {
     }
     pub fn ranSel() void {
         if (qsa_sel == 1) dv.ran("qsa_select2");
+    }
+    /// The selection of a launch of `n` rows (the scores in q.sc from its first row; ids / nkr / spr at its first row;
+    /// positions `po`, or p, p + 1, .. when null): qsa_sp_part + qsa_sp_merge for at most QSA_DEC_ROWS rows under
+    /// Q4_QSA_SPLIT=1, else selK(n)'s kernel as before
+    pub fn select(q: *const Qsa, d: *dv.Dev, n: usize, ids: *anyopaque, nkr: *anyopaque, spr: *anyopaque, p: i32, po: ?*anyopaque) !void {
+        const mb: i32 = @intCast(q.maxblocks);
+        if (q.k_sp_part != null and n <= QSA_DEC_ROWS) {
+            dv.ran("qsa_split");
+            const g = qsaSplitG(n);
+            const gi: i32 = @intCast(g);
+            try d.launch(q.k_sp_part, .{ .x = @intCast(n), .y = @intCast(g) }, .{ q.sc, q.sp_ck.?, q.sp_cb.?, ids, nkr, spr, mb, p, po, gi });
+            try d.launch(q.k_sp_merge, .{ .x = @intCast(n) }, .{ q.sp_ck.?, q.sp_cb.?, ids, nkr, spr, p, po, gi });
+            return;
+        }
+        try d.launch(q.selK(n), .{ .x = @intCast(n) }, .{ q.sc, ids, nkr, spr, mb, p, po });
     }
 
     pub fn init(d: *dv.Dev) !Qsa {
@@ -3574,6 +3604,14 @@ pub const Qsa = struct {
         // qsa_select3's 1,024 threads: from qsa.cl's 128-register image (img.qsa128); qsa_select3h from the 256-register one
         if (qsa_sel == 2) q.k_select3 = try d.kernel(try d.module(img.qsa128[0..]), "qsa_select3", 1024);
         if (qsa_sel == 3) q.k_select3 = try d.kernel(m, "qsa_select3h", 512);
+        // the split selection's two kernels (1,024 threads) from qsa.cl's -DQSA_SPLIT image, and its scratch (1 MiB)
+        if (qsa_split) {
+            const ms = try d.module(img.qsasp[0..]);
+            q.k_sp_part = try d.kernel(ms, "qsa_sp_part", 1024);
+            q.k_sp_merge = try d.kernel(ms, "qsa_sp_merge", 1024);
+            q.sp_ck = try d.alloc(QSA_DEC_ROWS * QSA_SP_GMAX * QSA_TOP * 4);
+            q.sp_cb = try d.alloc(QSA_DEC_ROWS * QSA_SP_GMAX * QSA_TOP * 4);
+        }
         if (qsa_win) {
             q.k_scores_tw = try d.kernel(m, "qsa_scores_tw", 128);
             q.k_scores_w = try d.kernel(m, "qsa_scores_w", 128);
@@ -3642,9 +3680,7 @@ pub const Qsa = struct {
             } else try d.launch(q.k_scores, .{ .x = @intCast(n), .y = @intCast(ys) }, .{
                 dv.off(q.iq, r0 * 4 * 128 * 2), pooled, q.sc, @as(i32, @intCast(q.maxblocks)), p, po,
             });
-            try d.launch(q.selK(n), .{ .x = @intCast(n) }, .{
-                q.sc, dv.off(q.ids, r0 * QSA_IDW * 4), dv.off(q.nkr, r0 * 4), dv.off(q.spr, r0 * 4), @as(i32, @intCast(q.maxblocks)), p, po,
-            });
+            try q.select(d, n, dv.off(q.ids, r0 * QSA_IDW * 4), dv.off(q.nkr, r0 * 4), dv.off(q.spr, r0 * 4), p, po);
         }
         if (li == 3 and q.ring == 0) if (std.c.getenv("Q4_QSA_DUMP")) |e| q.dump(d, li, std.mem.span(e), rows, pos0); // a ring holds no linear keys to dump
         return true;
@@ -4069,6 +4105,11 @@ pub fn vramGuard(devs: []dv.Dev) !void {
         }
     }
 }
+
+/// Prompt chunks cut smaller while decoders wait (TF_FLASH_POOL_CHUNK_DECODE, the harness's Q4_CHUNK_SUB): a window
+/// chunkEnd gives, cut in multiples of 256 rows so every row keeps the window's kernels (qwen4exp_chunks.zig).
+pub const chunks = @import("qwen4exp_chunks.zig");
+pub const subEnd = chunks.subEnd;
 
 pub fn chunkEnd(at: usize, len: usize) usize {
     const left = len - at;

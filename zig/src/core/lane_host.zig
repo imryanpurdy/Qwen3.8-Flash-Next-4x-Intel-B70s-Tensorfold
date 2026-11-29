@@ -96,6 +96,8 @@ pub const LaneHost = struct {
     capacity: ?load.Source = null, // how the engine holds KV, set before start; null: no capacity group
     kv: ?@import("kv_ledger.zig").Ledger = null, // Info.ledger's budget or the paged pool's (lane_host_ledger.zig)
     trace: ?*lane_trace.Trace = null, // TF_LANE_TRACE=<file>, read once at start (unless set before); null: no trace
+    /// The progress watchdog (lane_host_progress.zig): off unless a family sets `after_ns` (XPU: TF_FLASH_PROGRESS_S).
+    progress: @import("lane_host_progress.zig").Watch = .{},
 
     pub const ThreadInit = struct { ctx: *anyopaque, run: *const fn (ctx: *anyopaque) anyerror!void };
 
@@ -282,6 +284,7 @@ pub const LaneHost = struct {
             emit(job, .{ .tokens = emitted[job.delivered..] });
             status.noteDecoded(h, emitted.len - job.delivered, job.delivered == 0);
             job.delivered = emitted.len;
+            job.sent_at = std.Io.Clock.awake.now(h.io).toNanoseconds();
         }
     }
 
@@ -301,6 +304,7 @@ pub const LaneHost = struct {
     }
 
     pub fn finish(h: *LaneHost, job: *Job, reason: Reason, message: []const u8) void {
+        @import("lane_host_progress.zig").ended(h, job, reason); // a no-op unless the watchdog is on
         if (reason == .cancelled) load.progress(h, job);
         h.lock();
         h.memory_lanes = null; // a lane may have freed: the next admission asks the backend for memory again
@@ -353,6 +357,14 @@ pub const LaneHost = struct {
     /// The next queued request a lane is free for, moved to the admitted list (`failed`: it was finished instead).
     pub fn takeJob(h: *LaneHost) Taken {
         h.lock();
+        // the progress watchdog (on): a request that can never fit ends at once, before it waits for a lane or room
+        if (@import("lane_host_progress.zig").never(h)) |nv| {
+            const job = h.queued.orderedRemove(nv.at);
+            h.load.failures[@backingInt(load.Failure.prompt_too_large)] += 1;
+            h.unlock();
+            @import("lane_host_progress.zig").endNever(h, job, nv.limit);
+            return .failed;
+        }
         const at = admit.pick(h) orelse { // no lane free, or none may go: a shared cache pool's head waits for room
             h.unlock();
             return .none;
@@ -535,6 +547,7 @@ pub const LaneHost = struct {
             ends.deliverPending(h);
             laps.mark(.status);
             status.noteLive(h);
+            @import("lane_host_progress.zig").check(h); // the family's pool tick (Watch.upkeep), then the watchdog if a family set its threshold
             h.lock();
             if (h.closing) {
                 const left = h.queued.items.len + h.admitted.items.len;

@@ -268,30 +268,31 @@ fn sendWithBudget(engine: api.Engine, route: Route, body: []const u8, start: See
     return seen;
 }
 
-fn expectContextInStream(seen: Seen, role: bool) !void {
-    try std.testing.expect(seen.opened);
-    try std.testing.expectEqual(role, seen.role_first);
+/// fn-final (the Nov 29 ruling: "Errors must not return as HTTP 200 ... a proper error status ... before streaming
+/// starts"): a context-window refusal before the stream's head is a 400 context_length_exceeded reply, no head, no event.
+fn expectContextRefused(seen: Seen) !void {
+    try std.testing.expect(!seen.opened);
     try std.testing.expect(seen.context_code);
-    try std.testing.expectEqual(@as(?u16, null), seen.status);
-    try std.testing.expect(seen.events >= 2);
+    try std.testing.expectEqual(@as(?u16, 400), seen.status);
+    try std.testing.expectEqual(@as(usize, 0), seen.events);
     try std.testing.expectEqual(@as(i64, 0), seen.preparing);
 }
 
-test "a streamed chat over the window reports context_length_exceeded after the role chunk" {
-    try expectContextInStream(try send(.chat, "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stream\":true,\"max_tokens\":100}"), true);
+test "a streamed chat over the window is refused with a 400 context_length_exceeded before any head" {
+    try expectContextRefused(try send(.chat, "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stream\":true,\"max_tokens\":100}"));
 }
 
-test "a streamed chat with tools over the window reports the context error with no role chunk" {
-    try expectContextInStream(try send(.chat, "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stream\":true,\"max_tokens\":100," ++
-        "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\"}}}]}"), false);
+test "a streamed chat with tools over the window is refused with a 400 context_length_exceeded before any head" {
+    try expectContextRefused(try send(.chat, "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stream\":true,\"max_tokens\":100," ++
+        "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\"}}}]}"));
 }
 
-test "a streamed Messages request over the window reports the context error in the stream" {
-    try expectContextInStream(try send(.messages, "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stream\":true,\"max_tokens\":100}"), true);
+test "a streamed Messages request over the window is refused with a 400 before any head" {
+    try expectContextRefused(try send(.messages, "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stream\":true,\"max_tokens\":100}"));
 }
 
-test "a streamed Responses request over the window reports the context error in the stream" {
-    try expectContextInStream(try send(.responses, "{\"model\":\"test-model\",\"input\":\"x\",\"stream\":true,\"max_output_tokens\":100}"), true);
+test "a streamed Responses request over the window is refused with a 400 before any head" {
+    try expectContextRefused(try send(.responses, "{\"model\":\"test-model\",\"input\":\"x\",\"stream\":true,\"max_output_tokens\":100}"));
 }
 
 test "a valid streamed chat still opens with the role chunk and gives the preparing count back" {

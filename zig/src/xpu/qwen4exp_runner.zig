@@ -13,6 +13,8 @@ const tp4 = @import("qwen4exp_tp4.zig");
 const absorb = @import("qwen4exp_absorb.zig");
 pub const pathRan = dv.ran; // PATH-RAN markers (qwen4exp_dev.ran)
 pub const pool = @import("qwen4exp_pool.zig");
+pub const pool_plan = @import("qwen4exp_pool_plan.zig"); // the flash lanes' pool decisions, the watchdog on or off (pure)
+pub const pool_fair = @import("qwen4exp_pool_fair.zig"); // the pool's fair policy (TF_FLASH_POOL_FAIR)
 pub const ple = @import("qwen4exp_ple_dev.zig");
 pub const wt = @import("qwen4exp_wt.zig"); // TF_FLASH_SNAP_DIRECT_HOST: the write-through host tier on the cards
 pub const snap_arena = wt.arena;
@@ -72,6 +74,14 @@ pub fn off(p: *anyopaque, bytes: usize) *anyopaque {
 pub const chunkEnd = l1.chunkEnd;
 /// chunkEnd's full chunk: the prompt cache's planned grid (xpu_flash.zig), so every mark is a cold cut.
 pub const TMAX = l1.TMAX;
+/// A chunk window's next piece under a cap (TF_FLASH_POOL_CHUNK_DECODE): multiples of 256 rows, the window's kernels.
+pub const subEnd = l1.subEnd;
+/// The cut's row quantum (subEnd's pieces are multiples of it; the server's PATH-RAN markers test rows against it).
+pub const chunk_quantum = l1.chunks.QUANTUM;
+/// A TF_FLASH_POOL_CHUNK_DECODE value: a multiple of 256 under TMAX, else null.
+pub fn chunkCapOf(text: []const u8) ?usize {
+    return l1.chunks.capOf(text, l1.TMAX);
+}
 
 /// Rank 0 as the lane code sees it: a drain and an allocation.
 pub const RDev = struct {
@@ -184,6 +194,10 @@ pub const Runner = struct {
     pub const SrvLogits = tp4.SrvLogits;
     pub fn srvLogits(m: SrvLogits) void {
         tp4.srv_logits = m;
+    }
+    /// TF_FLASH_GRAPH_COUNT=1: batched graphs recorded counted without TF_FLASH_TIMING=2's laps.
+    pub fn srvCount(on: bool) void {
+        tp4.srv_count = on;
     }
     pub fn srvTimes() struct { ns: [srv_parts]i64, records: u64 } {
         return .{ .ns = tp4.srv_ns, .records = tp4.srv_records };
@@ -551,6 +565,14 @@ pub const Runner = struct {
 
     pub fn posOf(r: *const Runner, slot: u32) u32 {
         return if (slot == r.slot) r.pos else r.seqs[slot].pos;
+    }
+
+    /// A free slot taken by a new stream: its last occupant's position forgotten (beginSlot's reset zeroes it too, a
+    /// step later; the KV pool's need, read in between, would otherwise price the new stream at the old one's length).
+    pub fn forgetPos(r: *Runner, slot: u32) void {
+        if (slot >= r.nslots) return;
+        r.seqs[slot].pos = 0;
+        if (slot == r.slot) r.pos = 0;
     }
 
     /// The lane round's windows: each a slot's pending token, then its drafts. One stream of one row: its recorded

@@ -260,7 +260,13 @@ const Reply = struct {
             const problem = p.get("error").?;
             const message = if (problem.get("message")) |m| (if (m == .string) m.string else "generation failed") else "generation failed";
             const kind = problem.get("type");
-            const status: u16 = if (kind != null and kind.? == .string and std.mem.eql(u8, kind.?.string, "invalid_request_error")) 400 else 500;
+            // fn-final: a capacity end (its wait code: engine_busy, engine_stalled, ...) is Anthropic's overloaded_error
+            const code = problem.get("code");
+            var capacity = false;
+            if (code != null and code.? == .string) for (@import("wait_reason.zig").capacity_codes) |c| {
+                capacity = capacity or std.mem.eql(u8, c, code.?.string);
+            };
+            const status: u16 = if (capacity) 503 else if (kind != null and kind.? == .string and std.mem.eql(u8, kind.?.string, "invalid_request_error")) 400 else 500;
             const e = errorValue(r.a, message, status) catch return error.Closed;
             try r.send("error", e.object);
             r.finished = true;

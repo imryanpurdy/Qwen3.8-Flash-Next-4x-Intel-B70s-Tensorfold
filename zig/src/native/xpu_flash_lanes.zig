@@ -10,6 +10,7 @@ const spec = @import("xpu_flash_spec.zig");
 const timing = @import("xpu_flash_timing.zig");
 const topk = @import("xpu_flash_topk.zig");
 const Drafter = xq.drafter.Drafter;
+const fair = xq.pool_fair;
 const Allocator = std.mem.Allocator;
 
 const ring = 64;
@@ -208,16 +209,104 @@ pub const Lanes = struct {
     spill_mark: [xq.MAX_SLOTS]bool = @splat(false), // paused this round: handed to the mapper at the next verify
     spilled: [xq.MAX_SLOTS]bool = @splat(false), // paused by the pool (marked, out, or coming back)
     spill_seq: [xq.MAX_SLOTS]u64 = @splat(0), // spill order (resumes oldest first)
+    spill_ns: [xq.MAX_SLOTS]u64 = @splat(0), // when it was paused for the host tier (poolFirst: the oldest past the bound)
     resumed_at: [xq.MAX_SLOTS]u64 = @splat(0), // the verify round it came back (not a victim for 32 rounds)
     admitted: [xq.MAX_SLOTS]u64 = @splat(0), // admission order (the youngest goes first among equals)
     seq: u64 = 0,
     vrounds: u64 = 0,
     fill_at: [xq.MAX_SLOTS]?usize = @splat(null), // a prompt pass in steps (prefillStepFn): the next row it runs
+    /// The progress watchdog's rescues of streams on the host tier (rescueFn), numbered in rescue order (0: none): the
+    /// first rescued comes back before every other spill and its return is reserved in the pool's count (poolUsed), so
+    /// colder streams go to the host tier for it and no newer prompt takes its room; a later rescue never takes its
+    /// place. Cleared when it is back on the cards or its stream ends.
+    rescue_seq: [xq.MAX_SLOTS]u64 = @splat(0),
+    rescues: u64 = 0,
+    /// Held by the pool on the cards: paused with its pages kept and no growth, because the host spill budget is full
+    /// (no spill) or the pool is full under it; it runs again once its next 256 tokens fit (poolBetween, tickFn). The
+    /// pool's PoolFull paths (this, at_end, the start pricing, a chunk retried, the return margin, tickFn) are on
+    /// whether or not the progress watchdog is (fn-watchdog4); only rescue_seq is the watchdog's (rescueFn).
+    held: [xq.MAX_SLOTS]bool = @splat(false),
+    /// At the KV pool's end (poolShortAlone): paused now, ended as `length` at the next poolBetween (as a lost stream is).
+    at_end: [xq.MAX_SLOTS]bool = @splat(false),
     dead: [xq.MAX_SLOTS]bool = @splat(false), // the mapper never let go of it: never handed out again (fail closed)
     /// Pinned host the spills may hold, bytes over all four cards (--kv-spill-gib; TF_FLASH_SPILL_GIB).
     spill_budget: u64 = 40 << 30,
+    /// fn-final (page-budget admission, D1): the oldest refused prompt start's claim on its pass's pages (claimStart);
+    /// s null: none. Its stream pointer is compared, never read (the claim ends at the stream's release).
+    /// `head`: the serial head's claim on its next chunk (it ranks after every stream on the host tier: fair2's rule counts
+    /// their pages as held, so their returns go first); else a refused start's (it ranks by its age, and holds back the
+    /// returns of streams spilled after it, so the room its own spills free is its).
+    claim: struct { s: ?*const lanes.Stream = null, pages: usize = 0, seq: u64 = 0, seen_ns: u64 = 0, head: bool = false } = .{},
+    /// The two clock-bounded waits (roomFor's landing wait, TF_FLASH_STEPS=0's 4 s whole-pass start wait) are backstops
+    /// only; TF_FLASH_POOL_BACKSTOP=0 (test only; the windows refuse it in prod's ENVS) turns both off, so a window shows
+    /// the pool's progress on page-budget admission alone. Ignored with TF_FLASH_STEPS=0 (a whole pass has no claim).
+    backstop: bool = true,
+    /// fn-final (review, Nov 29: the XPU server published no kv_pool_* lines, so poolfree.py could not check a thing): the
+    /// lane host whose load ledger hears the pool's census (publishPool: /metrics kv_pool_*_tokens, /v1/load), set once
+    /// at open; null: no ledger (the harness, the CPU tests). `census`: the one last sent (a change only is sent).
+    host: ?*api.LaneHost = null,
+    census: ?api.load_ledger.Pool = null,
     /// Prompts in steps between decode rounds (prefillStepFn); TF_FLASH_STEPS=0: whole prompts, as before.
     steps: bool = true,
+    /// The pool's fair policy (qwen4exp_pool_fair.zig, with steps; off by default, TF_FLASH_POOL_FAIR=1: on): a long prompt waits
+    /// for pages, chunk by chunk, instead of spilling decoding streams; a spill picks a long fill first, and only as
+    /// many streams as the shortfall needs.
+    fair: bool = false,
+    stall_since: [xq.MAX_SLOTS]f64 = @splat(0), // a fill waiting for pages: since when (0: it is not), for its lines
+    stall_logged: [xq.MAX_SLOTS]f64 = @splat(0),
+    admit_waits: [8]AdmitWait = @splat(.{}), // prompts that wait to start, by length (the lane host asks every round)
+    /// Head-of-line (fair; TF_FLASH_POOL_HOL=0: off): long prompts that could not start, their reserves promised to
+    /// them against every request after them; a short one queues behind a waiter once it has waited hol_short_s
+    /// (TF_FLASH_POOL_HOL_SHORT_S, default 0: at once).
+    hol: bool = true,
+    hol_short_s: f64 = 0,
+    waiters: fair.Waiters = .{},
+    /// Serial (fair, default; TF_FLASH_POOL_SERIAL=0: the whole-prompt reserve and head of line above): one long
+    /// prefill at a time, oldest first (`waiters` is the long prompts' queue until their prefill is through), grown
+    /// chunk by chunk beside what every slot holds and a floor of short streams; shorts start at once against the
+    /// hard needs (fair.View.serialFitsAt, its levels).
+    serial: bool = true,
+    short_floor: usize = fair.SHORT_FLOOR, // TF_FLASH_POOL_SHORT_FLOOR
+    head_wait_s: f64 = fair.HEAD_WAIT_S, // TF_FLASH_POOL_HEAD_WAIT_S
+    min_decoders: usize = fair.MIN_DECODERS, // TF_FLASH_POOL_MIN_DECODERS
+    head: struct { key: usize = 0, level: u2 = 0, stall: f64 = 0, since: f64 = 0 } = .{}, // the serial head's rule
+    fills: [xq.MAX_SLOTS]FillStat = @splat(.{}), // a long prompt's times, for its line at the end of its prefill
+    /// TF_FLASH_POOL_START_NEED=1 (off by default; bit-neutral): a starting prompt's pool pressure prices the slot it
+    /// takes at position 0, not its last occupant's (a reused 250K slot double-counted ~2,200 pages a card and sent
+    /// every decoder to the host tier: pfair4 full250, 26 gaps over 5 s, max 9.3 s), and under the serial policy asks
+    /// for its first chunk's pages only (the head grows chunk by chunk through headFits; the whole prompt was never
+    /// reserved, so pricing it spilled the long reply and the decoders at every 250K start)
+    start_need: bool = false,
+    /// TF_FLASH_TIMING: serial long chunks' host-timed ms by the context they start at (32K buckets), printed at the
+    /// end of each long prefill (the chunk-ms-vs-context curve the burst rule's estimate rests on)
+    chunk_hist_s: [9]f64 = @splat(0),
+    chunk_hist_n: [9]u32 = @splat(0),
+    /// TF_FLASH_POOL_CHUNK_DECODE=rows (off by default, 0; a multiple of 256 under 1,024): a long prompt's chunk while a
+    /// decoder runs beside it is cut to this many rows (xq.subEnd: the window chunkEnd and the marks give, in multiples
+    /// of 256 rows, so every row runs the kernels the whole window would); no decoder: the whole window. Each mixed
+    /// step is one short chunk, then the decoders' share of it (Nov 26 decision: favor decode speed).
+    chunk_decode: usize = 0,
+    /// The window a slot's stepped pass is in (its end), kept across its pieces: a call without the cap finishes the
+    /// window instead of starting 1,024 rows from mid-window, so the rows meet the uncut pass's windows. 0: none yet.
+    win_end: [xq.MAX_SLOTS]usize = @splat(0),
+    /// The window win_end names has had a piece cut from it (its later pieces, its last one too, are pieces): the
+    /// timing split below and PATH-RAN pool_chunk_finish (an uncapped call finishing a cut window).
+    win_cut: [xq.MAX_SLOTS]bool = @splat(false),
+    /// A fill seen on the host tier with a cut window part-run (win_cut): PATH-RAN pool_chunk_spill_resume
+    /// when its next piece runs (the window's end kept across the round trip).
+    spill_mid: [xq.MAX_SLOTS]bool = @splat(false),
+    /// A fill that waited (pages or the host tier) with a cut window part-run: PATH-RAN pool_chunk_wait_resume next piece.
+    wait_mid: [xq.MAX_SLOTS]bool = @splat(false),
+    /// The last chunkSlot's piece was one of a cut window's (switch on only): its time goes to cut_hist, not chunk_hist.
+    piece_cut: bool = false,
+    /// TF_FLASH_GRAPH_COUNT=1 (off by default): each long prefill's end line also names the batched graphs recorded
+    /// since the start (tp4.srv_records; graphs recorded while serving show up as gaps).
+    graph_count: bool = false,
+    /// TF_FLASH_TIMING with the switch: the pieces of cut windows (piece_cut) by the context they start at (ms each,
+    /// their rows); uncut windows (a prompt's last rows, a window that ends at a mark) stay in chunk_hist
+    cut_hist_s: [9]f64 = @splat(0),
+    cut_hist_n: [9]u32 = @splat(0),
+    cut_hist_r: [9]u64 = @splat(0),
     /// TF_FLASH_TIMING=2: the round breakdown's clock (xpu_flash_timing.zig); null: no laps.
     clock: ?*timing.Clock = null,
     /// TF_FLASH_LOGIT_ROWS=1: a verify copies only the logits rows a host draw reads (sampled or structured windows).
@@ -667,15 +756,22 @@ pub const Lanes = struct {
 
     /// A stream's prompt into its slot (a free one, slot 0 last); its last row's logits are kept when it samples.
     fn prefillSlot(b: *Lanes, s: *lanes.Stream, slot: u32) !void {
-        var at = try b.beginSlot(s, slot);
+        var at = try b.beginSlot(s, slot, true);
         const ids = s.prompt();
-        while (at < ids.len) at = try b.chunkSlot(s, slot, at);
+        while (at < ids.len) at = try b.chunkSlot(s, slot, at, 0);
         try b.finishSlot(s, slot);
     }
 
     /// A prompt pass in steps between decode rounds (the lane host's fills): the first call takes a slot and sets
     /// the pass up, each call runs one chunk, true once the prompt is in. Chunks are cut exactly as prefillSlot
     /// cuts them (a whole pass and a stepped one give the same bits), so `max_rows` is not used to cut further.
+    /// Why not the lane host's own cap (--decode-share's decode_cap_rows = 512, offered as `max_rows` only to a backend
+    /// that declares chunk_invariant): this engine is not chunk-invariant (its prompt-cache rules are `planned`: the
+    /// GDN chunk kernels, attn_pf, the copy-engine slabs and mx_predec change arithmetic with a chunk's rows), so it
+    /// must not declare it, and a raw 512-row cap would restart windows mid-window and cut at rows the uncut pass never
+    /// cuts. TF_FLASH_POOL_CHUNK_DECODE is the engine's own cut instead: only inside today's windows, in multiples of
+    /// 256 rows from the window's start (xq.subEnd), the window's end kept across calls (win_end), so it needs no
+    /// invariance claim; the window's exact server A/B (switch off vs on, byte-identical replies) is its proof.
     fn prefillStepFn(ptr: *anyopaque, s: *lanes.Stream, max_rows: u32) anyerror!bool {
         _ = max_rows;
         const b = self(ptr);
@@ -683,6 +779,10 @@ pub const Lanes = struct {
         defer b.lapOut(lap);
         if (b.clock) |c| c.chunk();
         try b.settle();
+        // fair: the pool's hand-offs and resumes here too (a spilled fill comes back with no decode round running)
+        if (b.fair) try b.poolBetween();
+        // the lane host re-picks a short prompt with no round between: it never waits here (fair)
+        const short = s.prompt_len -| s.cached <= fair.SHORT_ROWS;
         const slot = if (b.slotOf(s)) |sl| sl else blk: {
             // not yet begun: a prompt the pool cannot hold now, even by spilling decoding streams, waits (the lane
             // host keeps the rounds going and asks again) instead of starving mid-pass
@@ -691,7 +791,25 @@ pub const Lanes = struct {
                 std.log.err("flash: a {d}-token prompt needs more pages than the whole KV pool ({d} a card): refused", .{ s.prompt().len, p.capacity });
                 return error.PromptTooLong;
             };
-            if (!b.admits(@intCast(s.prompt().len))) return false;
+            // fn-final (D1): its place among the pool's waiters, from its first start attempt (a stream spilled for it is
+            // younger and never reserves against it; a waiter older than it does)
+            if (s.pool_seq == 0) {
+                b.seq += 1;
+                s.pool_seq = b.seq;
+            }
+            if (b.claim.s == s) b.claim.seen_ns = nowNs(); // asked about: its claim is live (claimExpire)
+            // fair: a long prompt waits until its whole reserve fits beside every promise; a short one starts
+            // against the hard needs (poolPressure below spills only if even those do not fit)
+            if (b.fair) {
+                if (!short and !(if (b.serial) b.serialBegins(s) else b.fairBegins(s))) {
+                    s.fill_waits = true;
+                    return false;
+                }
+            } else if (!b.admitsAs(@intCast(s.prompt().len), .{ .start = s.pool_seq })) {
+                b.claimStart(s, b.runner.poolStreamPages(@min(s.prompt().len + xq.pool.slack() + 256, b.runner.context)));
+                s.fill_waits = true;
+                return false;
+            }
             const sl = b.freeSlot() orelse return error.NoFreeSlot;
             b.owners[sl] = s;
             errdefer {
@@ -700,35 +818,114 @@ pub const Lanes = struct {
             }
             b.seq += 1;
             b.admitted[sl] = b.seq;
-            b.poolPressure(.{ .slot = sl, .pages = b.runner.poolStreamPages(@min(s.prompt().len + xq.pool.slack() + 256, b.runner.context)) });
-            b.fill_at[sl] = try b.beginSlot(s, sl);
+            // priced at the start (the watchdog on or off): marked streams to the mapper, pending resumes back, colder
+            // streams out, and the pass begins only when its pages fit; short (spills in flight): not begun. `ask`: the
+            // pages it asks poolPressure for (fair2's startPages: under TF_FLASH_POOL_START_NEED's serial policy, its first
+            // chunk beyond the slot's charge at position 0); `fit`: the pages it must fit whole beside everything else
+            // (startShort's convention). Fair off and START_NEED off: both are the whole pass, as fn-watchdog4c priced it.
+            const pages = b.startPages(s, sl, short);
+            b.roomFor(sl, pages.ask);
+            if (b.startShort(sl, pages.fit)) {
+                b.owners[sl] = null;
+                b.runner.poolRelease(sl);
+                xq.pathRan("pool_start_wait");
+                // fn-final (D1): its pages claimed (reserved against every newer asker while it is the first waiter), so
+                // the room its spills free is its at the next visit, the landing wait a backstop only
+                b.claimStart(s, pages.fit);
+                s.fill_waits = true; // the `pool` order reads a refused start as a wait, not a pass that ran
+                return false;
+            }
+            b.claimEnd(s); // it begins: its claim (if it held one) ends, the next waiter is first
+            b.fill_at[sl] = try b.beginSlot(s, sl, !b.fair);
+            s.steps_ran += 1; // the lane host's count (Watch.steps, the watchdog's progress): the pass began (a restore may have run)
+            if (b.serial and !short) b.fills[sl] = .{ .seen = if (b.waiters.find(@intFromPtr(s))) |e| e.since else xq.now(), .rounds = b.vrounds };
             break :blk sl;
         };
         errdefer b.fill_at[slot] = null;
         const ids = s.prompt();
         var at = b.fill_at[slot] orelse return error.NotFilling;
+        // TF_FLASH_POOL_CHUNK_DECODE: a long prompt's piece while a decoder runs beside it (0: the whole window)
+        const cap = b.chunkCap(short, slot);
         if (at < ids.len) {
+            // fair: a long prompt's chunk runs only while the pool can map it beside the decoders' reserves; else
+            // it waits (one call a visit: the decode rounds go on). Never on a slot whose pages are on the host tier.
+            if (b.fair and b.spilled[slot]) {
+                // its caches lost in a move (poolBetween ended the stream): the lane host drops the job
+                if (b.runner.kvPool()) |p| if (p.state(slot) == .lost) {
+                    std.log.err("flash: slot {d}'s caches were lost in a spill at {d} of {d} prompt rows: its request ends with an error", .{ slot, at, ids.len });
+                    return error.SpillLost;
+                };
+                if (b.chunk_decode > 0 and b.win_cut[slot]) b.spill_mid[slot] = true; // a cut window part-run
+                return b.fillWaits(slot, at, ids.len, "its pages are on the host tier");
+            }
+            if (b.fair and !short and !b.serial and !b.chunkFits(slot, b.fitEnd(s, slot, at, cap))) return b.fillWaits(slot, at, ids.len, "the decoders' reserve");
+            if (b.fair and !short and b.serial and !b.headFits(s, slot, b.fitEnd(s, slot, at, cap))) {
+                b.headClaim(s, slot, b.fitEnd(s, slot, at, cap));
+                return b.fillWaits(slot, at, ids.len, "the head's chunk beside what the others hold and the short floor");
+            }
+            if (b.fair) b.fillGoes(slot, at, ids.len);
+            s.fill_waits = false;
             try b.runner.select(slot);
-            at = try b.chunkSlot(s, slot, at);
+            const t0 = xq.now();
+            const from = at;
+            at = b.chunkSlot(s, slot, at, cap) catch |e| {
+                if (!xq.pool_plan.poolRetry(e)) return e;
+                // the chunk's pages did not come within the pool's wait (the forward's first step: nothing ran, no row
+                // written). Not an error mid-stream (the watchdog on or off): room is made now and the same chunk runs
+                // again at the pass's next visit; no progress is counted, so with the watchdog on it is rescued at T and
+                // the cap bounds it
+                xq.pathRan("pool_chunk_retry");
+                std.log.warn("flash: slot {d}'s prompt pass found no KV pages for its chunk at row {d} of {d} ({s}): marked streams to the mapper, colder ones to the host tier; the chunk runs again at the next visit", .{ slot, at, ids.len, @errorName(e) });
+                b.poolRoom(slot);
+                s.fill_waits = true; // a wait, not a chunk that ran (the `pool` order polls the fills behind it)
+                return false;
+            };
             b.fill_at[slot] = at;
+            s.steps_ran += 1; // a chunk ran (the lane host's count: Watch.steps, the watchdog's progress)
+            b.claimEnd(s); // the serial head's chunk ran: its claim ends (it claims again if its next chunk waits)
+            if (b.serial and !short) {
+                const f = &b.fills[slot];
+                if (f.chunks == 0) f.first = t0;
+                f.chunks += 1;
+                const dt = xq.now() - t0;
+                f.chunk_s += dt;
+                if (b.chunk_decode > 0 and at < b.win_end[slot]) f.cut += 1;
+                if (b.runner.timing) {
+                    const k = @min(from / 32768, b.chunk_hist_s.len - 1);
+                    if (b.piece_cut) {
+                        b.cut_hist_s[k] += dt;
+                        b.cut_hist_n[k] += 1;
+                        b.cut_hist_r[k] += at - from;
+                    } else {
+                        b.chunk_hist_s[k] += dt;
+                        b.chunk_hist_n[k] += 1;
+                    }
+                }
+            }
         }
         if (at < ids.len) return false;
         b.fill_at[slot] = null;
         try b.finishSlot(s, slot);
+        if (b.serial and !short) b.serialDone(s, slot);
         return true;
     }
 
-    /// prefillSlot's start: the slot reset, a kept state restored; the row the pass goes on from.
-    fn beginSlot(b: *Lanes, s: *lanes.Stream, slot: u32) !usize {
+    /// prefillSlot's start: the slot reset, a kept state restored; the row the pass goes on from. `whole`: the mapper
+    /// maps toward the prompt's end at once (the fair policy's steps ask chunk by chunk instead).
+    fn beginSlot(b: *Lanes, s: *lanes.Stream, slot: u32, whole: bool) !usize {
         const ids = s.prompt();
         if (ids.len == 0 or ids.len + s.max_new + 17 > b.runner.context) return error.PromptTooLong;
         const r = b.runner;
         // the mapper maps the slot toward the prompt's end while the pass runs; each chunk (and a restore) waits only
         // for its own rows
-        r.poolWant(slot, ids.len + xq.pool.slack());
+        if (whole) r.poolWant(slot, ids.len + xq.pool.slack());
         b.wtEnd(slot); // an earlier pass's copies out of this slot land before the reset writes it
         try r.select(slot);
         try r.reset();
+        b.win_end[slot] = 0; // TF_FLASH_POOL_CHUNK_DECODE: no window yet (a slot's last pass left its own)
+        b.win_cut[slot] = false;
+        b.spill_mid[slot] = false;
+        b.wait_mid[slot] = false;
         b.tapped = 0;
         b.tail = null;
         if (b.drafter) |d| {
@@ -806,14 +1003,44 @@ pub const Lanes = struct {
     }
 
     /// One chunk of slot `slot`'s prompt pass from row `at` (the slot selected); the row after it. Chunks are cut
-    /// where the request's chunks and the cache's marks are, as a fresh pass cuts them.
-    fn chunkSlot(b: *Lanes, s: *lanes.Stream, slot: u32, at: usize) !usize {
+    /// where the request's chunks and the cache's marks are, as a fresh pass cuts them. `cap` (TF_FLASH_POOL_CHUNK_DECODE
+    /// with a decoder beside it; 0: none): the window's next piece of that many rows (xq.subEnd).
+    fn chunkSlot(b: *Lanes, s: *lanes.Stream, slot: u32, at: usize, cap: usize) !usize {
         const ids = s.prompt();
         const r = b.runner;
         if (s.isCancelled()) return error.Cancelled;
         r.taps_on = b.drafter != null;
         defer r.taps_on = false;
         if (b.drafter) |d| try d.use(slot);
+        const win = if (b.chunk_decode > 0) b.windowEnd(s, slot, at) else cutAt(s, at);
+        const end = xq.subEnd(at, win, cap);
+        b.piece_cut = false;
+        if (b.chunk_decode > 0) {
+            // the paths the window's server A/B requires (switch on only; the off path is cutAt as before)
+            if (end < win) xq.pathRan("pool_chunk_decode");
+            if (cap > 0 and at % xq.chunk_quantum != 0) xq.pathRan("pool_chunk_unaligned"); // a capped call from a restore depth or a mark
+            if (cap > 0 and end == win and (win - at) % xq.chunk_quantum != 0 and !b.win_cut[slot]) xq.pathRan("pool_chunk_whole"); // capped, run whole
+            if (cap == 0 and b.win_cut[slot]) xq.pathRan("pool_chunk_finish"); // no decoder this call: the cut window finished, not a new one
+            if (b.spill_mid[slot]) {
+                xq.pathRan("pool_chunk_spill_resume");
+                b.spill_mid[slot] = false;
+            }
+            if (b.wait_mid[slot]) {
+                xq.pathRan("pool_chunk_wait_resume");
+                b.wait_mid[slot] = false;
+            }
+            b.piece_cut = end < win or b.win_cut[slot];
+            b.win_cut[slot] = end < win;
+        }
+        try r.prompt(ids[at..end], end == ids.len);
+        b.wtChunk(slot, @intCast(end)); // the chunk's settled rows to the host tier, on the copy engine behind it
+        if (std.mem.indexOfScalar(u32, s.reuse.marks, @intCast(end)) != null) if (s.reuse.hook) |k| k.at(k.ptr, s, @intCast(end));
+        return end;
+    }
+
+    /// The engine's chunk from `at`: chunkEnd's, cut where the request's chunks and the cache's marks are.
+    fn cutAt(s: *const lanes.Stream, at: usize) usize {
+        const ids = s.prompt();
         var end = xq.chunkEnd(at, ids.len);
         for (s.chunks) |cut| if (cut > at and cut < end) {
             end = cut;
@@ -821,10 +1048,37 @@ pub const Lanes = struct {
         for (s.reuse.marks) |mark| if (mark > at and mark < end) {
             end = mark;
         };
-        try r.prompt(ids[at..end], end == ids.len);
-        b.wtChunk(slot, @intCast(end)); // the chunk's settled rows to the host tier, on the copy engine behind it
-        if (std.mem.indexOfScalar(u32, s.reuse.marks, @intCast(end)) != null) if (s.reuse.hook) |k| k.at(k.ptr, s, @intCast(end));
         return end;
+    }
+
+    /// TF_FLASH_POOL_CHUNK_DECODE: the window slot `slot`'s pass at `at` is in (cutAt at the window's start), kept
+    /// until the pass reaches its end.
+    fn windowEnd(b: *Lanes, s: *const lanes.Stream, slot: u32, at: usize) usize {
+        if (b.win_end[slot] <= at or b.win_end[slot] > s.prompt().len) {
+            const w = cutAt(s, at);
+            b.win_end[slot] = w;
+            b.win_cut[slot] = false;
+            if (w < xq.chunkEnd(at, s.prompt().len) and std.mem.indexOfScalar(u32, s.reuse.marks, @intCast(w)) != null) xq.pathRan("pool_chunk_win_mark");
+        }
+        return b.win_end[slot];
+    }
+
+    /// The row the next chunk ends at, for the pool's checks before it runs: today's chunkEnd with the switch off (the
+    /// same pages asked as before); with it, exactly what chunkSlot will run.
+    fn fitEnd(b: *Lanes, s: *const lanes.Stream, slot: u32, at: usize, cap: usize) usize {
+        if (b.chunk_decode == 0) return xq.chunkEnd(at, s.prompt().len);
+        return xq.subEnd(at, b.windowEnd(s, slot, at), cap);
+    }
+
+    /// TF_FLASH_POOL_CHUNK_DECODE's cap for slot `slot`'s long prompt's next piece: the switch's rows while another
+    /// stream decodes (not filling, not on the host tier, not paused or ended); 0 for a short prompt, the switch off,
+    /// or no decoder.
+    fn chunkCap(b: *const Lanes, short: bool, slot: u32) usize {
+        if (b.chunk_decode == 0 or short) return 0;
+        for (0..b.slots) |i| if (b.owners[i]) |o| {
+            if (i != slot and !b.spilled[i] and b.fill_at[i] == null and !o.finished and !o.paused) return b.chunk_decode;
+        };
+        return 0;
     }
 
     /// prefillSlot's end: a sampled or structured stream's first-row logits kept.
@@ -1443,8 +1697,39 @@ pub const Lanes = struct {
         }
         b.seq += 1;
         b.admitted[slot] = b.seq;
-        b.poolPressure(.{ .slot = slot, .pages = b.runner.poolStreamPages(@min(s.prompt().len + xq.pool.slack() + 256, b.runner.context)) });
-        try b.prefillSlot(s, slot);
+        if (s.pool_seq == 0) s.pool_seq = b.seq; // fn-final: its place among the pool's waiters (its victims are younger)
+        if (b.start_need) {
+            xq.pathRan("pool_start_need");
+            b.runner.forgetPos(slot); // a whole pass reserves the whole prompt: only the stale position goes
+        }
+        const pages = b.runner.poolStreamPages(@min(s.prompt().len + xq.pool.slack() + 256, b.runner.context));
+        // TF_FLASH_STEPS=0's whole passes (the watchdog on or off): priced at the start as prefillStepFn's; a pass that
+        // is short, or whose pages do not come mid-pass, goes back to the queue before any token (LaneMemory: the lane
+        // host requeues it, the slot freed by the errdefer), never PoolFull mid-stream
+        b.roomFor(slot, pages);
+        // spills in flight land within a few hundred ms; a whole pass blocks the loop anyway. Bounded by the clock (4 s),
+        // not by a count of sleeps (fn-watchdog4d: each sleep can run long)
+        const until = nowNs() + 4 * std.time.ns_per_s;
+        var spun = false;
+        while (b.backstop and b.startShort(slot, pages) and nowNs() < until) {
+            spun = true;
+            var ts: std.c.timespec = .{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
+            _ = std.c.nanosleep(&ts, null);
+        }
+        if (b.startShort(slot, pages)) {
+            // fn-final (review, Nov 29): the 4 s bound EXPIRED with the pass still short: the backstop acted (BACKSTOP)
+            if (spun) {
+                xq.pathRan("pool_backstop_expired");
+                std.log.warn("flash: kv pool: backstop expired: a {d}-token whole pass waited 4 s at its start in slot {d} and is still short: it goes back to the queue", .{ s.prompt().len, slot });
+            }
+            return error.LaneMemory;
+        }
+        b.prefillSlot(s, slot) catch |e| {
+            if (!xq.pool_plan.poolRetry(e)) return e;
+            xq.pathRan("pool_pass_requeue");
+            std.log.warn("flash: slot {d}'s whole prompt pass found no KV pages ({s}): it goes back to the queue (no token sent yet)", .{ slot, @errorName(e) });
+            return error.LaneMemory;
+        };
     }
 
     /// A drafting stream's prompt pass (Drafted in front): each chunk's taps to `sink` while acts.taps holds them.
@@ -1782,53 +2067,274 @@ pub const Lanes = struct {
     // ------------------------------------------------------------------ the KV pool's spills
 
     /// Whether a prompt of `prompt` tokens can start now: its pages free beside the running streams' needs, or
-    /// freeable by spilling them within the host budget. (The lane host's admission thread asks; it reads the
-    /// pool's atomics and this engine's bookkeeping, which only move between rounds.)
-    pub fn admits(b: *const Lanes, prompt: u32) bool {
+    /// freeable by spilling them within the host budget. (The lane host's admission asks, on the engine thread
+    /// between rounds; it reads the pool's atomics and this engine's bookkeeping.) Fair: its whole reserve beside
+    /// every promise (fair.View.admits), nobody spilled for it; a wait is logged.
+    pub fn admits(b: *Lanes, prompt: u32) bool {
+        return b.admitsAs(prompt, .new);
+    }
+
+    /// admits for `asker` (a new request, or a pass about to begin: prefillStepFn). Page-budget admission (fn-final, the
+    /// D1 ruling; the watchdog on or off): while the pool's first waiter's reservation binds the asker (firstWaiter,
+    /// reservesFor), a prompt, short or long, is admitted only when its pages fit in what is free less that reservation
+    /// (and its margin), and held otherwise: nothing is spilled for it and no clock decides. Nothing waiting: as before,
+    /// the shortfall may come from spilling running decoders within the host budget.
+    fn admitsAs(b: *Lanes, prompt: u32, asker: Asker) bool {
         const p = b.runner.kvPool() orelse return true;
         const want = b.runner.poolStreamPages(@min(prompt + xq.pool.slack() + 256, b.runner.context));
         if (want > p.capacity) return false;
-        const used = b.poolUsed(want);
+        if (b.fair) return if (b.serial) b.serialAdmits(prompt) else b.fairAdmits(prompt);
+        const used = b.poolUsedFor(want, asker);
         if (used <= p.capacity) return true;
+        if (b.reservesFor(asker)) {
+            xq.pathRan("pool_wait_reserve"); // held: its pages do not fit beside the first waiter's reservation
+            return false;
+        }
         // the shortfall must come from running streams, and their pages must fit the host budget
         const short: u64 = used - p.capacity;
         var spillable: u64 = 0; // decoding streams only: a filling one is never a victim
-        for (0..b.slots) |i| if (b.owners[i] != null and !b.spilled[i] and b.fill_at[i] == null) {
+        for (0..b.slots) |i| if (b.owners[i] != null and !b.spilled[i] and !b.held[i] and b.fill_at[i] == null) {
             spillable += b.needPages(@intCast(i));
         };
         return short <= spillable and b.spillBytes() + short * xq.pool.PAGE * 4 <= b.spill_budget;
     }
 
+    /// The progress watchdog's never-fit check (Admit.never): when a `prompt`-token request could not be admitted even
+    /// with nothing else running (admits' first refusal: its pages past the pool's whole capacity), the largest prompt
+    /// that could; null: it fits some day (or there is no pool).
+    pub fn neverFits(b: *const Lanes, prompt: u32) ?u32 {
+        const p = b.runner.kvPool() orelse return null;
+        const ctx = b.runner.context;
+        const pages = struct {
+            fn of(l: *const Lanes, n: usize, c: usize) usize {
+                return l.runner.poolStreamPages(@min(n + xq.pool.slack() + 256, c));
+            }
+        };
+        if (pages.of(b, prompt, ctx) <= p.capacity) return null;
+        // the largest prompt whose pages fit (streamPages grows with tokens): a bisection over [0, prompt)
+        var lo: usize = 0;
+        var hi: usize = prompt; // pages.of(hi) > capacity
+        if (pages.of(b, 0, ctx) > p.capacity) return 0;
+        while (hi - lo > 1) {
+            const mid = lo + (hi - lo) / 2;
+            if (pages.of(b, mid, ctx) <= p.capacity) lo = mid else hi = mid;
+        }
+        return @intCast(lo);
+    }
+
     /// Pages a card slot `slot`'s stream needs for its next 256 tokens; a filling one, for its whole prompt (its
-    /// pass cannot pause for room: a filling stream is never a victim).
+    /// pass cannot pause for room: a filling stream is never a victim). Fair: a filling one for the rows it holds
+    /// (its pass waits for the rest, chunk by chunk).
     fn needPages(b: *const Lanes, slot: u32) usize {
         var at: usize = b.runner.posOf(slot);
-        if (b.fill_at[slot] != null) if (b.owners[slot]) |s| {
-            at = @max(at, s.prompt().len);
+        if (b.fill_at[slot]) |fill| if (b.owners[slot]) |s| {
+            at = if (b.fair) @max(at, fill) else @max(at, s.prompt().len);
         };
         return b.runner.poolStreamPages(@min(at + 256 + xq.pool.slack(), b.runner.context));
     }
 
-    /// Pages the running streams need soon plus the pages spills in flight still hold, against the capacity.
+    /// Who measures the pool (fn-final, page-budget admission): what the pool's first waiter's reservation means to it.
+    const Asker = union(enum) {
+        /// what the streams on the cards hold or need (a running stream's growth, holds, poolShortAlone): no reservation.
+        /// The streams on the cards are never spilled for a reservation; the first comes back as they drain
+        cards,
+        /// a new request, or anything that waited after the first (admits, shortFn's queue, a return not first): the
+        /// first's reservation and its return margin
+        new,
+        /// a prompt pass about to begin, first seen at this sequence number (Stream.pool_seq): the first's reservation
+        /// only if the first waited before it (xq.pool_plan.reserves: a stream spilled for this pass never blocks it)
+        start: u64,
+        /// the pool's first return itself (poolBetween's resume, rescueFn, shortFn): its pages counted, no margin (the
+        /// caller adds its own)
+        first,
+    };
+
+    /// The pool's first waiter (fn-final, D1; the progress watchdog on or off): the watchdog's first rescued stream
+    /// (sequence 0: ahead of everything), else whichever waited first of the oldest stream on the host tier (by
+    /// spill_seq) and the pending start's claim (by its Stream.pool_seq). `pages`: what is reserved for it while it
+    /// waits (a return on the host tier: returnPages; one still moving is counted by its state instead: 0; a claim: its
+    /// pass's pages); `margin`: what an asker other than the first leaves free beside it (a return's returnMargin).
+    const Waiter = struct { slot: ?usize, seq: u64, pages: usize, margin: usize };
+    fn firstWaiter(b: *const Lanes) ?Waiter {
+        const p = b.runner.kvPool() orelse return null;
+        if (b.poolFirst()) |f| {
+            const out = p.state(f) == .out;
+            const pages = if (out) b.returnPages(@intCast(f)) else 0;
+            return .{ .slot = f, .seq = if (b.rescue_seq[f] != 0) 0 else b.spill_seq[f], .pages = pages, .margin = if (out) xq.pool_plan.returnMargin(p.capacity, pages) else 0 };
+        }
+        if (b.claim.s != null) return .{ .slot = null, .seq = b.claim.seq, .pages = b.claim.pages, .margin = 0 };
+        return null;
+    }
+
+    /// Whether the pool's first waiter's reservation binds `asker` (it waited before the asker; never the cards).
+    fn reservesFor(b: *const Lanes, asker: Asker) bool {
+        const f = b.firstWaiter() orelse return false;
+        return switch (asker) {
+            .cards => false,
+            .new, .first => true,
+            .start => |seq| xq.pool_plan.reserves(f.seq, seq),
+        };
+    }
+
+    /// Pages the running streams need soon plus the pages spills in flight still hold, against the capacity, as a new
+    /// request measures them (the first waiter's reservation and margin in).
     fn poolShort(b: *const Lanes, extra: usize) bool {
+        return b.poolShortFor(extra, .new);
+    }
+
+    fn poolShortFor(b: *const Lanes, extra: usize, asker: Asker) bool {
         const p = b.runner.kvPool() orelse return false;
-        return b.poolUsed(extra) > p.capacity;
+        return b.poolUsedFor(extra, asker) > p.capacity;
     }
 
     fn poolUsed(b: *const Lanes, extra: usize) usize {
+        return b.poolUsedFor(extra, .new);
+    }
+
+    /// poolUsed as `asker` measures it: every stream's pages (running: its next 256 tokens; held: what it keeps; spilling
+    /// or coming back: every page it holds or is taking), plus the pool's first waiter's reservation when it binds the
+    /// asker (a return on the host tier: its returnPages, and for an asker other than the first itself its margin; a
+    /// claim: its pass's pages). The asker .cards: what the streams on the cards hold or need, nothing reserved.
+    fn poolUsedFor(b: *const Lanes, extra: usize, asker: Asker) usize {
         const p = b.runner.kvPool() orelse return 0;
         var used: usize = extra;
         for (0..b.slots) |i| {
             if (b.owners[i] == null) continue;
             // running: its next 256 tokens; spilling (marked or copying out) or coming back: every page it holds
-            // or is taking, plus that
-            if (!b.spilled[i]) used += b.needPages(@intCast(i)) else switch (p.state(i)) {
+            // or is taking, plus that; on the host tier: nothing (a reservation is counted below)
+            if (!b.spilled[i]) used += if (b.held[i]) b.heldPages(@intCast(i)) else b.needPages(@intCast(i)) else switch (p.state(i)) {
                 .out_req, .out_working, .in_req, .in_working, .in_done, .failed, .lost => used += @max(p.spill_pages[i], b.needPages(@intCast(i))),
                 .none => used += b.needPages(@intCast(i)), // marked, not handed over yet: still mapped
                 .out => {},
             }
         }
+        if (!b.reservesFor(asker)) return used;
+        const f = b.firstWaiter().?;
+        used += f.pages;
+        if (asker != .first) used += f.margin;
         return used;
+    }
+
+    /// fn-final (review, Nov 29; the free-page gate, tools/flash/poolfree.py): the pool's census for the load ledger
+    /// (/metrics tensorfold:kv_pool_{capacity,available,promised,reclaimable}_tokens{pool="main"}), engine thread only
+    /// (the claim and the waiters are the engine thread's). Pages a card, as tokens at the pool's mean density (poolTokens:
+    /// the tokens a whole-context stream holds a page), so capacity = available + promised + what the streams on the cards
+    /// hold or need. available: the capacity less the streams on the cards (poolUsedFor .cards: running at their next
+    /// 256 tokens, held, spilling or coming back) and less every slot's hard need the pool still counts (Pool.room: a slot
+    /// that was never released, the unspill 60 s dead-slot path, shows here even with no owner), less what is promised.
+    /// promised: the pool's first waiter's reservation (a return's pages and margin, or a claim's pass) and a claim that
+    /// is not the first waiter. reclaimable: 0 (the prompt store's states are not pool pages). At idle the census is the
+    /// boot's: available = capacity, promised 0; anything else is a page or a promise that outlived its stream.
+    pub fn poolCensus(b: *const Lanes) ?api.load_ledger.Pool {
+        const p = b.runner.kvPool() orelse return null;
+        const used = b.poolUsedFor(0, .cards);
+        var promised: usize = 0;
+        var claim_counted = false;
+        if (b.firstWaiter()) |f| {
+            promised += f.pages + f.margin;
+            claim_counted = f.slot == null;
+        }
+        if (b.claim.s != null and !claim_counted) promised += b.claim.pages;
+        const free = @min(p.capacity -| used, p.room());
+        return .{ .capacity = b.poolTokens(p.capacity), .available = b.poolTokens(free -| promised), .promised = b.poolTokens(promised), .reclaimable = 0 };
+    }
+
+    /// `pages` pages a card as tokens: pages x context / the pages a whole-context stream takes (a linear count, so the
+    /// census's parts add up; 0 with no pool shape).
+    fn poolTokens(b: *const Lanes, pages: usize) u64 {
+        const whole = b.runner.poolStreamPages(b.runner.context);
+        if (whole == 0) return 0;
+        return @as(u64, pages) * b.runner.context / whole;
+    }
+
+    /// The census to the lane host's load ledger when it changed since the last one sent (engine thread; boot, every host
+    /// loop's tick, every release). No ledger (b.host null) or no pool: nothing.
+    pub fn publishPool(b: *Lanes) void {
+        const h = b.host orelse return;
+        const c = b.poolCensus() orelse return;
+        if (b.census) |last| if (std.meta.eql(last, c)) return;
+        b.census = c;
+        api.LaneHost.Load.poolChanged(h, c);
+    }
+
+    /// poolUsedFor(.cards) or (.new): `reserve` false, what the streams on the cards hold or need.
+    fn poolUsedAs(b: *const Lanes, extra: usize, reserve: bool) usize {
+        return b.poolUsedFor(extra, if (reserve) .new else .cards);
+    }
+
+    /// Pages a held stream keeps (its rows so far and the slack): it does not grow while held.
+    fn heldPages(b: *const Lanes, slot: u32) usize {
+        return b.runner.poolStreamPages(@min(b.runner.posOf(slot) + xq.pool.slack(), b.runner.context));
+    }
+
+    /// Pages a spilled stream's return takes: what it held, or its next 256 tokens' need if more, never past the whole
+    /// pool (xq.pool_plan.returnPages: it can always come back alone; at the pool's end it then ends as length).
+    fn returnPages(b: *const Lanes, slot: u32) usize {
+        const p = b.runner.kvPool() orelse return 0;
+        return xq.pool_plan.returnPages(p.capacity, p.spill_pages[slot], b.needPages(slot));
+    }
+
+    /// The pool's first return (the progress watchdog on or off): the watchdog's first rescued stream, else the stream
+    /// paused for the host tier first (by spill_seq; a later spill never ahead) unless a refused start waited before it
+    /// (its claim is then the first waiter: firstWaiter). From the moment it waits (fn-final, D1: no bound to wait out)
+    /// its return is reserved against every newer asker (poolUsedFor: no new pass takes its pages, page-budget
+    /// admission), it comes back before every other spill (poolBetween), and its pending resume is never cancelled
+    /// (roomFor, poolShortAlone). Null: nothing on the host tier and nothing rescued (a pool that never filled).
+    fn poolFirst(b: *const Lanes) ?usize {
+        return b.rescueFirst() orelse b.waitFirst();
+    }
+
+    /// The oldest stream on the host tier (xq.pool_plan.firstWaiting, by spill_seq), unless the pending start's claim
+    /// waited before it; no clock.
+    fn waitFirst(b: *const Lanes) ?usize {
+        var elig: [xq.MAX_SLOTS]bool = @splat(false);
+        var any = false;
+        for (0..b.slots) |i| {
+            elig[i] = b.owners[i] != null and b.spilled[i];
+            any = any or elig[i];
+        }
+        if (!any) return null;
+        return xq.pool_plan.firstWaiting(b.spill_seq[0..b.slots], elig[0..b.slots], if (b.claim.s != null and !b.claim.head) b.claim.seq else std.math.maxInt(u64));
+    }
+
+    /// A prompt pass whose start was refused (pool_start_wait, or admits at its visit) claims its pages (fn-final, D1):
+    /// while it is the pool's first waiter (it waited before every stream on the host tier) its pass is reserved against
+    /// every newer asker, so the room its own spills free between visits is its, by pages, not by a landing wait. The
+    /// oldest refused start holds the claim; it ends when that pass begins or its stream is released.
+    fn claimStart(b: *Lanes, s: *lanes.Stream, pages: usize) void {
+        b.claimAs(s, pages, false);
+    }
+
+    /// claimStart; `head`: the serial head's claim (FlashLanes.claim's two kinds).
+    fn claimAs(b: *Lanes, s: *lanes.Stream, pages: usize, head: bool) void {
+        if (b.claim.s) |c| if (c != s and b.claim.seq <= s.pool_seq) return; // an older start holds it
+        if (b.claim.s != s) {
+            if (head) xq.pathRan("pool_head_claim") else xq.pathRan("pool_start_claim");
+            std.log.info("flash: a {d}-token prompt's {s} waits for {d} pages a card: they are claimed for it (no newer prompt takes them)", .{ s.prompt().len, if (head) "next chunk (the serial head)" else "start", pages });
+        }
+        b.claim = .{ .s = s, .pages = pages, .seq = s.pool_seq, .seen_ns = nowNs(), .head = head };
+    }
+
+    fn claimEnd(b: *Lanes, s: *const lanes.Stream) void {
+        if (b.claim.s == s) b.claim = .{};
+    }
+
+    /// A claim whose stream the lane host has not asked about for 120 s is a release that never came (fail open, as
+    /// fair2's head-of-line promises): an error line, and the claim ends. Not the admission mechanism: a safety net.
+    fn claimExpire(b: *Lanes) void {
+        if (b.claim.s == null) return;
+        const idle = nowNs() -| b.claim.seen_ns;
+        if (idle < 120 * std.time.ns_per_s) return;
+        std.log.err("flash: kv pool: a refused prompt start was not asked about for {d:.0} s (its release never came): its claim on {d} pages ends", .{ @as(f64, @floatFromInt(idle)) / 1e9, b.claim.pages });
+        b.claim = .{};
+    }
+
+    /// The progress watchdog's first rescued stream still owned and paused by the pool (xq.pool_plan.firstRescued:
+    /// rescue order, a later rescue never ahead); null: none (with the watchdog off rescueFn never runs: rescue_seq stays 0).
+    fn rescueFirst(b: *const Lanes) ?usize {
+        var elig: [xq.MAX_SLOTS]bool = @splat(false);
+        for (0..b.slots) |i| elig[i] = b.owners[i] != null and b.spilled[i];
+        return xq.pool_plan.firstRescued(b.rescue_seq[0..b.slots], elig[0..b.slots]);
     }
 
     /// Pinned host the spills hold or are about to (marked ones by their soon need, sized at copy-out).
@@ -1860,72 +2366,821 @@ pub const Lanes = struct {
                 p.spillRequest(i);
             };
         }
+        // a reply at the KV pool's end (poolShortAlone): it ends as length, released at the next sweep
+        for (0..b.slots) |i| if (b.at_end[i]) {
+            b.at_end[i] = false;
+            if (b.owners[i]) |s| {
+                s.paused = false;
+                s.finished = true;
+                s.reason = .length;
+            }
+        };
+        // held streams run again once their next 256 tokens fit beside everything else
+        for (0..b.slots) |i| if (b.held[i]) {
+            const s = b.owners[i] orelse {
+                b.held[i] = false;
+                continue;
+            };
+            // the hold's own measure (poolShortAlone): what the streams on the cards hold, a rescued return's
+            // reservation left out, so a held stream is never kept off the cards by a return it blocks
+            if (xq.pool_plan.holdEnds(p.capacity, b.poolUsedAs(0, false) -| b.heldPages(@intCast(i)), b.needPages(@intCast(i)))) {
+                b.held[i] = false;
+                s.paused = false;
+                std.log.info("flash: slot {d} runs again: its pages fit ({d} tokens)", .{ i, b.runner.posOf(@intCast(i)) });
+            }
+        };
         var oldest: ?usize = null;
         for (0..b.slots) |i| {
             if (!b.spilled[i]) continue;
-            switch (p.state(i)) {
-                .in_done => {
-                    p.resumed(i);
-                    b.spilled[i] = false;
-                    b.resumed_at[i] = b.vrounds;
-                    if (b.owners[i]) |s| s.paused = false;
-                    std.log.info("flash: slot {d} back from the host tier at {d} tokens", .{ i, b.runner.posOf(@intCast(i)) });
-                },
-                .out => if (oldest == null or b.spill_seq[i] < b.spill_seq[oldest.?]) {
-                    oldest = i;
-                },
-                .failed => { // refused before any page left: it runs on where it is
-                    p.acknowledge(i);
-                    b.spilled[i] = false;
-                    b.resumed_at[i] = b.vrounds;
-                    if (b.owners[i]) |s| s.paused = false;
-                    std.log.warn("flash: slot {d}'s spill was refused: it stays on the cards", .{i});
-                },
-                .lost => if (b.owners[i]) |s| { // pages gone: it cannot go on; it ends with an error, released next sweep
-                    s.paused = false;
-                    s.finished = true;
-                    s.reason = .@"error";
-                    s.problem = "the KV pool lost this stream's caches while moving them to or from host memory";
-                    std.log.err("flash: slot {d}'s caches were lost in a spill: its request ends with an error", .{i});
-                },
-                else => {},
-            }
+            if (p.state(i) == .out) {
+                if (oldest == null or b.spill_seq[i] < b.spill_seq[oldest.?]) oldest = i;
+            } else _ = b.takeBack(i);
         }
-        // one resume at a time, with 64 pages of margin over everything the running streams need soon
+        // the pool's first return (poolFirst: the progress watchdog's first rescued stream, else the oldest on the host
+        // tier, unless a refused start's claim waited first) comes back before every other spill, its return reserved
+        // (poolUsedFor): while it is still on its way out, no other comes back; none: the oldest first, as before
+        b.claimExpire();
+        const first = b.poolFirst();
+        if (first) |r| oldest = if (p.state(r) == .out) r else null;
+        // one resume at a time, with 64 pages of margin over everything the running streams need soon (less when the
+        // stream alone would leave fewer, xq.pool_plan.returnMargin, so a stream the pool held before always comes back
+        // once nothing else holds pages; the watchdog on or off: with no 60 s wakeOne wait, it is the only way back)
         if (oldest) |i| {
             var busy = false;
             for (0..b.slots) |j| busy = busy or (b.spilled[j] and (p.state(j) == .in_req or p.state(j) == .in_working));
-            if (!busy and !b.poolShort(p.spill_pages[i] + 64)) p.resumeRequest(i);
+            const extra = if (first == i)
+                xq.pool_plan.returnMargin(p.capacity, b.returnPages(@intCast(i))) // its pages already counted (reserved)
+            else
+                p.spill_pages[i] + xq.pool_plan.returnMargin(p.capacity, p.spill_pages[i]);
+            // fair2's serial short floor: a long fill comes back with the short floor beside it (none once its head took
+            // the floor). Never on the pool's first return (D2): it is counted at no more than the whole pool, so it can
+            // always come back alone; a floor on it could keep it out for good
+            const floor: usize = if (first != i and b.serial and b.fill_at[i] != null and b.head.level < 2) b.short_floor * b.runner.poolStreamPages(fair.SHORT_ROWS + fair.grow()) else 0;
+            // the first measures beside its own reservation (its pages counted once, its margin in `extra`); any other
+            // beside the first waiter's (a return's pages and margin, or a refused start's claim)
+            if (!busy and !b.poolShortFor(extra + floor, if (first == i) .first else .new)) p.resumeRequest(i);
         }
+    }
+
+    /// A spilled slot whose move ended, taken back by the lanes (poolBetween each round; roomFor before a prompt pass is
+    /// priced or its chunk retried, fn-watchdog4c): in_done runs again on the cards, failed stays on them, lost ends with
+    /// an error. True: it came back (in_done). Anything else (on the host tier, a move pending or running): nothing.
+    fn takeBack(b: *Lanes, i: usize) bool {
+        const p = b.runner.kvPool() orelse return false;
+        switch (p.state(i)) {
+            .in_done => {
+                const first_back = b.poolFirst() == i;
+                p.resumed(i);
+                b.spilled[i] = false;
+                b.resumed_at[i] = b.vrounds;
+                if (b.fills[i].spill_t > 0) b.fills[i].spill_s += xq.now() - b.fills[i].spill_t; // fair2's fill stat
+                b.fills[i].spill_t = 0;
+                if (b.owners[i]) |s| s.paused = false;
+                std.log.info("flash: slot {d} back from the host tier at {d} tokens", .{ i, b.runner.posOf(@intCast(i)) });
+                if (b.rescue_seq[i] != 0) {
+                    b.rescue_seq[i] = 0;
+                    xq.pathRan("progress_rescue_back");
+                    std.log.info("flash: progress watchdog: slot {d} is back on the cards", .{i});
+                }
+                // fn-final: the pool's first waiter back (its reservation ends); how long it waited, for the window's record
+                if (first_back) {
+                    const waited = nowNs() -| b.spill_ns[i];
+                    xq.pathRan("pool_first_back");
+                    std.log.info("flash: slot {d}, the pool's first waiter, is back after {d:.1} s on the host tier", .{ i, @as(f64, @floatFromInt(waited)) / 1e9 });
+                }
+                return true;
+            },
+            .failed => { // refused before any page left: it runs on where it is
+                p.acknowledge(i);
+                b.fills[i].spill_t = 0;
+                b.spilled[i] = false;
+                b.resumed_at[i] = b.vrounds;
+                b.rescue_seq[i] = 0;
+                if (b.owners[i]) |s| s.paused = false;
+                std.log.warn("flash: slot {d}'s spill was refused: it stays on the cards", .{i});
+            },
+            .lost => if (b.owners[i]) |s| { // pages gone: it cannot go on; it ends with an error, released next sweep
+                // a prompt pass (fair): its next step fails it with SpillLost (the lane host drops the job; the discard
+                // releases the slot, unspill acknowledges the lost move)
+                if (b.fair and b.fill_at[i] != null) return false;
+                s.paused = false;
+                s.finished = true;
+                s.reason = .@"error";
+                s.problem = "the KV pool lost this stream's caches while moving them to or from host memory";
+                std.log.err("flash: slot {d}'s caches were lost in a spill: its request ends with an error", .{i});
+            },
+            else => {},
+        }
+        return false;
+    }
+
+    /// The pool's tick (the lane host's Watch.upkeep; the progress watchdog on or off, fn-watchdog4), once a host loop
+    /// on the engine thread between rounds. When no stream runs on the cards (every owner paused by the pool), no round
+    /// reaches verify, so poolBetween runs here: marked streams go to the mapper, streams that came back and held
+    /// streams that fit run again, and the next return (the first rescued, else the oldest spill) is asked back once it
+    /// fits. It never waits: before it, the last stream's release waited up to 60 s for one return (wakeOne, retired),
+    /// and in fn-watchdog3's tight window that wait failed 4 times (a 23K-token stream that could not fit while marked
+    /// streams held their pages), each blocking the host loop 63.6 s: no cap was checked and nothing moved. A running
+    /// or filling stream: nothing here.
+    pub fn tickFn(ctx: *anyopaque) void {
+        const b: *Lanes = @ptrCast(@alignCast(ctx));
+        if (b.direct) return;
+        _ = b.runner.kvPool() orelse return;
+        b.publishPool(); // fn-final: the pool's census to the load ledger when it changed (every host loop)
+        var owned = false;
+        for (0..b.slots) |i| if (b.owners[i]) |s| {
+            if (!b.spilled[i] and !s.paused) return; // its rounds (verify) or visits (prefillStepFn) do this
+            owned = true;
+        };
+        if (!owned) return;
+        b.settle() catch |e| {
+            std.log.warn("flash: progress watchdog: the pool's tick could not settle the last round ({s})", .{@errorName(e)});
+            return;
+        };
+        b.poolBetween() catch |e| std.log.warn("flash: progress watchdog: the pool's tick: {s}", .{@errorName(e)});
+    }
+
+    /// Room for a prompt pass on the cards whose pages did not come (prefillStepFn's retry; the watchdog's rescue of a
+    /// filling prompt), between rounds: marked streams go to the mapper now (not at the next verify), pending resumes
+    /// that have not begun go back to the host tier (the mapper serves a resume before a pass's pages; the first
+    /// rescued keeps its request), and colder running streams go to the host tier at once (poolPressure, `slot` kept).
+    fn poolRoom(b: *Lanes, slot: u32) void {
+        b.roomFor(slot, 0);
+    }
+
+    /// poolRoom for a prompt about to begin (`pages`: its whole pass; 0: a pass on its way, counted by fill_at).
+    fn roomFor(b: *Lanes, slot: u32, pages: usize) void {
+        const p = b.runner.kvPool() orelse return;
+        var marked = false;
+        for (0..b.slots) |i| marked = marked or b.spill_mark[i];
+        if (marked) {
+            b.runner.syncAll() catch |e| {
+                std.log.warn("flash: pool room: sync before the marked spills: {s}", .{@errorName(e)});
+                return;
+            };
+            for (0..b.slots) |i| if (b.spill_mark[i]) {
+                b.spill_mark[i] = false;
+                b.runner.wtFenceSlot(@intCast(i)); // write-through copies out of its pages land first
+                p.spillRequest(i);
+            };
+        }
+        // fn-watchdog4c: streams the mapper brought back run again first (takeBack): a pass alone has no round to take them
+        // back (poolBetween), and a slot left in_done holds pages steal passes by (fn-watchdog4b's tightoff: 152 retries)
+        for (0..b.slots) |i| if (b.spilled[i] and b.takeBack(i)) xq.pathRan("pool_room_back");
+        const first = b.poolFirst();
+        for (0..b.slots) |i| if (b.spilled[i] and first != i and p.state(i) == .in_req) {
+            _ = p.cancel(i); // back to .out: asked again by poolBetween when it fits
+        };
+        b.poolPressure(.{ .slot = slot, .pages = pages });
+        // fn-watchdog4c: the spills asked for land within this visit (bounded), before the caller prices the pass
+        // (startShort): between visits the rounds' returns and new admissions took the pages they freed, and a 23K-token
+        // prompt never began (fn-watchdog4b's tightoff: 2,285 spills in 389 s, no row). Nothing in flight: no wait (no
+        // clock read). Bounded by the clock (fn-watchdog4d: 2,000 one-ms sleeps ran past 2 s, the engine thread blocked).
+        // fn-final: a backstop only (the pass's claim holds the room its spills free between visits, by pages);
+        // TF_FLASH_POOL_BACKSTOP=0 (test only): no wait
+        var waited = false;
+        if (!b.backstop and p.busy()) xq.pathRan("pool_backstop_skip");
+        if (b.backstop and p.busy()) {
+            const until = nowNs() + xq.pool_plan.land_wait_ms * std.time.ns_per_ms;
+            while (p.busy() and nowNs() < until) {
+                waited = true;
+                var ts: std.c.timespec = .{ .sec = 0, .nsec = std.time.ns_per_ms };
+                _ = std.c.nanosleep(&ts, null);
+            }
+        }
+        if (waited) xq.pathRan("pool_room_land");
+        // fn-final (review, Nov 29): the bound EXPIRED (spills still in flight at its end): the backstop acted, not the
+        // page budget; starvecheck's verdict counts these (BACKSTOP)
+        if (waited and p.busy()) {
+            xq.pathRan("pool_backstop_expired");
+            std.log.warn("flash: kv pool: backstop expired: roomFor's {d} ms landing wait ended with spills still in flight (slot {d})", .{ xq.pool_plan.land_wait_ms, slot });
+        }
+    }
+
+    /// Whether a prompt about to begin in `slot` (owner set, no pass yet) is short of its whole pass's `pages` beside
+    /// everything else (its slot's own stale charge, needPages at its old position, left out): xq.pool_plan.startFits.
+    /// fn-final: measured as the pass's own start (Asker.start, its Stream.pool_seq): the pool's first waiter's
+    /// reservation only if it waited before this pass was first seen (never the streams spilled for it).
+    fn startShort(b: *const Lanes, slot: u32, pages: usize) bool {
+        const p = b.runner.kvPool() orelse return false;
+        const others = b.poolUsedFor(0, b.startAsker(slot)) -| b.needPages(slot);
+        return !xq.pool_plan.startFits(p.capacity, others, pages);
+    }
+
+    /// The asker a pass in `slot` is (its Stream.pool_seq, stamped at its first start attempt); no owner: a new request.
+    fn startAsker(b: *const Lanes, slot: u32) Asker {
+        const o = b.owners[slot] orelse return .new;
+        return if (o.pool_seq != 0) .{ .start = o.pool_seq } else .new;
     }
 
     /// The decode thread guarantees the next rounds' need: while it would not fit, the coldest running stream is
     /// paused and marked (spilled at the next verify, or at once when `now`: between rounds, before a prompt).
     /// `extra`: pages a prompt about to start needs. Never the last running stream, never `keep`.
+    /// Fair: the victims picked in this call count as freed (their copies run; Pool.need waits for them), so only as
+    /// many streams spill as the shortfall needs (the old loop counts a victim held until its copy-out is done, and
+    /// so spilled every decoding stream for one long prompt: the Nov 25 soak).
     fn poolPressure(b: *Lanes, starting: ?struct { slot: u32, pages: usize }) void {
         const p = b.runner.kvPool() orelse return;
         const extra: usize = if (starting) |st| st.pages else 0;
-        while (b.poolShort(extra)) {
+        var going: usize = if (b.fair) b.outgoing() else 0;
+        // fn-final (D1): a pass about to begin makes room beside the waiters that waited before it (Asker.start); a
+        // running stream's growth is measured on the cards alone (never a spill for a reservation: the first comes back
+        // as the cards drain, and a spill made for it would make the next stream on the host tier the first, and so on)
+        const asker: Asker = if (starting) |st| b.startAsker(st.slot) else .cards;
+        while (b.poolUsedFor(extra, asker) -| going > p.capacity) {
             var running: usize = 0;
-            for (0..b.slots) |i| running += @intFromBool(b.owners[i] != null and !b.spilled[i]);
-            if (running <= 1 and starting == null) return;
-            const v = b.victim(if (starting) |st| st.slot else null) orelse return;
-            if (b.spillBytes() + @as(u64, b.needPages(@intCast(v))) * xq.pool.PAGE * 4 > b.spill_budget) {
-                std.log.warn("flash: the KV pool is short and the host spill budget ({d} GiB) is full: streams wait for pages", .{b.spill_budget >> 30});
+            for (0..b.slots) |i| running += @intFromBool(b.owners[i] != null and !b.spilled[i] and !b.held[i] and !b.at_end[i]);
+            if (running <= 1 and starting == null) return b.poolShortAlone();
+            // fn-final (D1): a pass about to begin while an older waiter's pages are reserved takes only free pages: it
+            // spills nothing (it waits, and claims its own pages if it is the oldest refused start)
+            if (starting != null and b.reservesFor(asker)) {
+                xq.pathRan("pool_start_hold");
                 return;
             }
+            const keep: ?u32 = if (starting) |st| st.slot else null;
+            // fair: fair2's pick (a long fill between chunks first), never a held or at_end stream (fairVictim's filter)
+            const picked = if (b.fair) b.fairVictim(keep) else if (b.victim(keep)) |v| Picked{ .slot = v, .why = "the coldest stream" } else null;
+            const v = (picked orelse {
+                if (starting == null) b.poolShortAlone();
+                return;
+            }).slot;
+            // serial level 3: the head cannot fit beside the decoders and a short that starts (admitted just before)
+            // never sends it out (each would, again and again); the short's pages come from the head's rows ahead
+            if (b.serial and b.head.level == 3 and starting != null and b.fill_at[v] != null) return;
+            const budget_ok = b.spillBytes() + @as(u64, b.needPages(@intCast(v))) * xq.pool.PAGE * 4 <= b.spill_budget;
+            if (!budget_ok) {
+                // the watchdog on or off: it waits on the cards (no spill, no growth) instead of the next rounds' pages
+                // failing under the streams that run (PoolFull mid-stream)
+                switch (xq.pool_plan.victimAction(budget_ok)) {
+                    .hold => b.hold(v, "the host spill budget is full"),
+                    .spill => unreachable,
+                }
+                continue;
+            }
+            // what poolUsed counts for it from here: marked, its need; handed over at once, its last spill's size too
+            if (b.fair) going += if (starting != null) @max(p.spill_pages[v], b.needPages(@intCast(v))) else b.needPages(@intCast(v));
             const s = b.owners[v].?;
+            b.claimEnd(s); // a claim holder sent to the host tier (fair: the serial head between chunks) waits as a spill
             s.paused = true;
             b.spilled[v] = true;
+            b.fills[v].spill_t = xq.now();
             b.seq += 1;
             b.spill_seq[v] = b.seq;
+            b.spill_ns[v] = nowNs();
             if (starting != null) {
                 // between rounds already: the cards finish its last kernels, then the mapper takes it
                 b.runner.syncAll() catch |e| std.log.err("flash: spill sync: {s}", .{@errorName(e)});
                 p.spillRequest(v);
             } else b.spill_mark[v] = true;
-            std.log.info("flash: the KV pool is short: slot {d} ({d} tokens, a {d}-token prompt) goes to the host tier", .{ v, b.runner.posOf(@intCast(v)), s.prompt().len });
+            std.log.info("flash: the KV pool is short: slot {d} ({d} tokens, a {d}-token prompt) goes to the host tier: {s}", .{ v, b.runner.posOf(@intCast(v)), s.prompt().len, picked.?.why });
         }
+    }
+
+    /// Holds slot `v`'s stream on the cards (the watchdog on or off): paused, its pages kept, no growth; it runs again once its
+    /// next 256 tokens fit (poolBetween, or the pool's tick when nothing runs: tickFn).
+    fn hold(b: *Lanes, v: usize, why: []const u8) void {
+        const s = b.owners[v] orelse return;
+        s.paused = true;
+        b.held[v] = true;
+        xq.pathRan("pool_hold");
+        std.log.warn("flash: {s}: slot {d} ({d} tokens) waits on the cards (paused, its pages kept, no growth) until pages free", .{ why, v, b.runner.posOf(@intCast(v)) });
+    }
+
+    /// After a round (the watchdog on or off), the pool still short of the running streams' next 256 tokens with no colder
+    /// stream left to spill or hold: each running decoder whose next round's rows (a window of up to 64 and the slack)
+    /// do not fit beside what everything else holds either waits on the cards (held) until pages free, or, at the KV
+    /// pool's end (its next rows past the whole pool), ends as `length`: one reply's context limit is the pool's whole
+    /// size. Never a round whose pages cannot come (PoolFull mid-stream fails every stream in the round).
+    fn poolShortAlone(b: *Lanes) void {
+        const p = b.runner.kvPool() orelse return;
+        // spill or resume work in flight lands in a fraction of a second and the next round's need waits through it
+        // (a busy mapper is progress): no hold on a shortfall that is only that
+        if (p.busy()) return;
+        // a resume not begun would take pages before the running streams' growth: back to the host tier (asked again
+        // by poolBetween when it fits); the pool's first return keeps its request
+        const first = b.poolFirst();
+        for (0..b.slots) |i| if (b.spilled[i] and first != i and p.state(i) == .in_req) {
+            _ = p.cancel(i);
+        };
+        for (0..b.slots) |i| {
+            const s = b.owners[i] orelse continue;
+            if (b.spilled[i] or b.held[i] or b.at_end[i] or b.fill_at[i] != null or s.finished) continue;
+            const next = b.runner.poolStreamPages(@min(b.runner.posOf(@intCast(i)) + 64 + xq.pool.slack(), b.runner.context));
+            // what the others hold, without a rescued return's reservation: the reservation spills colder streams, it
+            // never holds the last one running (the rescued one comes back when that one ends or yields)
+            const others = b.poolUsedAs(0, false) -| b.needPages(@intCast(i));
+            if (!xq.pool_plan.holdNow(p.capacity, others, next)) continue; // its next round fits: it runs (only the look-ahead is short)
+            switch (xq.pool_plan.shortStream(p.capacity, next)) {
+                .hold => b.hold(i, "the KV pool is full under it"),
+                .end => {
+                    s.paused = true; // out of the next round; ended at the next poolBetween, as a lost stream is
+                    b.at_end[i] = true;
+                    xq.pathRan("pool_end_length");
+                    std.log.warn("flash: slot {d}'s reply reached the KV pool's end at {d} tokens (its next rows need {d} pages a card of {d}): it ends as length, the server's limit for one reply", .{ i, b.runner.posOf(@intCast(i)), next, p.capacity });
+                },
+            }
+        }
+    }
+
+    /// The lane host's progress watchdog's rescue (lane_host_progress.zig; TF_FLASH_PROGRESS_S), on the engine thread
+    /// between rounds, for a stream that made no progress that long while nothing it waits on moved. A stream on the
+    /// host tier: the coldest running decoders are marked for the host tier (handed to the mapper at the next verify,
+    /// as poolPressure marks them), only as many as its return needs (the marked count as freed), never the last
+    /// running decoder (its rounds reach poolBetween), and it comes back before older spills. A prompt that has not
+    /// begun: priority (the lane host takes it first; admits asks again). Anything else: nothing.
+    pub fn rescueFn(ctx: *anyopaque, s: *lanes.Stream, kind: api.progress.Kind) api.progress.Action {
+        const b: *Lanes = @ptrCast(@alignCast(ctx));
+        if (kind == .queued) {
+            // not admitted: admits already counts every decoder spilling could free, so no spill helps it now; the lane
+            // host puts it first in the queue (no later request passes it)
+            xq.pathRan("progress_rescue_queued");
+            return .priority;
+        }
+        const slot = b.slotOf(s) orelse {
+            if (kind != .prompt) return .none;
+            xq.pathRan("progress_rescue_wait");
+            std.log.info("flash: progress watchdog: a {d}-token prompt that has not begun goes first (the pool could not take it: admits)", .{s.prompt().len});
+            return .priority;
+        };
+        const p = b.runner.kvPool() orelse return .none;
+        if (!b.spilled[slot]) {
+            if (b.fill_at[slot] != null) {
+                // a prompt pass on the cards with no chunk for T: its pages did not come (prefillStepFn retries the
+                // chunk); marked streams to the mapper, colder ones to the host tier, now
+                b.poolRoom(slot);
+                xq.pathRan("progress_rescue_room");
+                std.log.info("flash: progress watchdog: slot {d}'s prompt pass (row {d} of {d}) gets room: marked streams to the mapper, colder ones to the host tier", .{ slot, b.fill_at[slot].?, s.prompt().len });
+                return .spill;
+            }
+            xq.pathRan("progress_rescue_none");
+            std.log.info("flash: progress watchdog: slot {d} ({s}, {d} tokens) is on the cards: nothing to spill for it", .{ slot, @tagName(kind), b.runner.posOf(slot) });
+            return .none;
+        }
+        if (b.rescue_seq[slot] == 0) {
+            b.rescues += 1;
+            b.rescue_seq[slot] = b.rescues; // its place in the rescue order: a later rescue never takes it
+        }
+        if (b.rescueFirst() != slot) {
+            // behind an earlier rescue still on the host tier: it comes back after that one, before older spills
+            xq.pathRan("progress_rescue_first");
+            std.log.info("flash: progress watchdog: slot {d} ({d} tokens, {s}) on the host tier comes back after the earlier rescued slot {d}", .{ slot, b.runner.posOf(slot), @tagName(p.state(slot)), b.rescueFirst().? });
+            return .priority;
+        }
+        // the first rescued: its return is counted (poolUsed); colder streams go until it fits, the last running one too
+        // (with none running, the watchdog's tick brings it back: tickFn)
+        const want = xq.pool_plan.returnMargin(p.capacity, b.returnPages(slot)); // its own pages: in poolUsed already
+        var going: usize = 0;
+        var marked: usize = 0;
+        while (b.poolUsedFor(want, .first) -| going > p.capacity) {
+            const v = b.victim(slot) orelse break;
+            const pages = b.needPages(@intCast(v));
+            if (b.spillBytes() + @as(u64, pages) * xq.pool.PAGE * 4 > b.spill_budget) break;
+            going += pages;
+            marked += 1;
+            const o = b.owners[v].?;
+            o.paused = true;
+            b.spilled[v] = true;
+            b.fills[v].spill_t = xq.now(); // fair2's fill stat (spill_s), as poolPressure's spills set it
+            b.seq += 1;
+            b.spill_seq[v] = b.seq;
+            b.spill_ns[v] = nowNs();
+            b.spill_mark[v] = true;
+            std.log.info("flash: progress watchdog: slot {d} ({d} tokens) goes to the host tier so slot {d} comes back", .{ v, b.runner.posOf(@intCast(v)), slot });
+        }
+        // the marker names what happened: colder streams marked, or none could be (the last running one, the budget)
+        if (marked > 0) xq.pathRan("progress_rescue_spill") else xq.pathRan("progress_rescue_first");
+        std.log.info("flash: progress watchdog: slot {d} ({d} tokens, {s}) on the host tier comes back first; {d} colder streams marked for the host tier", .{ slot, b.runner.posOf(slot), @tagName(p.state(slot)), marked });
+        return if (marked > 0) .spill else .priority;
+    }
+
+    /// The progress watchdog's "closer" (Rescue.short; engine thread, between rounds): pages `s` is short of what it
+    /// waits for. Not on a card slot (a queued request, a prompt that has not begun): of admission, as `admits` counts
+    /// it (the pool's shortfall less what spilling the running decoders within the spill budget would free); maxInt
+    /// when it never fits. On the host tier: of its return (poolBetween's margin included). On the cards: 0.
+    pub fn shortFn(ctx: *anyopaque, s: *lanes.Stream, _: api.progress.Kind, prompt: u32) u64 {
+        const b: *Lanes = @ptrCast(@alignCast(ctx));
+        const p = b.runner.kvPool() orelse return 0;
+        const slot = b.slotOf(s) orelse {
+            const want = b.runner.poolStreamPages(@min(prompt + xq.pool.slack() + 256, b.runner.context));
+            if (want > p.capacity) return std.math.maxInt(u64);
+            const used = b.poolUsed(want);
+            if (used <= p.capacity) return 0;
+            const short: u64 = used - p.capacity;
+            var spillable: u64 = 0;
+            for (0..b.slots) |i| if (b.owners[i] != null and !b.spilled[i] and !b.held[i] and b.fill_at[i] == null) {
+                spillable += b.needPages(@intCast(i));
+            };
+            const page_bytes: u64 = xq.pool.PAGE * 4;
+            const room: u64 = (b.spill_budget -| b.spillBytes()) / page_bytes; // pages the spill budget still takes
+            return short -| @min(spillable, room);
+        };
+        if (!b.spilled[slot]) return 0;
+        const margin = xq.pool_plan.returnMargin(p.capacity, b.returnPages(slot));
+        const counted = b.poolFirst() == slot or p.state(slot) != .out; // in poolUsed already (reserved, or still mapped / moving)
+        return b.poolUsedFor(if (counted) margin else b.returnPages(slot) + margin, if (b.poolFirst() == slot) .first else .new) -| p.capacity;
+    }
+
+    const Picked = struct { slot: usize, why: []const u8 };
+    const AdmitWait = struct { prompt: u32 = 0, since: f64 = 0, logged: f64 = 0, seen: f64 = 0 };
+
+    /// Pages of streams on their way out (marked, or handed to the mapper and copying): what poolUsed still counts
+    /// until their pages are free.
+    fn outgoing(b: *const Lanes) usize {
+        const p = b.runner.kvPool() orelse return 0;
+        var n: usize = 0;
+        for (0..b.slots) |i| if (b.owners[i] != null and b.spilled[i]) switch (p.state(i)) {
+            .none, .out_req, .out_working => n += if (p.state(i) == .none) b.needPages(@intCast(i)) else @max(p.spill_pages[i], b.needPages(@intCast(i))),
+            else => {},
+        };
+        return n;
+    }
+
+    // ------------------------------------------------------------------ the fair policy (qwen4exp_pool_fair.zig)
+
+    /// The slots as the fair policy reads them (between rounds).
+    fn fairView(b: *const Lanes, buf: *[xq.MAX_SLOTS]fair.Slot) ?fair.View {
+        const p = b.runner.kvPool() orelse return null;
+        for (0..b.slots) |i| {
+            const sl: u32 = @intCast(i);
+            const s = b.owners[i] orelse {
+                buf[i] = .{};
+                continue;
+            };
+            const pos: usize = b.runner.posOf(sl);
+            // a spilled stream keeps its pages promised while out (poolUsed counts none then): new prompts wait for
+            // its return instead of filling the room a spill made for the decoders
+            // (a fill: its whole prompt, so a younger prompt never takes the room it comes back to)
+            buf[i] = if (b.spilled[i]) .{ .kind = .spilled, .pages = @max(
+                if (p.state(i) == .none) b.needPages(sl) else @max(p.spill_pages[i], b.needPages(sl)),
+                if (b.fill_at[i] != null and !b.serial) b.runner.poolStreamPages(@min(s.prompt().len + fair.grow(), b.runner.context)) else 0,
+            ) } else if (b.fill_at[i]) |fill| .{
+                .kind = .filling,
+                .pos = @max(pos, fill),
+                .prompt = s.prompt().len,
+                .short = s.prompt_len -| s.cached <= fair.SHORT_ROWS,
+                .admitted = b.admitted[i],
+            } else .{
+                .kind = if (s.finished) .finished else .decoding,
+                .pos = pos,
+                .admitted = b.admitted[i],
+                .served = s.served orelse 0,
+                .recent = b.resumed_at[i] != 0 and b.vrounds - b.resumed_at[i] < 32,
+            };
+        }
+        return .{ .slots = buf[0..b.slots], .capacity = p.capacity, .layers = p.nlayers, .ctx = b.runner.context };
+    }
+
+    /// Pages promised to the head-of-line waiters before `key` (0: a new request, behind every one); a short
+    /// prompt counts only waiters that have waited hol_short_s. A waiter the lane host has not asked about for 120 s
+    /// is a release that never came: an error line, and its promise ends (fail open).
+    fn holAhead(b: *Lanes, v: fair.View, key: usize, prompt: usize, now: f64) @TypeOf(b.waiters.ahead(v, 0, 0)) {
+        if (!b.hol) return .{ .pages = 0, .oldest = null };
+        for (&b.waiters.list) |*e| if (e.key != 0 and now - e.seen > 120) {
+            std.log.err("flash: kv pool: a waiting {d}-token prompt was not asked about for {d:.0} s (its release never came): its promise ends", .{ e.prompt, now - e.seen });
+            e.* = .{};
+        };
+        return b.waiters.ahead(v, key, if (prompt <= fair.SHORT_ROWS) now - b.hol_short_s else std.math.inf(f64));
+    }
+
+    /// prefillStepFn's start of a long prompt (fair): its reserve beside every promise and the waiters before it;
+    /// else it waits there, a head-of-line waiter (its promise counted against every request after it).
+    fn fairBegins(b: *Lanes, s: *lanes.Stream) bool {
+        var buf: [xq.MAX_SLOTS]fair.Slot = undefined;
+        const v = b.fairView(&buf) orelse return true;
+        const now = xq.now();
+        const key = @intFromPtr(s);
+        const len = s.prompt().len;
+        const ahead = b.holAhead(v, key, len, now);
+        if (v.admitsBehind(ahead.pages, len)) {
+            if (b.waiters.remove(key)) |was| std.log.info("flash: kv pool: the {d}-token prompt starts after {d:.1} s waiting for pages (head of line; {d} waiting behind it)", .{ len, now - was.since, b.waiters.count() });
+            return true;
+        }
+        if (!b.hol) return b.admits(@intCast(len)); // no promise: the plain wait and its line
+        const e = b.waiters.wait(key, len, now) orelse return b.admits(@intCast(len)); // the list is full: it waits unpromised
+        if (e.logged == 0 or now - e.logged >= 30) {
+            const at = v.split();
+            std.log.info("flash: kv pool: a {d}-token prompt waits for pages, head of line ({d} a card promised to it, {d:.0} s so far; {d} waiting before it with {d}): decoders hold {d}, fills {d}, spills {d} of {d}; no decoding stream is spilled for it", .{ len, v.reserve(len), now - e.since, b.waiterCountBefore(e.seq), ahead.pages, at.decoders, at.fills, at.spills, v.capacity });
+            e.logged = now;
+        }
+        return false;
+    }
+
+    fn waiterCountBefore(b: *const Lanes, seq: u64) usize {
+        var n: usize = 0;
+        for (b.waiters.list) |e| n += @intFromBool(e.key != 0 and e.seq < seq);
+        return n;
+    }
+
+    /// admits, fair: the whole reserve beside every promise and every head-of-line waiter's; a wait logged when it
+    /// starts, then every 30 s, naming the rule that holds it.
+    fn fairAdmits(b: *Lanes, prompt: u32) bool {
+        var buf: [xq.MAX_SLOTS]fair.Slot = undefined;
+        const v = b.fairView(&buf) orelse return true;
+        const now = xq.now();
+        const found: ?*AdmitWait = for (&b.admit_waits) |*x| {
+            if (x.prompt == prompt and x.since > 0) break x;
+        } else null;
+        const ahead = b.holAhead(v, 0, prompt, now);
+        if (v.admitsBehind(ahead.pages, prompt)) {
+            if (found) |w| {
+                std.log.info("flash: kv pool: the {d}-token prompt starts after {d:.1} s waiting for pages", .{ prompt, now - w.since });
+                w.* = .{};
+            }
+            return true;
+        }
+        // a new waiter takes a free entry, else the one asked about longest ago (a request that went away)
+        const w = found orelse blk: {
+            var old = &b.admit_waits[0];
+            for (&b.admit_waits) |*x| if (x.seen < old.seen) {
+                old = x;
+            };
+            old.* = .{ .prompt = prompt, .since = now };
+            break :blk old;
+        };
+        w.seen = now;
+        if (w.logged == 0 or now - w.logged >= 30) {
+            const at = v.split();
+            // the rule that holds it: the pages are there, but promised to a waiting long prompt
+            if (ahead.oldest) |o| if (v.admits(prompt)) {
+                std.log.info("flash: kv pool: a {s} {d}-token prompt queues behind a waiting {d}-token prompt ({d:.0} s waiting): {d} pages a card promised to the waiters (head of line)", .{ if (prompt <= fair.SHORT_ROWS) "short" else "long", prompt, o.prompt, now - o.since, ahead.pages });
+                w.logged = now;
+                return false;
+            };
+            std.log.info("flash: kv pool: a {d}-token prompt waits for pages ({d} a card, {d:.0} s so far): decoders hold {d}, fills {d}, spills {d} of {d}; no decoding stream is spilled for it", .{ prompt, v.reserve(prompt), now - w.since, at.decoders, at.fills, at.spills, v.capacity });
+            w.logged = now;
+        }
+        return false;
+    }
+
+    const FillStat = struct { seen: f64 = 0, first: f64 = 0, chunks: u32 = 0, chunk_s: f64 = 0, rounds: u64 = 0, spill_s: f64 = 0, spill_t: f64 = 0, cut: u32 = 0 };
+
+    /// Running decoding streams (not filling, not on the host tier, not ended).
+    fn decoding(b: *const Lanes) usize {
+        var n: usize = 0;
+        for (0..b.slots) |i| if (b.owners[i]) |s| {
+            n += @intFromBool(!b.spilled[i] and b.fill_at[i] == null and !s.finished);
+        };
+        return n;
+    }
+
+    /// admits, serial: a long prompt is always taken (it waits its turn inside, holding nothing, never in the lane
+    /// host's queue where shorts would wait behind it); a short one when its hard need fits now or once the long
+    /// fill between chunks goes to the host tier, except at the head's level 3 while min_decoders run.
+    fn serialAdmits(b: *Lanes, prompt: u32) bool {
+        if (prompt > fair.SHORT_ROWS) return true;
+        const p = b.runner.kvPool() orelse return true;
+        const now = xq.now();
+        const w = &b.admit_waits[0]; // one line a 30 s for the shorts that wait
+        if (b.head.level == 3 and b.decoding() >= b.min_decoders) {
+            if (w.logged == 0 or now - w.logged >= 30) {
+                std.log.info("flash: kv pool: a short {d}-token prompt queues: the long prompt in its prefill needs the pool beside {d} decoders (level 3: they thin to {d} as replies end)", .{ prompt, b.decoding(), b.min_decoders });
+                w.logged = now;
+            }
+            return false;
+        }
+        const want = b.runner.poolStreamPages(@min(prompt + xq.pool.slack() + 256, b.runner.context));
+        const used = b.poolUsed(want);
+        if (used <= p.capacity) return true;
+        // fn-final (D1): while the pool's first waiter (a return, a refused start, the serial head's next chunk) has
+        // its pages reserved, a short is admitted only into what is free beside it: held, never by moving a long fill
+        if (b.reservesFor(.new)) {
+            xq.pathRan("pool_wait_reserve");
+            if (w.logged == 0 or now - w.logged >= 30) {
+                std.log.info("flash: kv pool: a short {d}-token prompt waits for pages: {d} of {d} a card with the pool's first waiter's pages reserved", .{ prompt, used, p.capacity });
+                w.logged = now;
+            }
+            return false;
+        }
+        var fills: u64 = 0; // what the long fills between chunks would free
+        for (0..b.slots) |i| if (b.owners[i] != null and !b.spilled[i] and b.fill_at[i] != null) {
+            fills += b.needPages(@intCast(i));
+        };
+        if (used - p.capacity <= fills and b.spillBytes() + fills * xq.pool.PAGE * 4 <= b.spill_budget) return true;
+        if (w.logged == 0 or now - w.logged >= 30) {
+            std.log.info("flash: kv pool: a short {d}-token prompt waits for pages: the running streams' next tokens hold the pool ({d} of {d} a card), no long fill to move", .{ prompt, used, p.capacity });
+            w.logged = now;
+        }
+        return false;
+    }
+
+    /// prefillStepFn's start of a long prompt, serial: its turn (the oldest long prompt not through its prefill) and
+    /// its first chunk beside what the others hold (headFits); else it waits, holding nothing.
+    fn serialBegins(b: *Lanes, s: *lanes.Stream) bool {
+        const now = xq.now();
+        const key = @intFromPtr(s);
+        const len = s.prompt().len;
+        const e = b.waiters.wait(key, len, now) orelse {
+            std.log.warn("flash: kv pool: {d} long prompts wait already: a {d}-token prompt waits for a place in the queue", .{ fair.Waiters.MAX, len });
+            return false;
+        };
+        const h = b.waiters.head().?;
+        if (h.key != key) {
+            if (e.logged == 0 or now - e.logged >= 30) {
+                std.log.info("flash: kv pool: a {d}-token prompt waits its turn ({d:.0} s so far): one long prefill at a time, a {d}-token prompt's first ({d} waiting before it)", .{ len, now - e.since, h.prompt, b.waiterCountBefore(e.seq) });
+                e.logged = now;
+            }
+            return false;
+        }
+        const end = @min(len, xq.chunkEnd(0, len));
+        if (b.headFits(s, null, end)) return true;
+        b.headClaim(s, null, end);
+        return false;
+    }
+
+    /// fn-final (D1) under the serial policy: the head (the oldest long prompt not through its prefill) whose next chunk
+    /// does not fit claims the pages that chunk maps toward (its end, the slack and the mapper's AHEAD, as
+    /// fair.View.serialFits prices it) beyond what its slot is already counted at, so once it is the pool's first waiter
+    /// no newer short takes them: the cards drain toward it. fair2's own rule (headFits, its levels) still decides when the
+    /// chunk runs; the claim only keeps newer admissions out of its way.
+    fn headClaim(b: *Lanes, s: *lanes.Stream, slot: ?u32, end: usize) void {
+        const h = b.waiters.head() orelse return;
+        if (h.key != @intFromPtr(s)) return;
+        const target = b.runner.poolStreamPages(@min(end + xq.pool.slack() + xq.pool.AHEAD, b.runner.context));
+        b.claimAs(s, target -| (if (slot) |sl| b.needPages(sl) else 0), true);
+    }
+
+    /// The serial head's chunk to `end` (slot null: its first, no slot yet) under its level's rule; a wait past
+    /// head_wait_s raises the level (fair.View.serialFitsAt), each change logged. fn-final (review, Nov 29): beside the
+    /// pool's first waiting return's margin too (headMargin), at every level.
+    fn headFits(b: *Lanes, s: *const lanes.Stream, slot: ?u32, end: usize) bool {
+        const key = @intFromPtr(s);
+        var buf: [xq.MAX_SLOTS]fair.Slot = undefined;
+        var v = b.fairView(&buf) orelse return true;
+        v.margin = b.headMargin(s, slot);
+        if (v.margin > 0) xq.pathRan("pool_head_margin");
+        const now = xq.now();
+        if (b.head.key != key) b.head = .{ .key = key, .since = now };
+        // fn-final: a pool that cannot hold the head's chunk beside the short floor at all (nothing else held) skips the
+        // levels that keep the floor (never in prod's pool; the 230-page starvecheck's floor alone is 312 pages)
+        if (b.head.level < 2 and !v.floorFits(end, b.short_floor)) {
+            b.head.level = 2;
+            b.head.stall = 0;
+            xq.pathRan("pool_head_nofloor");
+            std.log.info("flash: kv pool: the long prompt's chunk to row {d} and the {d}-stream short floor do not fit the {d}-page pool at all: level 2 at once (no floor, decoders at their hard needs)", .{ end, b.short_floor, v.capacity });
+        }
+        if (v.serialFitsAt(if (slot) |sl| @as(usize, sl) else null, end, b.short_floor, b.head.level)) {
+            b.head.stall = 0;
+            return true;
+        }
+        if (b.head.stall == 0) {
+            b.head.stall = now;
+        } else if (now - b.head.stall >= b.head_wait_s and b.head.level < 3) {
+            b.head.level += 1;
+            b.head.stall = now;
+            const sp = v.split();
+            std.log.info("flash: kv pool: the long prompt in its prefill waited {d:.0} s for its chunk to row {d}: level {d} ({s}); decoders hold {d}, fills {d}, spills {d} of {d}", .{ b.head_wait_s, end, b.head.level, switch (b.head.level) {
+                1 => "it takes the decoders' growth margin",
+                2 => "and the short floor",
+                else => "and new short requests queue while the decoders thin to the floor as their replies end",
+            }, sp.decoders, sp.fills, sp.spills, v.capacity });
+        }
+        return false;
+    }
+
+    /// fn-final (review, Nov 29): the pages the head's chunk leaves free for the pool's first waiting return: its
+    /// returnMargin, when that return binds the head's pass (it waited before the head was first seen:
+    /// xq.pool_plan.reserves, so a stream spilled for this pass never holds it back) and is not the head's own slot.
+    /// fairView already counts the return's pages (.spilled); without the margin the head's chunks could take the last
+    /// pages its return asks for (poolBetween: returnFits) and keep a decoder on the host tier until the prefill ends.
+    /// A claim (no slot) has no margin.
+    fn headMargin(b: *const Lanes, s: *const lanes.Stream, slot: ?u32) usize {
+        const f = b.firstWaiter() orelse return 0;
+        const fs = f.slot orelse return 0;
+        if (slot) |sl| if (sl == fs) return 0;
+        if (!b.reservesFor(.{ .start = s.pool_seq })) return 0;
+        return f.margin;
+    }
+
+    /// The pages a prompt about to start in `sl` asks for (prefillStepFn): `ask`, what roomFor / poolPressure make room
+    /// for (fair2's number: beyond what poolUsed already counts for the slot, needPages at position 0); `fit`, what the
+    /// pass must fit whole beside everything else (fn-watchdog4c's startShort convention: the slot's own charge left out,
+    /// the full pages wanted). Default: both the whole prompt. TF_FLASH_POOL_START_NEED=1: the slot's last occupant's
+    /// position forgotten first, and under the serial policy a long prompt's first chunk only (ask = its pages less the
+    /// slot's charge at position 0, fit = its full pages).
+    const StartPages = struct { ask: usize, fit: usize };
+    fn startPages(b: *Lanes, s: *const lanes.Stream, sl: u32, short: bool) StartPages {
+        const whole = b.runner.poolStreamPages(@min(s.prompt().len + xq.pool.slack() + 256, b.runner.context));
+        if (!b.start_need) return .{ .ask = whole, .fit = whole };
+        xq.pathRan("pool_start_need");
+        b.runner.forgetPos(sl);
+        if (!b.serial or short) return .{ .ask = whole, .fit = whole };
+        const ids = s.prompt();
+        // where the pass can start: a kept state of its prefix (VRAM) or the deepest host-tier match, as beginSlot
+        // restores them; its first chunk from there
+        var from: usize = 0;
+        if (s.reuse.saved) |saved| {
+            const k: *const Kept = @ptrCast(@alignCast(saved));
+            if (k.snap.at < ids.len) from = k.snap.at;
+        } else from = b.hostDepth(ids);
+        // TF_FLASH_POOL_CHUNK_DECODE: its first piece as chunkSlot will cut it (chunkEnd's window, the marks aside)
+        const first = b.runner.poolStreamPages(@min(xq.subEnd(from, xq.chunkEnd(from, ids.len), b.chunkCap(false, sl)) + xq.pool.slack() + 256, b.runner.context));
+        return .{ .ask = @min(whole, first -| b.needPages(sl)), .fit = @min(whole, first) };
+    }
+
+    /// The depth hostTake would restore `ids` from (its deepest host-tier match), without taking it; 0: none.
+    fn hostDepth(b: *const Lanes, ids: []const u32) usize {
+        if (b.closing or !b.ledger.enabled()) return 0;
+        var marks: [snap_host.MAX_ENTRIES]u32 = undefined;
+        var n: usize = 0;
+        for (b.ledger.entries[0..b.ledger.len]) |e| {
+            if (!e.host or e.at == 0 or e.at >= ids.len) continue; // hostTake's rule (08191fb37): a state at the prompt's full length is not restored
+            marks[n] = e.at;
+            n += 1;
+        }
+        std.mem.sort(u32, marks[0..n], {}, std.sort.asc(u32));
+        var h = std.hash.Wyhash.init(0);
+        var done: u32 = 0;
+        var deepest: usize = 0;
+        for (marks[0..n]) |m| {
+            h.update(std.mem.sliceAsBytes(ids[done..m]));
+            done = m;
+            var probe = h;
+            probe.update(std.mem.asBytes(&m));
+            if (b.ledger.findHost(probe.final()) != null) deepest = m;
+        }
+        return deepest;
+    }
+
+    /// A serial long prompt's prefill is through: out of the queue, the next one's turn, and its line.
+    fn serialDone(b: *Lanes, s: *lanes.Stream, slot: u32) void {
+        if (b.graph_count) std.log.info("flash: batched graphs recorded since the start: {d} (TF_FLASH_GRAPH_COUNT)", .{xq.Runner.srvTimes().records});
+        const key = @intFromPtr(s);
+        _ = b.waiters.remove(key);
+        const level = b.head.level;
+        if (b.head.key == key) b.head = .{};
+        const f = b.fills[slot];
+        const now = xq.now();
+        std.log.info("flash: kv pool: a {d}-token prompt's prefill: {d:.1} s waiting (its turn and its first chunk's pages), {d:.1} s from its first chunk to its end: {d} chunks running {d:.1} s beside {d} decode rounds, {d:.1} s on the host tier; level {d}", .{ s.prompt().len, f.first - f.seen, now - f.first, f.chunks, f.chunk_s, b.vrounds - f.rounds, f.spill_s, level });
+        if (b.chunk_decode > 0) std.log.info("flash: kv pool: TF_FLASH_POOL_CHUNK_DECODE: {d} of its {d} chunks cut to {d} rows beside decoders", .{ f.cut, f.chunks, b.chunk_decode });
+        b.fills[slot] = .{};
+        if (b.runner.timing and b.chunk_decode > 0) {
+            var buf: [640]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&buf);
+            for (b.cut_hist_s, b.cut_hist_n, b.cut_hist_r, 0..) |t, n, rows, k| if (n > 0) w.print(" {d}K+ {d:.0} ms (n {d}, {d} rows avg, {d:.0} ms per 1,024 rows);", .{ k * 32, t * 1e3 / @as(f64, @floatFromInt(n)), n, rows / n, t * 1e3 * 1024 / @as(f64, @floatFromInt(rows)) }) catch break;
+            std.log.info("flash: long pieces of cut windows by the context they start at (host-timed, since the last line; uncut windows are in the next line):{s}", .{w.buffered()});
+            b.cut_hist_s = @splat(0);
+            b.cut_hist_n = @splat(0);
+            b.cut_hist_r = @splat(0);
+        }
+        if (b.runner.timing) {
+            var buf: [512]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&buf);
+            for (b.chunk_hist_s, b.chunk_hist_n, 0..) |t, n, k| if (n > 0) w.print(" {d}K+ {d:.0} ms (n {d});", .{ k * 32, t * 1e3 / @as(f64, @floatFromInt(n)), n }) catch break;
+            std.log.info("flash: long chunks by the context they start at, ms each (host-timed, since the last line):{s}", .{w.buffered()});
+            b.chunk_hist_s = @splat(0);
+            b.chunk_hist_n = @splat(0);
+        }
+    }
+
+    /// Whether fill `slot`'s chunk to `end` may run (fair.View.chunkFits).
+    fn chunkFits(b: *const Lanes, slot: u32, end: usize) bool {
+        var buf: [xq.MAX_SLOTS]fair.Slot = undefined;
+        const v = b.fairView(&buf) orelse return true;
+        return v.chunkFits(slot, end);
+    }
+
+    /// A fill that waits for pages this call (prefillStepFn's false): a line when it starts waiting, then every 30 s.
+    fn fillWaits(b: *Lanes, slot: u32, at: usize, len: usize, why: []const u8) bool {
+        if (b.owners[slot]) |s| s.fill_waits = true; // the lane host's `pool` order polls on to the next fill
+        if (b.chunk_decode > 0 and b.win_cut[slot]) b.wait_mid[slot] = true; // TF_FLASH_POOL_CHUNK_DECODE: a cut window part-run
+        const now = xq.now();
+        if (b.stall_since[slot] == 0) b.stall_since[slot] = now;
+        if (b.stall_logged[slot] == 0 or now - b.stall_logged[slot] >= 30) {
+            var buf: [xq.MAX_SLOTS]fair.Slot = undefined;
+            if (b.fairView(&buf)) |v| {
+                const sp = v.split();
+                std.log.info("flash: kv pool: slot {d}'s prefill waits for pages at {d} of {d} rows ({s}, {d:.0} s so far): decoders hold {d}, fills {d}, spills {d} of {d}", .{ slot, at, len, why, now - b.stall_since[slot], sp.decoders, sp.fills, sp.spills, v.capacity });
+            }
+            b.stall_logged[slot] = now;
+        }
+        return false;
+    }
+
+    /// A fill whose chunk runs: the end of its wait, if it waited.
+    fn fillGoes(b: *Lanes, slot: u32, at: usize, len: usize) void {
+        if (b.stall_since[slot] == 0) return;
+        std.log.info("flash: kv pool: slot {d}'s prefill goes on at {d} of {d} rows after {d:.1} s waiting for pages", .{ slot, at, len, xq.now() - b.stall_since[slot] });
+        b.stall_since[slot] = 0;
+        b.stall_logged[slot] = 0;
+    }
+
+    /// The fair victim (fair.View.victim) and why, for the spill line.
+    fn fairVictim(b: *const Lanes, keep: ?u32) ?Picked {
+        var buf: [xq.MAX_SLOTS]fair.Slot = undefined;
+        const v = b.fairView(&buf) orelse return null;
+        const w = v.victim(if (keep) |k| @as(usize, k) else null) orelse return null;
+        // fairView has no held or at_end kinds (both read as decoding): such a pick falls back to the lanes' own victim,
+        // which skips both. Mandatory, not cosmetic: the held sweep in poolBetween unpauses every held slot, and a held
+        // slot sent to the host tier would run while its pages are moving; an at_end one is ending as length
+        if (b.held[w.slot] or b.at_end[w.slot]) {
+            xq.pathRan("pool_fair_victim_skip");
+            const o = b.victim(keep) orelse return null;
+            return .{ .slot = o, .why = "the coldest stream (fair2's pick was held or at the pool's end)" };
+        }
+        return .{ .slot = w.slot, .why = switch (w.why) {
+            .prefill_waits => "a long prompt mid-pass waits there instead of a decoding stream",
+            .coldest_decoder => "the coldest decoding stream (no long prompt mid-pass to wait instead)",
+        } };
     }
 
     /// The coldest running stream: least recently served, then youngest; one back within 32 rounds only if no
@@ -1935,7 +3190,7 @@ pub const Lanes = struct {
         var best_key: [3]u64 = undefined;
         for (0..b.slots) |i| {
             const s = b.owners[i] orelse continue;
-            if (b.spilled[i] or b.fill_at[i] != null or (keep != null and keep.? == i)) continue; // never a filling one
+            if (b.spilled[i] or b.held[i] or b.at_end[i] or b.fill_at[i] != null or (keep != null and keep.? == i)) continue; // never a filling one (nor a held one)
             const recent: u64 = @intFromBool(b.resumed_at[i] != 0 and b.vrounds - b.resumed_at[i] < 32);
             const key = [3]u64{ recent, s.served orelse 0, std.math.maxInt(u64) - b.admitted[i] };
             if (best == null or std.mem.order(u64, &key, &best_key) == .lt) {
@@ -2013,7 +3268,11 @@ pub const Lanes = struct {
         const b = self(ptr);
         const lap = b.lapIn(.release);
         defer b.lapOut(lap);
+        defer b.publishPool(); // fn-final: the census after the release (the idle one included: no host loop may follow)
         b.settle() catch {};
+        _ = b.waiters.remove(@intFromPtr(s)); // a waiter that never began has no slot: its promise ends here
+        if (b.head.key == @intFromPtr(s)) b.head = .{};
+        b.claimEnd(s); // a refused start released before it began: its claim ends with it
         const slot = b.slotOf(s) orelse return;
         if (b.st_rounds[slot] > 0) {
             const n: f64 = @floatFromInt(b.st_rounds[slot]);
@@ -2040,6 +3299,12 @@ pub const Lanes = struct {
         b.st_copy[slot] = 0;
         b.st_copy_kept[slot] = 0;
         b.fill_at[slot] = null;
+        b.rescue_seq[slot] = 0;
+        b.held[slot] = false;
+        b.at_end[slot] = false;
+        b.stall_since[slot] = 0;
+        b.stall_logged[slot] = 0;
+        b.fills[slot] = .{};
         b.runner.visDrop(slot); // a cancelled image prompt's rows
         if (!b.unspill(slot)) {
             b.dead[slot] = true;
@@ -2050,7 +3315,16 @@ pub const Lanes = struct {
         b.owners[slot] = null;
         b.runner.poolRelease(slot); // fences the slot's write-through copies first
         b.wtEnd(slot); // a cancelled pass's chains go now, not at the slot's next pass
-        b.wakeOne();
+        // fn-final (the stall-1 question): the pool idle again (no stream owns a slot): its count, for a window's
+        // leak check after its load: the room (capacity less every slot's need) back at the capacity, no host copy,
+        // nothing claimed or waiting. The ended streams' pages stay mapped to their slots as surplus (stealable)
+        var any = false;
+        for (0..b.slots) |i| any = any or b.owners[i] != null;
+        if (!any) if (b.runner.kvPool()) |p| {
+            xq.pathRan("pool_idle");
+            std.log.info("flash: kv pool idle: room {d} of {d} pages a card (expected: all of them), host copies {d} MiB, {d} pages made, claim {s}, serial waiters {d}", .{ p.room(), p.capacity, p.hostHeld() >> 20, @atomicLoad(usize, &p.created, .monotonic), if (b.claim.s != null) "HELD" else "none", b.waiters.count() });
+        };
+        // no wakeOne (its 60 s wait, retired): the pool's tick, at the next host loop, without waiting (tickFn)
     }
 
     /// A stream that ends while spilled: a pending request withdrawn, work in the mapper waited for (bounded), the
@@ -2087,46 +3361,19 @@ pub const Lanes = struct {
             _ = std.c.nanosleep(&ts, null);
         }
         b.spilled[slot] = false;
+        b.fills[slot].spill_t = 0;
         return true;
-    }
-
-    /// No stream runs (the last one just ended) while some are paused by the pool: nobody would reach verify to
-    /// bring them back, so one comes back here: a marked one is simply unpaused (its pages never left), a spilled
-    /// one resumes with a bounded wait.
-    fn wakeOne(b: *Lanes) void {
-        const p = b.runner.kvPool() orelse return;
-        for (0..b.slots) |i| if (b.owners[i] != null and !b.spilled[i] and !b.owners[i].?.paused) return;
-        var pick: ?usize = null;
-        for (0..b.slots) |i| if (b.owners[i] != null and b.spilled[i] and (pick == null or b.spill_seq[i] < b.spill_seq[pick.?])) {
-            pick = i;
-        };
-        const i = pick orelse return;
-        var waited: usize = 0;
-        while (waited < 60_000) : (waited += 1) {
-            if (b.spill_mark[i]) b.spill_mark[i] = false;
-            switch (p.state(i)) {
-                .none, .in_done => {
-                    p.resumed(i);
-                    b.spilled[i] = false;
-                    b.resumed_at[i] = b.vrounds;
-                    b.owners[i].?.paused = false;
-                    std.log.info("flash: slot {d} back (no stream was running) at {d} tokens", .{ i, b.runner.posOf(@intCast(i)) });
-                    return;
-                },
-                .out_req => _ = p.cancel(i),
-                .out => p.resumeRequest(i),
-                else => {},
-            }
-            var ts: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
-            _ = std.c.nanosleep(&ts, null);
-        }
-        std.log.err("flash: slot {d} did not come back from the host tier in 60 s", .{i});
     }
 
     /// A stream the lone driver ended: out of its slot, and out of Drafted's streams if it came from the lanes.
     fn forget(b: *Lanes, s: *lanes.Stream) void {
         if (b.wrap) |w| return w.backend().release(s); // its release reaches releaseFn
+        _ = b.waiters.remove(@intFromPtr(s));
+        b.claimEnd(s);
         if (b.slotOf(s)) |slot| {
+            b.rescue_seq[slot] = 0;
+            b.held[slot] = false;
+            b.at_end[slot] = false;
             if (!b.unspill(slot)) {
                 b.dead[slot] = true;
                 b.owners[slot] = null;
@@ -2134,7 +3381,7 @@ pub const Lanes = struct {
             }
             b.owners[slot] = null;
             b.runner.poolRelease(slot);
-            b.wakeOne();
+            // no wakeOne (its 60 s wait, retired): the pool's tick, at the next host loop (tickFn)
         }
     }
 

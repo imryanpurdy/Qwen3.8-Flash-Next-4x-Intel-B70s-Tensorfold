@@ -135,7 +135,10 @@ pub fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value, format: ?[]const u
     const asked = if (is_chat) json.truthyField(body, "logprobs") else body.field("logprobs") != null;
     const exact_bytes = asked and try @import("logprobs.zig").offered(srv, cx.a);
     const logprobs = if (is_chat) try fields.probabilityOptions(cx, body, exact_bytes) else try fields.legacyLogprobs(cx, body, exact_bytes);
-    if (!cx.skip_request_log) if (srv.config.request_log) |path| request_log.append(cx.a, path, body);
+    if (!cx.skip_request_log) {
+        if (srv.config.request_log) |path| request_log.append(cx.a, path, body);
+        if (srv.config.capture_dir) |dir| request_log.capture(cx.a, dir, cx.request_id, is_chat, std.Io.Clock.real.now(srv.io).toMilliseconds(), body);
+    }
     var input: chat.Input = .{ .fields = undefined, .format = format };
     if (is_chat) {
         input.messages = try messages.normalizeWith(cx, body.get("messages"), "system", srv.needs_user_after_tool, srv.media());
@@ -237,7 +240,7 @@ pub fn run(srv: *Server, a: Allocator, out: Out, gone: Gone, is_chat: bool, raw:
 pub fn runNamed(srv: *Server, a: Allocator, out: Out, gone: Gone, is_chat: bool, raw: Value, format: ?[]const u8, client_thinking: bool, skip_request_log: bool) void {
     const field: []const u8 = if (is_chat) "messages" else "prompt";
     const id = ids.make(a, if (is_chat) "chatcmpl-" else "cmpl-", 32) catch return;
-    var cx: Cx = .{ .a = a, .skip_request_log = skip_request_log };
+    var cx: Cx = .{ .a = a, .skip_request_log = skip_request_log, .request_id = id };
     var p = plan(srv, &cx, is_chat, raw, format, client_thinking) catch |e| {
         if (e == error.OutOfMemory) cx.message = "out of memory";
         logRefused(id, cx.message);
@@ -360,18 +363,6 @@ const Run = struct {
                 r.fail(cx, field);
             },
         }
-    }
-
-    /// A context-window refusal on a stream: the role chunk when there are no tools, then the error event and [DONE].
-    fn streamedContext(r: *Run, cx: *const Cx, tools: bool, field: []const u8) void {
-        const a = r.a;
-        // a context-window refusal: the head opens with no prompt behind it, so it carries no count
-        r.out.vt.open(r.out.ctx, 0) catch return;
-        if (!tools and r.is_chat) r.emit(r.chunk(roleDelta(a) catch return, null) catch return) catch return;
-        logRefused(r.id, cx.message);
-        const body = errorBody(a, cx, field) catch return;
-        r.emit(wrapError(a, body) catch return) catch return;
-        r.out.vt.event(r.out.ctx, null) catch {};
     }
 
     fn whole(r: *Run, gone: Gone, field: []const u8) void {
@@ -497,13 +488,25 @@ const Run = struct {
         return r.emit(r.chunk(role, null) catch return error.Closed);
     }
 
-    /// A server error after the stream opened: its error event, then [DONE].
+    /// A server error after the stream opened: its error event, the "error" finish, then [DONE] (streamError).
     fn streamFailed(r: *Run, message: []const u8) void {
-        log.line("stream error: {s}", .{message});
-        const err = json.newObject(r.a) catch return;
-        err.put(r.a, "message", .{ .string = message }) catch return;
-        err.put(r.a, "type", .{ .string = "server_error" }) catch return;
-        r.emit(wrapError(r.a, .{ .object = err }) catch return) catch return;
+        r.streamError(&.{ .a = r.a, .kind = .server, .message = message }, "messages");
+    }
+
+    /// fn-final (the Nov 29 ruling: "Errors must not return as HTTP 200"): a reply that cannot finish after its stream's head
+    /// went out ends as a failure the client sees, never as a short answer: an OpenAI-style error event (type
+    /// server_error for a capacity or internal end, a capacity end with its wait code; a context end keeps its own
+    /// type and code), then a last chunk whose finish_reason is "error" (not "stop"), then [DONE]. The error event goes
+    /// first, so the Responses and Messages translations end on it (response.failed, Messages' error event) before a
+    /// finish could close them as complete; OpenAI clients raise on it.
+    fn streamError(r: *Run, cx: *const Cx, field: []const u8) void {
+        const a = r.a;
+        const server_side = cx.kind == .capacity or cx.kind == .server or cx.kind == .other;
+        if (cx.kind == .server or cx.kind == .other) log.line("stream error: {s}", .{cx.message}) else logRefused(r.id, cx.message);
+        const body = errorBody(a, cx, field) catch return;
+        if (server_side) body.object.put(a, "type", .{ .string = "server_error" }) catch return;
+        r.emit(wrapError(a, body) catch return) catch return;
+        r.emit(r.chunk(.{ .string = "" }, finish_error) catch return) catch return;
         r.out.vt.event(r.out.ctx, null) catch {};
     }
 
@@ -511,14 +514,15 @@ const Run = struct {
         const a = r.a;
         const tools = r.plan.input.tools.len > 0;
         var cx: Cx = .{ .a = a };
-        // Context-window refusals stay streamed; other pre-admission refusals retain their HTTP status.
+        // fn-final (the Nov 29 ruling: "Errors must not return as HTTP 200 ... a proper error status ... before
+        // streaming starts"): every refusal before the stream's head, a context-window one (the window, or a prompt the
+        // KV pool can never hold) included, is answered with its HTTP status (context_length_exceeded: 400), never a 200
+        // head with an error event in it (the old streamedContext)
         var compaction: ?compact.Stamp = null;
         const prepared = if (r.srv.config.compact_at == null) chat.prepare(r.srv, &cx, r.plan.input, gone) catch |e| {
-            if (e == error.Refused and cx.kind == .context_length) return r.streamedContext(&cx, tools, field);
             return r.unsent(&cx, e, field);
         } else blk: {
             const ready = compact.prepare(r.srv, &cx, r.plan.input, gone) catch |e| {
-                if (e == error.Refused and cx.kind == .context_length) return r.streamedContext(&cx, tools, field);
                 return r.unsent(&cx, e, field);
             };
             compaction = ready.stamp;
@@ -534,22 +538,13 @@ const Run = struct {
         live.opened = &sink_state.opened;
         live.every_ns = @intFromFloat(r.srv.config.sse_keepalive_s * std.time.ns_per_s);
         var reply = (if (r.turn) |t| cortheon.loop.stream(t, r.srv, &cx, &r.plan.input, prepared, sink, live) else chat.generate(r.srv, &cx, prepared, sink, live)) catch |e| {
-            if (!sink_state.opened) {
-                if (e == error.Refused and cx.kind == .context_length) return r.streamedContext(&cx, tools, field);
-                return r.unsent(&cx, e, field);
-            }
+            if (!sink_state.opened) return r.unsent(&cx, e, field);
             switch (e) {
                 error.Cancelled => return,
-                error.Refused => if (cx.kind != .other and cx.kind != .server) {
-                    logRefused(r.id, cx.message);
-                    const body = errorBody(a, &cx, field) catch return;
-                    r.emit(wrapError(a, body) catch return) catch return;
-                    r.out.vt.event(r.out.ctx, null) catch {};
-                    return;
-                },
+                error.Refused => return r.streamError(&cx, field),
                 else => {},
             }
-            return r.streamFailed(if (e == error.Refused) cx.message else if (e == error.OutOfMemory) "out of memory" else "the reply failed");
+            return r.streamFailed(if (e == error.OutOfMemory) "out of memory" else "the reply failed");
         };
         var calls: ?[]Value = null;
         if (tools) {
@@ -593,6 +588,9 @@ const Run = struct {
         r.warmNext(&reply, calls);
     }
 };
+
+/// The finish_reason a stream that failed after its head ends with (Run.streamError): never "stop".
+pub const finish_error = "error";
 
 fn roleDelta(a: Allocator) Allocator.Error!Value {
     return chat.deltaOf(a, "role", "assistant");

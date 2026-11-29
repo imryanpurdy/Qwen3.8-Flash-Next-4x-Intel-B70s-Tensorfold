@@ -69,6 +69,8 @@ pub const Fake = struct {
     many_streams: usize = 0, // streams those calls prefilled
     prefill_hook: ?*const fn (ctx: *anyopaque, s: *Stream, chunk: usize) void = null,
     prefill_hook_ctx: ?*anyopaque = null,
+    /// A prompt step that waits for memory when it returns true: no rows run, the stream's fill_waits set.
+    wait_hook: ?*const fn (ctx: *anyopaque, s: *Stream) bool = null,
     release_hook: ?*const fn (ctx: *anyopaque, s: *Stream) void = null, // after a stream's release, as a backend ending another
     release_hook_ctx: ?*anyopaque = null,
     refuse_sampled: bool = false, // prefill refuses a sampled stream with error.SamplingRefused
@@ -305,6 +307,10 @@ pub const Fake = struct {
         if (got.found_existing and !got.value_ptr.filling) freeLane(x.gpa, got.value_ptr);
         if (!got.found_existing or !got.value_ptr.filling) got.value_ptr.* = .{ .filling = true };
         const l = got.value_ptr;
+        if (x.wait_hook) |hook| {
+            s.fill_waits = hook(x.prefill_hook_ctx.?, s);
+            if (s.fill_waits) return false;
+        }
         x.prefill_count += 1;
         if (x.prefill_hook) |hook| hook(x.prefill_hook_ctx.?, s, l.filled);
         if (s.isCancelled()) return error.Cancelled;

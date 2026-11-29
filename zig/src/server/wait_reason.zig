@@ -18,10 +18,12 @@ pub const unloading_problem = "the engine is still unloading; send the request a
 pub const engine_busy = "engine_busy";
 pub const engine_unavailable = "engine_unavailable";
 pub const memory_pressure = "memory_pressure";
+/// The lane host's progress watchdog ended a request that made no forward progress (api.progress_prefix).
+pub const engine_stalled = "engine_stalled";
 
 /// Every server wait and capacity code, in one bounded set.
 pub const all = [_]Wait{ restarting, loading, reload_failed };
-pub const capacity_codes = [_][]const u8{ engine_busy, engine_unavailable, memory_pressure };
+pub const capacity_codes = [_][]const u8{ engine_busy, engine_unavailable, memory_pressure, engine_stalled };
 
 /// The OpenAI-shaped wait body: the message, its type and the wait's code.
 pub fn body(buf: []u8, w: Wait) []const u8 {

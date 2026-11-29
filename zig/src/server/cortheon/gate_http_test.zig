@@ -128,39 +128,6 @@ fn path(route: Route) []const u8 {
         .responses => "/v1/responses",
     };
 }
-fn terminal(route: Route, payload: []const u8) !void {
-    const end = switch (route) {
-        .chat => "data: [DONE]",
-        .messages => "event: error\n",
-        .responses => "event: response.failed\n",
-    };
-    try t.expectEqual(@as(usize, 1), std.mem.count(u8, payload, end));
-    switch (route) {
-        .chat => {
-            try t.expect(std.mem.indexOf(u8, payload, "context_length_exceeded") != null);
-            try t.expectEqual(@as(usize, 1), std.mem.count(u8, payload, "\"error\":"));
-            const error_at = std.mem.indexOf(u8, payload, "\"error\":").?;
-            try t.expect(std.mem.indexOf(u8, payload[error_at..], "\"choices\":") == null);
-        },
-        .messages => {
-            try t.expect(std.mem.indexOf(u8, payload, "invalid_request_error") != null);
-            try t.expectEqual(@as(usize, 1), std.mem.count(u8, payload, "event: message_start\n"));
-            try t.expect(std.mem.indexOf(u8, payload, "event: message_stop") == null);
-            try t.expect(std.mem.indexOf(u8, payload, "content_block_delta") == null);
-        },
-        .responses => {
-            try t.expect(std.mem.indexOf(u8, payload, "invalid_prompt") != null);
-            try t.expectEqual(@as(usize, 1), std.mem.count(u8, payload, "event: response.created\n"));
-            try t.expect(std.mem.indexOf(u8, payload, "event: response.completed") == null);
-            try t.expect(std.mem.indexOf(u8, payload, "output_text.delta") == null);
-            try t.expect(std.mem.indexOf(u8, payload, "function_call_arguments.delta") == null);
-        },
-    }
-    const last = std.mem.indexOf(u8, payload, end).?;
-    const frame_end = std.mem.indexOfPos(u8, payload, last, "\n\n") orelse return error.UnterminatedEvent;
-    try t.expectEqual(@as(usize, 0), std.mem.trim(u8, payload[frame_end + 2 ..], "\r\n \t").len);
-}
-
 test "context gate: real HTTP adapters keep late refusal ordering at both windows with and without tools" {
     for ([_]u32{ 2000, 2400 }) |window| for ([_]Route{ .chat, .messages, .responses }) |route| for ([_]bool{ false, true }) |streaming| for ([_]bool{ false, true }) |tools| {
         var r: fixture.Rig = .{ .eng = .{ .script = &.{"Zig latest release notes"} } };
@@ -175,19 +142,24 @@ test "context gate: real HTTP adapters keep late refusal ordering at both window
         try t.expectEqual(@as(usize, 1), r.eng.prompts.items.len);
         try t.expectEqual(@as(i64, 0), r.srv.preparing.load(.acquire));
         try t.expectEqual(@as(i64, 0), r.minimum.load(.acquire));
-        if (streaming) {
-            try t.expectEqual(@as(u16, 200), got.status);
-            try terminal(route, got.payload);
-        } else {
-            try t.expectEqual(@as(u16, 400), got.status);
-            const value = (try json.parse(a, got.payload)).ok;
-            try t.expect(value.has("error"));
-        }
+        // fn-final (the Nov 29 ruling: "Errors must not return as HTTP 200"): streamed or whole, a refusal before the
+        // head is its 400 with the route's error object (terminal: a refusal after the head, none here)
+        try refused(a, route, got);
         const after = try request(r.srv, a, "/v1/chat/completions", "{\"model\":\"m\",\"cortheon\":false,\"max_tokens\":32,\"messages\":[{\"role\":\"user\",\"content\":\"ordinary\"}]}", null);
         try t.expectEqual(@as(u16, 200), after.status);
         try t.expectEqual(@as(i64, 0), r.srv.preparing.load(.acquire));
         try t.expectEqual(@as(i64, 0), r.minimum.load(.acquire));
     };
+}
+
+/// A refusal before the stream's head (fn-final): the 400 and the route's error object, no SSE bytes.
+fn refused(a: std.mem.Allocator, route: Route, got: anytype) !void {
+    try t.expectEqual(@as(u16, 400), got.status);
+    try t.expect(std.mem.indexOf(u8, got.head, "text/event-stream") == null);
+    try t.expect(std.mem.indexOf(u8, got.payload, "data:") == null and std.mem.indexOf(u8, got.payload, "event:") == null);
+    const value = (try json.parse(a, got.payload)).ok;
+    try t.expect(value.has("error"));
+    if (route == .chat) try t.expect(std.mem.indexOf(u8, got.payload, "context_length_exceeded") != null);
 }
 
 fn delayed(route: Route) !void {
@@ -210,19 +182,21 @@ fn delayed(route: Route) !void {
     try t.expect(r.web.searches > 0);
     try t.expectEqual(@as(usize, 1), engine.submissions);
     try t.expectEqual(@as(usize, 0), engine.cancellations);
-    try terminal(route, got.payload);
+    // fn-final: the head waits for the first token (or a due keepalive the request thread writes), so the refusal that
+    // comes first is the 400, and no keepalive byte precedes it (request: one HTTP head, first)
+    try refused(a, route, got);
     try t.expectEqual(@as(i64, 0), r.srv.preparing.load(.acquire));
     try t.expectEqual(@as(i64, 0), r.minimum.load(.acquire));
 }
 
-test "context gate: delayed research HTTP chat has its head before keepalive bytes" {
+test "context gate: delayed research HTTP chat refused before its head is a 400, no keepalive bytes before it" {
     try delayed(.chat);
 }
 
-test "context gate: delayed research HTTP messages has its head before keepalive bytes" {
+test "context gate: delayed research HTTP messages refused before its head is a 400, no keepalive bytes before it" {
     try delayed(.messages);
 }
 
-test "context gate: delayed research HTTP responses has its head before keepalive bytes" {
+test "context gate: delayed research HTTP responses refused before its head is a 400, no keepalive bytes before it" {
     try delayed(.responses);
 }

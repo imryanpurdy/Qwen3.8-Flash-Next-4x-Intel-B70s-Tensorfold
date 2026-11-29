@@ -69,9 +69,20 @@ pub const Share = struct {
     policy: Policy = .stock,
     tokens: u32 = default_tokens, // TENSORFOLD_PREFILL_TOKENS: a policy's rows a visit, clamped to [min_tokens, max_tokens]
     call_rows: u32 = 0, // the row hint policyRun set for the call in flight (capRows); 0 outside its calls
+    // the `pool` order's bursts: more long chunks a visit, owing decoders nothing, while every decoder's last token is
+    // younger than burst_age_ns (TENSORFOLD_PREFILL_BURST_AGE_MS) and the visit's chunks stay within burst_ns
+    // (TENSORFOLD_PREFILL_BURST_MS; 0: no bursts, one chunk a visit at the share)
+    burst_age_ns: i64 = default_burst_age_ms * std.time.ns_per_ms,
+    burst_ns: i64 = default_burst_ms * std.time.ns_per_ms,
+    chunk_ns: i64 = 0, // the last long chunk's time (the next one's estimate)
+    // the decoders' share after a burst (TENSORFOLD_PREFILL_BURST_DECODE): its chunks owe them burst x d / (1 - d)
+    burst_decode: f64 = default_burst_decode,
 
     pub const short_rows = 512;
-    pub const Policy = enum { stock, fcfs };
+    pub const Policy = enum { stock, fcfs, pool };
+    pub const default_burst_age_ms: i64 = 2000; // 2.5x under the soak's 5 s gap target
+    pub const default_burst_ms: i64 = 1500;
+    pub const default_burst_decode: f64 = 0.2; // a modelled 125K TTFT p90 of 112 s at 5.1 tok/s a decoder (0: 85 s, 2.3)
     pub const default_tokens: u32 = 2048; // fcfs at 2048 stalls decoders ~1.7 s a chunk (8192: ~5.9 s) for ~+13% last TTFT at N=8 x 14336
     pub const min_tokens: u32 = 64;
     pub const max_tokens: u32 = 16384; // 2 x flashnext Metal's prompt step (PMAX 8192), the most one staggered call takes (a solo 14336-row prompt is one 2 x 7168 call)
@@ -95,14 +106,41 @@ pub const Share = struct {
         if (std.c.getenv("TENSORFOLD_PREFILL_BUDGET")) |text| s.rows = budget(std.mem.span(text));
         if (std.c.getenv("TENSORFOLD_PREFILL_POLICY")) |text| s.policy = policyOf(std.mem.span(text));
         if (std.c.getenv("TENSORFOLD_PREFILL_TOKENS")) |text| s.tokens = tokensOf(std.mem.span(text));
+        if (std.c.getenv("TENSORFOLD_PREFILL_BURST_AGE_MS")) |text| s.burst_age_ns = msOf(std.mem.span(text), default_burst_age_ms) * std.time.ns_per_ms;
+        if (std.c.getenv("TENSORFOLD_PREFILL_BURST_MS")) |text| s.burst_ns = msOf(std.mem.span(text), default_burst_ms) * std.time.ns_per_ms;
+        if (std.c.getenv("TENSORFOLD_PREFILL_BURST_DECODE")) |text| {
+            const d = std.fmt.parseFloat(f64, std.mem.trim(u8, std.mem.span(text), " \t")) catch default_burst_decode;
+            s.burst_decode = if (d >= 0 and d < 1) d else default_burst_decode;
+        }
         return s;
     }
 
-    /// `fcfs`; anything else is the default order.
+    /// Whole milliseconds (0 allowed); anything else is `dflt`.
+    pub fn msOf(text: []const u8, dflt: i64) i64 {
+        const t = std.mem.trim(u8, text, " \t");
+        if (t.len == 0 or t[0] < '0' or t[0] > '9') return dflt;
+        return std.fmt.parseInt(u32, t, 10) catch dflt;
+    }
+
+    /// `fcfs` or `pool`; anything else is the default order.
     pub fn policyOf(text: []const u8) Policy {
         const t = std.mem.trim(u8, text, " \t");
         if (std.mem.eql(u8, t, "fcfs")) return .fcfs;
+        if (std.mem.eql(u8, t, "pool")) return .pool;
         return .stock;
+    }
+
+    /// The decode time a burst of `ns` owes after it (burst_decode).
+    pub fn afterBurst(s: *const Share, ns: i64) i64 {
+        if (ns <= 0 or !(s.burst_decode > 0 and s.burst_decode < 1)) return 0;
+        return @intFromFloat(@as(f64, @floatFromInt(ns)) * s.burst_decode / (1 - s.burst_decode));
+    }
+
+    /// Whether the next long chunk joins the visit's burst: every decoder's last token (`max_age_ns` at most) stays
+    /// under burst_age_ns through the chunk, and the visit's chunks stay within burst_ns.
+    pub fn burstGoes(s: *const Share, max_age_ns: i64, spent_ns: i64) bool {
+        if (s.burst_ns <= 0) return false;
+        return max_age_ns + s.chunk_ns < s.burst_age_ns and spent_ns + s.chunk_ns <= s.burst_ns;
     }
 
     /// Whole rows clamped to [min_tokens, max_tokens]; no number is the default.
@@ -169,9 +207,12 @@ pub fn run(h: *LaneHost) void {
             burst += 1;
         }
         const counted = budget > 0 and runnable(h) > 0; // a stream that opened earlier in this visit waits from here
+        const job = h.filling.items[at];
+        const ran = job.stream.steps_ran;
         const rows = step(h, at);
         if (counted) used +|= rows;
         between(h);
+        if (refused(h, job, ran)) break;
     }
     if (first != null or (budget > 0 and used >= budget)) return; // one long step a visit at most, as before
     const at = pick(h, .long) orelse return;
@@ -181,21 +222,102 @@ pub fn run(h: *LaneHost) void {
 
 /// TENSORFOLD_PREFILL_POLICY=fcfs: short prompts as by default (no budget), then one chunk of the oldest long prompt.
 fn policyRun(h: *LaneHost) void {
-    var burst: usize = 0;
-    while (pick(h, .short)) |at| {
-        if (!h.filling.items[at].fill_began) {
-            if (burst == h.info_.lanes and (runnable(h) > 0 or pick(h, .long) != null)) break;
-            burst += 1;
-        }
-        _ = step(h, at);
-        between(h);
-    }
+    if (h.share.policy == .pool) return poolRun(h);
+    shortRun(h);
     if (!due(h)) return; // TENSORFOLD_PREFILL_SHARE's debt, per visit
     const at = oldestLong(h) orelse return;
     // `tokens` rows while a stream decodes; alone, the engine's own cut, as without the policy
     h.share.call_rows = if (runnable(h) > 0) h.share.tokens else 0;
     defer h.share.call_rows = 0;
     _ = longStep(h, at);
+}
+
+/// The policies' short prompts: back to back, a lane count of starts before a round.
+fn shortRun(h: *LaneHost) void {
+    var burst: usize = 0;
+    while (pick(h, .short)) |at| {
+        if (!h.filling.items[at].fill_began) {
+            if (burst == h.info_.lanes and (runnable(h) > 0 or pick(h, .long) != null)) break;
+            burst += 1;
+        }
+        const job = h.filling.items[at];
+        const ran = job.stream.steps_ran;
+        _ = step(h, at);
+        between(h);
+        if (refused(h, job, ran)) break;
+    }
+}
+
+/// TENSORFOLD_PREFILL_POLICY=pool (the flash server's order under its fair KV pool): short prompts as fcfs, then the
+/// oldest long fill that runs a chunk; one that waits for memory (fill_waits) is passed over, so every waiter older
+/// than the chunk's fill is polled each visit, oldest first (the pool's head-of-line waiters are FCFS by it). An
+/// oldest fill that waits never holds the ones behind it. While every decoder's last token is fresh (burstGoes),
+/// more chunks follow in the visit and owe the decoders nothing; else one chunk a visit, owing them its share.
+fn poolRun(h: *LaneHost) void {
+    shortRun(h);
+    if (!due(h)) return;
+    var spent: i64 = 0;
+    var n: usize = 0;
+    var free_ns: i64 = 0; // the burst's chunks, which owed nothing: they owe the decoders their share after it
+    defer h.share.debt_ns +|= h.share.afterBurst(free_ns);
+    while (true) {
+        const decoding = runnable(h) > 0;
+        const fresh = decoding and h.share.burstGoes(maxAge(h), spent);
+        if (n > 0 and !fresh) return;
+        const t0 = std.Io.Clock.awake.now(h.io);
+        if (!oldestRuns(h, decoding)) return;
+        const ns: i64 = @intCast(t0.durationTo(std.Io.Clock.awake.now(h.io)).toNanoseconds());
+        if (decoding and !fresh) h.share.stepped(ns, true) else if (decoding) free_ns += ns; // as stock: the decoders' share of this chunk
+        h.share.chunk_ns = ns;
+        spent += ns;
+        n += 1;
+        if (!decoding) return; // alone: one step a visit, as before
+        between(h);
+    }
+}
+
+/// The oldest long fill's step that runs, polling (stepping) the waiting ones before it; false: every one waits.
+fn oldestRuns(h: *LaneHost, decoding: bool) bool {
+    var i: usize = 0;
+    while (i < h.filling.items.len) {
+        const job = h.filling.items[i];
+        if (short(job)) {
+            i += 1;
+            continue;
+        }
+        job.stream.settle_step = decoding and h.share.p < 1;
+        _ = step(h, i);
+        // the call can finish, cancel or requeue the job: read only while it is still filling
+        const at = for (h.filling.items, 0..) |j, k| {
+            if (j == job) break k;
+        } else return true;
+        if (!job.stream.fill_waits) return true;
+        i = at + 1;
+    }
+    return false;
+}
+
+/// The longest any running decoder has gone without a token sent (0: none has sent one yet).
+pub fn maxAge(h: *const LaneHost) i64 {
+    const now = std.Io.Clock.awake.now(h.io).toNanoseconds();
+    var age: i64 = 0;
+    for (h.admitted.items) |job| {
+        if (job.prefilled == null or job.sent_at == 0 or job.stream.finished or job.stream.paused) continue;
+        age = @max(age, @as(i64, @intCast(now - job.sent_at)));
+    }
+    return age;
+}
+
+/// A family that counts Stream.steps_ran (Watch.steps: XPU, always; or the progress watchdog on): a short prompt the
+/// family told to wait (its step ran nothing and it is still filling) ends this visit's short prompts, so the rounds
+/// and the pool's tick run before it is asked again; the loop above would otherwise ask it again at once, with no round
+/// between, for as long as the pool refuses it (a spill budget that is full: forever). Neither: never (every other
+/// family's order as before).
+fn refused(h: *const LaneHost, job: *const LaneHost.Job, ran: u64) bool {
+    if (h.progress.after_ns == 0 and !h.progress.steps) return false;
+    // still on the list before it is read: a step that ended the job freed it
+    for (h.filling.items) |j| if (j == job) return j.stream.steps_ran == ran;
+    return false;
 }
 
 /// The first long prompt in `filling`, which is in admission order: admitOne appends, removal keeps the order.
@@ -252,6 +374,11 @@ fn fillAt(h: *LaneHost, at: usize) void {
 /// Fill `at`'s next call: the rows it advanced (all it had, if it left the list); no progress shown spends any budget.
 fn step(h: *LaneHost, at: usize) u64 {
     const job = h.filling.items[at];
+    // TF_FLASH_PROGRESS_TEST_STALL (the watchdog's positive control; off by default): a held prompt is not asked
+    if (@import("lane_host_progress.zig").testHeld(h, job, !short(job))) {
+        _ = took(h, at); // the others' waits age as for any pick (a held prompt never holds the long ones behind it)
+        return std.math.maxInt(u64);
+    }
     const before = remaining(h, job);
     fillAt(h, took(h, at));
     // the call can finish, cancel or requeue the job: it is read again only while it is still filling
@@ -597,4 +724,116 @@ test "prefill service: fcfs alone with nothing decoding takes the engine's own c
             try std.testing.expectEqual(@as(usize, 1), host.filling.items.len); // the whole prompt went in
         }
     }.body, false, &.{ 2048, 2048 }, .{ .policy = .fcfs, .tokens = 1024 });
+}
+
+// TENSORFOLD_PREFILL_POLICY=pool: the oldest long fill that runs takes the chunk; bursts while decoders are fresh.
+const PoolCalls = struct {
+    blocked: ?*const @import("lanes").Stream = null, // this stream's steps wait for memory
+    polls: [8]*const @import("lanes").Stream = undefined,
+    n: usize = 0,
+    fn wait(ctx: *anyopaque, s: *@import("lanes").Stream) bool {
+        const c: *PoolCalls = @ptrCast(@alignCast(ctx));
+        if (c.n < c.polls.len) c.polls[c.n] = s;
+        c.n += 1;
+        return c.blocked == s;
+    }
+};
+
+/// A host with one running decoder and two long prompts (2,048 rows, four chunks each) admitted in order.
+fn poolHost(comptime body: fn (*LaneHost, *PoolCalls) anyerror!void) !void {
+    const lanes = @import("lanes");
+    const api = @import("engine_api.zig");
+    const gpa = std.testing.allocator;
+    var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
+    defer cfg.deinit(gpa);
+    var target: lanes.fake.Fake = .{ .gpa = gpa, .prefill_chunks = 4 };
+    defer target.deinit();
+    var clock: lanes.fake.FixedClock = .{};
+    var core = lanes.Engine.init(gpa, &cfg, target.stepped(), clock.clock());
+    defer core.deinit();
+    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 4 });
+    defer {
+        @import("lane_host_end.zig").closeAll(&host);
+        host.stop();
+    }
+    const d: api.Request = .{ .prompt = &.{ 3, 1, 4, 1 }, .max_tokens = 64, .drafts = false };
+    try host.engine().submit(1, &d, .{ .ctx = &host, .event = policyEvent });
+    try std.testing.expect(host.admitOne());
+    while (host.filling.items.len > 0) _ = step(&host, 0);
+    try std.testing.expectEqual(@as(usize, 1), runnable(&host));
+    const prompt: [2048]u32 = @splat(3);
+    const r1: api.Request = .{ .prompt = &prompt, .max_tokens = 8, .drafts = false };
+    const r2: api.Request = .{ .prompt = &prompt, .max_tokens = 8, .drafts = false };
+    try host.engine().submit(10, &r1, .{ .ctx = &host, .event = policyEvent });
+    try std.testing.expect(host.admitOne());
+    try host.engine().submit(11, &r2, .{ .ctx = &host, .event = policyEvent });
+    try std.testing.expect(host.admitOne());
+    var calls: PoolCalls = .{};
+    target.wait_hook = PoolCalls.wait;
+    target.prefill_hook_ctx = &calls;
+    try body(&host, &calls);
+}
+
+test "prefill service: pool order polls an oldest fill that waits every visit and gives the chunk to the next" {
+    try poolHost(struct {
+        fn body(host: *LaneHost, calls: *PoolCalls) !void {
+            host.share = .{ .policy = .pool, .burst_ns = 0 }; // one chunk a visit
+            const first = &host.filling.items[0].stream;
+            const second = &host.filling.items[1].stream;
+            calls.blocked = first;
+            run(host);
+            try std.testing.expectEqual(@as(usize, 2), calls.n); // the waiter polled, then the next one ran
+            try std.testing.expect(calls.polls[0] == first and calls.polls[1] == second);
+            try std.testing.expectEqual(@as(u64, 0), first.fill_at.load(.monotonic));
+            try std.testing.expectEqual(@as(u64, 512), second.fill_at.load(.monotonic));
+            run(host); // polled again: it never holds the one behind it
+            try std.testing.expect(calls.polls[2] == first and calls.polls[3] == second);
+            try std.testing.expectEqual(@as(u64, 1024), second.fill_at.load(.monotonic));
+            calls.blocked = null; // its memory is there: the oldest runs first again
+            run(host);
+            try std.testing.expectEqual(@as(usize, 5), calls.n);
+            try std.testing.expect(calls.polls[4] == first);
+            try std.testing.expectEqual(@as(u64, 512), first.fill_at.load(.monotonic));
+            try std.testing.expectEqual(@as(u64, 1024), second.fill_at.load(.monotonic));
+        }
+    }.body);
+}
+
+test "prefill service: pool order bursts chunks while every decoder is fresh, then owes them their share after it; one chunk at the share once one is not" {
+    try poolHost(struct {
+        fn body(host: *LaneHost, calls: *PoolCalls) !void {
+            host.share = .{ .policy = .pool, .p = 0.5 };
+            const first = &host.filling.items[0].stream;
+            const decoder = host.admitted.items[0];
+            const now = std.Io.Clock.awake.now(host.io).toNanoseconds();
+            // its last token 3 s ago: past the 2 s age, the strict share: one chunk and its debt
+            decoder.sent_at = now - 3 * std.time.ns_per_s;
+            run(host);
+            try std.testing.expectEqual(@as(usize, 1), calls.n);
+            try std.testing.expectEqual(@as(u64, 512), first.fill_at.load(.monotonic));
+            try std.testing.expect(host.share.debt_ns > 0 or host.share.chunk_ns == 0);
+            // fresh: the visit's chunks run back to back (the fake's are instant) and owe nothing
+            host.share.debt_ns = 0;
+            decoder.sent_at = std.Io.Clock.awake.now(host.io).toNanoseconds();
+            run(host);
+            try std.testing.expect(calls.n >= 3);
+            // they owe only the decoders' share after the burst: at most a whole burst's at 0.2
+            try std.testing.expect(host.share.debt_ns >= 0 and host.share.debt_ns <= host.share.afterBurst(host.share.burst_ns));
+        }
+    }.body);
+}
+
+test "prefill service: a burst's next chunk goes only while every decoder stays under the age through it and within the burst time" {
+    var s: Share = .{ .policy = .pool, .chunk_ns = 300 * std.time.ns_per_ms };
+    try std.testing.expectEqual(@as(i64, 2000 * std.time.ns_per_ms), s.burst_age_ns);
+    try std.testing.expect(s.burstGoes(0, 0));
+    try std.testing.expect(s.burstGoes(1600 * std.time.ns_per_ms, 900 * std.time.ns_per_ms));
+    try std.testing.expect(!s.burstGoes(1700 * std.time.ns_per_ms, 0)); // 1.7 + 0.3 s reaches the age: back to the share
+    try std.testing.expect(!s.burstGoes(0, 1300 * std.time.ns_per_ms)); // 1.3 + 0.3 s past the 1.5 s burst
+    try std.testing.expectEqual(@as(i64, 375 * std.time.ns_per_ms), s.afterBurst(1500 * std.time.ns_per_ms)); // 1.5 s at 0.2: 0.375 s of rounds
+    s.burst_ns = 0;
+    try std.testing.expect(!s.burstGoes(0, 0)); // TENSORFOLD_PREFILL_BURST_MS=0: no bursts
+    try std.testing.expectEqual(Share.Policy.pool, Share.policyOf(" pool"));
+    try std.testing.expectEqual(@as(i64, 0), Share.msOf("0", 1500));
+    try std.testing.expectEqual(@as(i64, 1500), Share.msOf("x", 1500));
 }

@@ -213,6 +213,7 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
         .prompt_seed = args.prompt_seed,
         .sse_keepalive_s = keepalive_s,
         .request_log = env(s, "TENSORFOLD_REQUEST_LOG"),
+        .capture_dir = env(s, "TF_SRV_CAPTURE_DIR"),
         .phase_metrics = if (env(s, "TENSORFOLD_PHASE_METRICS")) |v| std.mem.eql(u8, v, "1") else false,
         .spark_stats = spark_stats,
         .dashboard = args.dashboard,
@@ -259,6 +260,7 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
     if (s.on_listen) |f| f(port);
     const window = srv.info.context_window;
     if (srv.info.startup.len > 0) log.line("{s}", .{srv.info.startup});
+    if (srv.config.capture_dir) |d| log.line("TF_SRV_CAPTURE_DIR: each chat and completion body, its reply id and arrival time go to {s}/{s} (owner-only)", .{ d, @import("request_log.zig").capture_file });
     if (args.learn_conversations) {
         const root = args.learn_dir orelse api.prompt_imprint.defaultRoot(a) catch "";
         if (root.len > 0) log.line("{f}", .{@import("prompt_cache_line.zig").shown(root, srv.info)});

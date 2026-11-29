@@ -437,7 +437,9 @@ test "the research task keeps a character that straddles the goal cap whole" {
     try std.testing.expect(std.mem.indexOf(u8, prompt, "\u{20ac}") == null);
 }
 
-test "research expansion keeps a context-window refusal streamed" {
+// fn-final (the Nov 29 ruling: "Errors must not return as HTTP 200 ... a proper error status ... before streaming
+// starts"): a context-window refusal before the stream's head is its 400, never a 200 head with an error event in it
+test "research expansion answers a context-window refusal before the head with a 400" {
     for ([_]u32{ 2000, 2400 }) |window| {
         var rig: Rig = .{ .eng = .{ .script = &.{"Zig latest release notes"} } };
         try rig.start(true);
@@ -448,14 +450,11 @@ test "research expansion keeps a context-window refusal streamed" {
         const got = try rig.ask(arena.allocator(), "{\"stream\":true,\"max_tokens\":1,\"messages\":[{\"role\":\"user\",\"content\":\"What is the latest release of Zig?\"}]}");
         try std.testing.expect(rig.web.searches > 0);
         try std.testing.expectEqual(@as(usize, 1), rig.eng.prompts.items.len);
-        try std.testing.expect(got.opened);
-        try std.testing.expectEqual(@as(?u16, null), got.status);
-        try std.testing.expect(got.body == null);
-        var context_error = false;
-        for (got.events.items) |event| if (event.get("error")) |err| {
-            if (err.strField("code")) |code| context_error = std.mem.eql(u8, code, "context_length_exceeded");
-        };
-        try std.testing.expect(context_error);
+        try std.testing.expect(!got.opened);
+        try std.testing.expectEqual(@as(?u16, 400), got.status);
+        try std.testing.expectEqual(@as(usize, 0), got.events.items.len);
+        const err = got.body.?.get("error").?;
+        try std.testing.expectEqualStrings("context_length_exceeded", err.strField("code").?);
         try std.testing.expectEqual(@as(i64, 0), rig.srv.preparing.load(.acquire));
     }
 }

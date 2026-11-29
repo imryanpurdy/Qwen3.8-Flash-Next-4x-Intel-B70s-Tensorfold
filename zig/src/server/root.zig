@@ -41,6 +41,7 @@ test {
     _ = @import("done_times_test.zig");
     _ = @import("drain_test.zig");
     _ = @import("keepalive_test.zig");
+    _ = @import("error_status_test.zig"); // fn-final: no error as HTTP 200
     _ = @import("idle_unload.zig");
     _ = @import("idle_unload_test.zig");
     _ = @import("wait_reason_test.zig");
@@ -167,6 +168,7 @@ test {
     _ = @import("cancel_ids.zig");
     _ = @import("cancel_route_test.zig");
     _ = @import("hf_eos_http_test.zig");
+    _ = @import("capture_http_test.zig");
     _ = @import("token_stream_test.zig");
     _ = @import("reply_gpu_seconds_test.zig");
     _ = @import("spark_wire.zig");

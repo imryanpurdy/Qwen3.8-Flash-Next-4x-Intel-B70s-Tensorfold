@@ -220,6 +220,8 @@ pub const SrvPart = enum { need, tables, record, submit, ple, wait, out, eager }
 pub var srv_on = false;
 pub var srv_ns: [@typeInfo(SrvPart).@"enum".field_names.len]i64 = @splat(0);
 pub var srv_records: u64 = 0; // batched graphs recorded (a slot set seen for the first time, or evicted and back)
+/// TF_FLASH_GRAPH_COUNT=1 (off by default): srv_records counted without the round breakdown's laps (a counter only).
+pub var srv_count = false;
 
 /// fn-hostmt, TF_SRV_LOGITS (server only: the server sets it from its env before load, the harness never does, so
 /// the harness's graphs and dumps are the base's): how a replayed batched step's logits rows reach the host draws.
@@ -739,6 +741,18 @@ pub const Gen4 = struct {
             if (std.mem.eql(u8, std.mem.span(v), "3")) l1.qsa_sel = 3;
         }
         l1.qsa_win_yd = if (std.c.getenv("Q4_QSA_WIN_YD")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0 else 0;
+        // fn-headsel, off by default: Q4_QSA_SPLIT=1 (those launches' selection split over the Xe cores, then merged:
+        // qwen4exp_l1.zig's qsa_split); unset or 0: off; any other value refuses to start
+        l1.qsa_split = false;
+        if (std.c.getenv("Q4_QSA_SPLIT")) |v| {
+            const s = std.mem.span(v);
+            if (std.mem.eql(u8, s, "1")) {
+                l1.qsa_split = true;
+            } else if (!std.mem.eql(u8, s, "0")) {
+                std.debug.print("Q4_QSA_SPLIT={s}: not 0 or 1 (refusing to start)\n", .{s});
+                return error.BadQsaSplit;
+            }
+        }
         l1.qsa_win = envDef("Q4_QSA_WIN", true);
         l1.qsa_win_y = if (std.c.getenv("Q4_QSA_WIN_Y")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0 else 0;
         // prompt chunks' attention slices on the XMX (attn_pf, P exact) by default: the 4K gate PASS and the 64K
@@ -3870,7 +3884,7 @@ fn replayB(g: *Gen4, rows: []const Row, ids: []const i32, pos: []const i32, out:
         if (srv_on) {
             srvLap(.record, &st);
             srv_records += 1;
-        }
+        } else if (srv_count) srv_records += 1;
         noteLive(.trunk, B, 0, 0, lg);
         break :blk x;
     };
@@ -4351,7 +4365,7 @@ fn attnMulti(g: *Gen4, r: usize, li: usize, bt: []const Row) !void {
             dv.ran("qsa_scores_tw");
             try d.launch(q.k_scores_tw, .{ .x = @intCast(B), .y = @intCast(q.winYn(B)) }, .{ q.iq, mt, q.sc, @as(i32, @intCast(q.maxblocks)), @as(i32, 0), cd.aa.pos });
         } else try d.launch(q.k_scores_t, .{ .x = @intCast(B), .y = @intCast(ys) }, .{ q.iq, mt, q.sc, @as(i32, @intCast(q.maxblocks)), @as(i32, 0), cd.aa.pos });
-        try d.launch(q.selK(B), .{ .x = @intCast(B) }, .{ q.sc, q.ids, q.nkr, q.spr, @as(i32, @intCast(q.maxblocks)), @as(i32, 0), cd.aa.pos });
+        try q.select(d, B, q.ids, q.nkr, q.spr, 0, cd.aa.pos);
     } else if (q.on) for (bt, 0..) |row, b| {
         if (wf[b] != b) continue;
         const w: usize = ww[b];
@@ -4370,9 +4384,7 @@ fn attnMulti(g: *Gen4, r: usize, li: usize, bt: []const Row) !void {
             dv.ran("qsa_scores_w");
             try d.launch(q.k_scores_w, .{ .x = @intCast(w), .y = @intCast(q.winYn(w)) }, .{ iq, pooled, q.sc, @as(i32, @intCast(q.maxblocks)), @as(i32, 0), po, wn });
         } else try d.launch(q.k_scores, .{ .x = @intCast(w), .y = @intCast(ys) }, .{ iq, pooled, q.sc, @as(i32, @intCast(q.maxblocks)), @as(i32, 0), po });
-        try d.launch(q.selK(w), .{ .x = @intCast(w) }, .{
-            q.sc, dv.off(q.ids, b * l1.QSA_IDW * 4), dv.off(q.nkr, b * 4), dv.off(q.spr, b * 4), @as(i32, @intCast(q.maxblocks)), @as(i32, 0), po,
-        });
+        try q.select(d, w, dv.off(q.ids, b * l1.QSA_IDW * 4), dv.off(q.nkr, b * 4), dv.off(q.spr, b * 4), 0, po);
     };
     // q|gate, k, v in one launch (the same row layout; every one-row GEMV variant keeps a column's sum)
     if (std.c.getenv("Q4_QKV_SPLIT") == null and B <= 8) {
@@ -5828,6 +5840,10 @@ fn runMtp(g: *Gen4, tok: anytype, base: []const u8, k: usize, steps: usize) !voi
     defer if (hdump) |fd| {
         _ = std.c.close(fd);
     };
+    // Q4_MTP_SRVHEAD=1 (off by default): the prompt's head rows through the server's headPromptChunk, not this
+    // mode's own aligned rows (the server's shape under TF_FLASH_POOL_CHUNK_DECODE's pieces; PATH-RAN mtp_srvhead)
+    const srvhead = if (std.c.getenv("Q4_MTP_SRVHEAD")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+    if (srvhead) dv.ran("mtp_srvhead");
     for (0..1 + reps) |phase| {
         for (0..N) |sl| {
             try g.select(sl);
@@ -5837,10 +5853,16 @@ fn runMtp(g: *Gen4, tok: anytype, base: []const u8, k: usize, steps: usize) !voi
             for (pids[sl], 0..) |id, i| ids[i] = @intCast(id);
             const L = ids.len;
             var at: usize = 0;
+            var cut = HCut.fromEnv(); // Q4_CHUNK_SUB / _MIX / Q4_CHUNK_MARK: the server's smaller chunks (none: chunkEnd)
             while (at < L) {
-                const end = l1.chunkEnd(at, L);
+                const end = cut.next(at, L);
                 try forwardRows(g, ids[at..end], end - at, at, if (end == L) 1 else 0, pl[sl * VOCAB ..][0..VOCAB]);
-                if (phase >= 1) {
+                if (phase >= 1 and srvhead) {
+                    // Q4_MTP_SRVHEAD=1: the head's prompt rows as the server runs them (headPromptChunk: a chunk's rows
+                    // shifted one back, the previous chunk's last row pending; 255 / 511 rows first, then 256 / 512)
+                    try headPromptChunk(g, sl, ids[at..end], at, at > 0);
+                    for (0..R) |r| try g.dev(r).sync();
+                } else if (phase >= 1) {
                     // the head's prompt rows: row p reads the trunk's streams at p and token p + 1; the last prompt
                     // row waits for the sampled token (its streams kept)
                     var src: [R]*anyopaque = undefined;
@@ -6210,6 +6232,53 @@ pub fn chainFrom(g: *Gen4, hr: []const Row, k: usize, drafts: *[MAXS][MAXD]u32, 
         }
     }
 }
+
+/// The harness's prompt cut as the server's TF_FLASH_POOL_CHUNK_DECODE makes it (the bit-identity proof of smaller
+/// chunks): Q4_CHUNK_SUB=rows (a multiple of 256 under TMAX) cuts each chunkEnd window into pieces of that many rows
+/// (l1.subEnd; PATH-RAN chunk_sub when a piece is cut); Q4_CHUNK_SUB_MIX=1 applies it on every other call only (a
+/// window's rest finished uncut, as a server call with no decoder beside it does); Q4_CHUNK_MARK=row cuts the window
+/// that spans it there, as a prompt-cache mark does (PATH-RAN chunk_mark). None set: chunkEnd's cut exactly.
+const HCut = struct {
+    cap: usize = 0,
+    mix: bool = false,
+    mark: usize = 0,
+    win: usize = 0,
+    call: usize = 0,
+    cut: usize = 0,
+    fn fromEnv() HCut {
+        var c: HCut = .{};
+        if (std.c.getenv("Q4_CHUNK_SUB")) |v| c.cap = l1.chunks.capOf(std.mem.span(v), TMAX) orelse blk: {
+            std.debug.print("gen4: Q4_CHUNK_SUB={s} is not a multiple of {d} under {d}: no cut\n", .{ std.mem.span(v), l1.chunks.QUANTUM, TMAX });
+            break :blk 0;
+        };
+        c.mix = if (std.c.getenv("Q4_CHUNK_SUB_MIX")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+        if (std.c.getenv("Q4_CHUNK_MARK")) |v| c.mark = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
+        return c;
+    }
+    /// The next piece's end from `at` (the calls in order).
+    fn next(c: *HCut, at: usize, len: usize) usize {
+        if (at >= c.win) {
+            c.win = l1.chunkEnd(at, len);
+            if (c.mark > at and c.mark < c.win) {
+                c.win = c.mark;
+                dv.ran("chunk_mark");
+            }
+        }
+        const on = c.cap > 0 and (!c.mix or c.call % 2 == 1);
+        c.call += 1;
+        const end = l1.subEnd(at, c.win, if (on) c.cap else 0);
+        if (end < c.win) {
+            c.cut += 1;
+            dv.ran("chunk_sub");
+        }
+        return end;
+    }
+    /// The piece after the one ending at `at`, without taking it (the PLE prefetch's rows).
+    fn peek(c: *const HCut, at: usize, len: usize) usize {
+        var x = c.*;
+        return x.next(at, len);
+    }
+};
 
 // ---------------------------------------------------------------- Q4_MODE=gen4
 
@@ -7041,14 +7110,15 @@ pub fn runGen4() !void {
     const kpre: ?usize = if (std.c.getenv("Q4_KPROF_PREFILL")) |v| (std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0) % R else null;
     var nchunk: usize = 0;
     var head_ns: i64 = 0;
+    var cut = HCut.fromEnv();
     while (at < pids.len) {
-        const end = if (chunk == 0) l1.chunkEnd(at, pids.len) else @min(at + chunk, pids.len);
+        const end = if (chunk == 0) cut.next(at, pids.len) else @min(at + chunk, pids.len);
         // Q4_KPROF_CHUNK=n: profile the n-th chunk (default 1, the first full one) instead
         const kchunk: usize = if (std.c.getenv("Q4_KPROF_CHUNK")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 1 else 1;
         const prof = kpre != null and nchunk == kchunk;
         if (prof) try dv.kprofBegin(g.dev(kpre.?));
         const tc = l1.nowNs();
-        const nend = if (end < pids.len) (if (chunk == 0) l1.chunkEnd(end, pids.len) else @min(end + chunk, pids.len)) else end;
+        const nend = if (end < pids.len) (if (chunk == 0) cut.peek(end, pids.len) else @min(end + chunk, pids.len)) else end;
         if (g.vis) |s| try visChunk(g, g.active, s, at, end - at);
         try forwardRowsNext(g, ids32[at..end], end - at, at, if (end == pids.len) 1 else 0, pl, if (nend > end) ids32[end..nend] else null);
         // with the head (Q4_MTP): its prompt rows as the server runs them, timed apart (Q4_KPROF_PREFILL profiles them)
@@ -7086,6 +7156,7 @@ pub fn runGen4() !void {
         at = end;
     }
     if (g.head != null) std.debug.print("gen4: the head's prompt rows took {d:.0} ms of the prefill\n", .{@as(f64, @floatFromInt(head_ns)) / 1e6});
+    if (cut.cap > 0 or cut.mark > 0) std.debug.print("gen4: prefill cut: {d} calls, {d} pieces cut to {d} rows (Q4_CHUNK_SUB{s}), mark {d}\n", .{ nchunk, cut.cut, cut.cap, if (cut.mix) " every other call" else "", cut.mark });
     // past the prompt: the slot's rows at their index plus the image's offset, the prompt's pooled offsets done
     if (g.vis) |s| {
         try g.setRopeWord(g.active, ropeWord(@splat(s.delta())));

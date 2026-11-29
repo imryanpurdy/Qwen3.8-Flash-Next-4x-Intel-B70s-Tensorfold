@@ -406,9 +406,12 @@ pub const Pool = struct {
         return @atomicLoad(Spill, &p.spill[sl], .seq_cst);
     }
 
-    /// The decode thread, after in_done: the slot is a running stream's again.
+    /// The decode thread, after in_done: the slot is a running stream's again, mapped ahead from here as any running
+    /// slot (its pages stealable above its need again).
     pub fn resumed(p: *Pool, sl: usize) void {
-        if (@atomicLoad(Spill, &p.spill[sl], .seq_cst) == .in_done) @atomicStore(Spill, &p.spill[sl], .none, .seq_cst);
+        if (@atomicLoad(Spill, &p.spill[sl], .seq_cst) != .in_done) return;
+        @atomicStore(Spill, &p.spill[sl], .none, .seq_cst);
+        _ = @atomicRmw(usize, &p.target[sl], .Max, @min(@atomicLoad(usize, &p.hard[sl], .seq_cst) + AHEAD, p.ctx), .seq_cst);
     }
 
     /// The decode thread: a failed or lost slot acknowledged (its stream unpaused, or ended): back to none.
@@ -610,7 +613,12 @@ pub const Pool = struct {
         for (0..R) |r| try ze.check(p.devs[r].g.api.zeCommandListHostSynchronize(p.lists[r], std.math.maxInt(u64)));
         p.freeHost(sl);
         @atomicStore(usize, &p.hard[sl], p.resume_need[sl], .seq_cst);
-        @atomicStore(usize, &p.target[sl], @min(p.resume_need[sl] + AHEAD, p.ctx), .seq_cst);
+        // fn-watchdog4c: no pages mapped ahead until the decode thread has it back (resumed): while it is in_done steal
+        // passes it by (a slot mid spill or resume), so pages mapped ahead here are pages no other slot can have and the
+        // lanes do not count (its return is counted at what it held). fn-watchdog4b's tightoff: a 52-page return mapped
+        // to 78 here while a prompt pass ran alone (no round to take it back), leaving the pass 152 of its 156 pages: 152
+        // PoolFull retries until the returned stream's client left.
+        @atomicStore(usize, &p.target[sl], p.resume_need[sl], .seq_cst);
         @atomicStore(usize, &p.extent[sl], p.listExtent(sl), .seq_cst);
         p.resumes += 1;
         p.resume_ns += nowNs() - t0;

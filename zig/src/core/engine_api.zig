@@ -391,7 +391,56 @@ pub const Status = @import("engine_status.zig").Status;
 pub const SubmitError = error{ Closed, Busy, InvalidSpans, Stale, InvalidRequest, MemoryPressure }; // Stale: put-back has not reached the device
 
 /// What a request refused under critical memory pressure says (a 503).
+/// The words every request the lane host's progress watchdog ends with begin with (lane_host_progress.zig): the
+/// server answers them as a retryable capacity refusal (503, code engine_stalled), not as a failure.
+pub const progress_prefix = "no forward progress:";
+/// The words a request the progress watchdog finds can never fit the KV pool ends with begin with this; the server
+/// answers the rest (which starts with its context-limit wording) as a 400 context_length_exceeded.
+pub const never_fits_prefix = "kv pool never fits: ";
 pub const pressure_message = "the system is under critical memory pressure: the server takes no new requests until it eases; retry shortly";
+
+/// What a failed reply's words mean to the server (fn-final, the Nov 29 ruling: "Errors must not return as HTTP 200"): the
+/// progress watchdog's end (a retryable 503, engine_stalled), a request the KV pool can never hold (a 400
+/// context_length_exceeded), the engine short of room for it (capacity: a retryable 503 with Retry-After: the KV pool's
+/// PoolFull / PoolStalled, lane memory, a slot, memory pressure, caches that cannot fit), or anything else (internal: a
+/// 500). Before the stream's head is sent the server answers with that status; once streaming has started, with an
+/// OpenAI-style error event and finish_reason "error", never a short answer that looks like "stop".
+pub const Failure = enum { stalled, never_fits, capacity, internal };
+/// The capacity errors' names (the lane host's words for them are their error names: LaneHost.words).
+pub const capacity_errors = [_][]const u8{ "PoolFull", "PoolStalled", "LaneMemory", "NoFreeSlot", "OutOfMemory" };
+/// The lane host's own capacity words (lane_host_end's requeue, lane_host_ledger.too_big), matched by their start.
+pub const capacity_words = [_][]const u8{
+    "out of memory",
+    pressure_message,
+    "the engine has no memory for this request's caches",
+    "this request's caches exceed the whole KV budget",
+    restart_words,
+};
+/// The words a reply the server's stop halted ends with (the server's own drain: routes.restarting) begin with this.
+pub const restart_words = "server restarting";
+pub fn failureOf(message: []const u8) Failure {
+    if (std.mem.startsWith(u8, message, progress_prefix)) return .stalled;
+    if (std.mem.startsWith(u8, message, never_fits_prefix)) return .never_fits;
+    for (capacity_errors) |n| if (std.mem.eql(u8, message, n)) return .capacity;
+    for (capacity_words) |w| if (std.mem.startsWith(u8, message, w)) return .capacity;
+    return .internal;
+}
+
+test "a failed reply's words: the watchdog's end, never-fits, capacity, internal" {
+    try std.testing.expectEqual(Failure.stalled, failureOf(progress_prefix ++ " request 3 made no progress for 300 s"));
+    try std.testing.expectEqual(Failure.never_fits, failureOf(never_fits_prefix ++ "This server's maximum context length is ..."));
+    for (capacity_errors) |n| try std.testing.expectEqual(Failure.capacity, failureOf(n));
+    try std.testing.expectEqual(Failure.capacity, failureOf("out of memory"));
+    try std.testing.expectEqual(Failure.capacity, failureOf(pressure_message));
+    try std.testing.expectEqual(Failure.capacity, failureOf("this request's caches exceed the whole KV budget with nothing else running: lower max_tokens or --context")); // lane_host_ledger.too_big
+    try std.testing.expectEqual(Failure.capacity, failureOf("the engine has no memory for this request's caches with nothing else running: lower --context or --parallel"));
+    try std.testing.expectEqual(Failure.capacity, failureOf("server restarting: retry shortly"));
+    try std.testing.expectEqual(Failure.internal, failureOf("SpillLost"));
+    try std.testing.expectEqual(Failure.internal, failureOf("the KV pool lost this stream's caches while moving them to or from host memory"));
+    try std.testing.expectEqual(Failure.internal, failureOf(stale_message));
+    try std.testing.expectEqual(Failure.internal, failureOf(""));
+    try std.testing.expectEqual(Failure.internal, failureOf("PoolFullish")); // a name, not a prefix
+}
 
 /// What a reply refused or ended for `Stale` says, a submit's error and a queued job's failure alike.
 pub const stale_message = "a Living Weights delete could not be put back on the device: send the delete again to retry it, or restart the server";
@@ -559,6 +608,8 @@ pub const LoneHooks = struct {
 
 /// The lane core served to the HTTP threads (lane_host.zig).
 pub const LaneHost = @import("lane_host.zig").LaneHost;
+/// The lane host's progress watchdog: its kinds, a family's rescue hook, TF_FLASH_PROGRESS_S's parse.
+pub const progress = @import("lane_host_progress.zig");
 /// TENSORFOLD_PREFILL_* values the lane host would misread, refused at serve start (lane_host_env.zig).
 pub const prefill_env = @import("lane_host_env.zig");
 /// An opt-in family round planner for the lane host, in place of its `prefill_step` chunks (lane_rounds.zig).

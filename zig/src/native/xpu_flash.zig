@@ -200,6 +200,13 @@ fn poolFits(ctx: *anyopaque, prompt: u32, _: u32) bool {
     return b.admits(prompt);
 }
 
+/// Admit.never (the progress watchdog's immediate refusal): the largest prompt the KV pool could hold alone, when
+/// `prompt` never fits it.
+fn poolNever(ctx: *anyopaque, prompt: u32, _: u32) ?u32 {
+    const b: *FlashLanes = @ptrCast(@alignCast(ctx));
+    return b.neverFits(prompt);
+}
+
 const MtpK = struct { k: u32, sampled: u32, shared: u32, pin: bool };
 
 /// TF_FLASH_MTP_K / _SAMPLED / _SHARED / _PIN (see open). Fails closed: a value that is not a whole number in
@@ -241,6 +248,41 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     // rejection rule decides, so seeded sampled replies would differ from today's draws. A shared round (2+ streams)
     // drafts at most TF_FLASH_MTP_K_SHARED a stream (default 3: today's multi-stream policy, unmeasured deeper).
     const mk = mtpK(a, problem) catch return null;
+    // TF_FLASH_PROGRESS_S (fn-watchdog; default 30, 0: off): the lane host's progress watchdog. A request with no prompt
+    // chunk and no token for that long, while nothing it waits on moves, is rescued (its prompt first; a stream on the
+    // host tier comes back first, colder ones spilled for it: Lanes.rescueFn), and ends at twice it with a retryable
+    // 503 (code engine_stalled). Read before load: a value that is not seconds in [1, 3600] (or 0) refuses the start.
+    const progress_ns = blk: {
+        const v: []const u8 = if (std.c.getenv("TF_FLASH_PROGRESS_S")) |x| std.mem.span(x) else "30";
+        break :blk api.progress.parseSeconds(v) orelse {
+            problem.* = try std.fmt.allocPrint(a, "TF_FLASH_PROGRESS_S is seconds from 1 to 3600 (0: off), not {s}", .{v});
+            return null;
+        };
+    };
+    // TF_FLASH_PROGRESS_CAP (default 10): the absolute cap in multiples of TF_FLASH_PROGRESS_S: a request with no
+    // progress of its own that long ends, whatever it waits on (2..120; anything else refuses the start). 10 x 30 s =
+    // 300 s: the longest legitimate wait without progress of its own is a paused reply or a pool-room request behind a
+    // max-context prefill (250K: 62 s solo, ~125 s at decode share 0.5 beside streams); 300 s is over twice that.
+    const progress_cap = blk: {
+        const v = std.c.getenv("TF_FLASH_PROGRESS_CAP") orelse break :blk api.progress.Watch.default_cap_mult;
+        break :blk api.progress.parseCap(std.mem.span(v)) orelse {
+            problem.* = try std.fmt.allocPrint(a, "TF_FLASH_PROGRESS_CAP is a whole multiple of TF_FLASH_PROGRESS_S from 2 to 120, not {s}", .{std.mem.span(v)});
+            return null;
+        };
+    };
+    // TF_FLASH_PROGRESS_TEST_STALL (off by default; the watchdog's positive control): rescue | fail | alt holds every
+    // long prompt before its first chunk (lane_host_progress.testHeld). Anything else refuses the start.
+    const progress_test = blk: {
+        const v = std.c.getenv("TF_FLASH_PROGRESS_TEST_STALL") orelse break :blk api.progress.TestStall.off;
+        break :blk api.progress.parseTestStall(std.mem.span(v)) orelse {
+            problem.* = try std.fmt.allocPrint(a, "TF_FLASH_PROGRESS_TEST_STALL is rescue, fail or alt (0 or unset: off), not {s}", .{std.mem.span(v)});
+            return null;
+        };
+    };
+    if (progress_test != .off and progress_ns == 0) {
+        problem.* = try std.fmt.allocPrint(a, "TF_FLASH_PROGRESS_TEST_STALL={s} needs the progress watchdog on (TF_FLASH_PROGRESS_S is 0)", .{@tagName(progress_test)});
+        return null;
+    }
     fq.setMtpDrafts(mk.k) catch unreachable;
     if (mk.k != fq.MTP_DRAFTS_DEFAULT or mk.sampled != fq.MTP_DRAFTS_DEFAULT or mk.shared != fq.MTP_DRAFTS_DEFAULT or mk.pin)
         std.log.info("flash-next-xpu: MTP drafts a round at most {d} (verify windows to {d} rows), sampled streams {d}, shared rounds {d}{s}", .{ mk.k, mk.k + 1, mk.sampled, mk.shared, if (mk.pin) ", lone greedy rounds pinned at k" else "" });
@@ -404,6 +446,49 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         }
     }
     h.back.steps = if (std.c.getenv("TF_FLASH_STEPS")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+    // the pool's fair policy (prompts in steps only: a whole pass cannot wait between chunks); off by default until it
+    // meets its targets: TF_FLASH_POOL_FAIR=1 turns it on; unset or =0 is the policy before it (a starting prompt
+    // spills the coldest decoding streams for its whole prompt)
+    h.back.fair = h.back.steps and if (std.c.getenv("TF_FLASH_POOL_FAIR")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+    // head-of-line waiters (fair): TF_FLASH_POOL_HOL=0 off; TF_FLASH_POOL_HOL_SHORT_S: a short request queues behind a
+    // waiter only once it has waited that long (default 0: at once)
+    h.back.hol = if (std.c.getenv("TF_FLASH_POOL_HOL")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+    if (std.c.getenv("TF_FLASH_POOL_HOL_SHORT_S")) |v| h.back.hol_short_s = std.fmt.parseFloat(f64, std.mem.span(v)) catch 0;
+    // serial (fair, default): one long prefill at a time, no whole-prompt reserve, a short floor; TF_FLASH_POOL_SERIAL=0:
+    // the whole-prompt reserve and the head of line above
+    h.back.serial = h.back.fair and if (std.c.getenv("TF_FLASH_POOL_SERIAL")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+    if (std.c.getenv("TF_FLASH_POOL_SHORT_FLOOR")) |v| h.back.short_floor = std.fmt.parseInt(usize, std.mem.span(v), 10) catch h.back.short_floor;
+    if (std.c.getenv("TF_FLASH_POOL_HEAD_WAIT_S")) |v| h.back.head_wait_s = std.fmt.parseFloat(f64, std.mem.span(v)) catch h.back.head_wait_s;
+    if (std.c.getenv("TF_FLASH_POOL_MIN_DECODERS")) |v| h.back.min_decoders = std.fmt.parseInt(usize, std.mem.span(v), 10) catch h.back.min_decoders;
+    // TF_FLASH_POOL_START_NEED=1 (off by default, bit-neutral): a starting prompt's pool pressure at its slot's position
+    // 0 and, serial, its first chunk only (Lanes.start_need)
+    h.back.start_need = if (std.c.getenv("TF_FLASH_POOL_START_NEED")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+    if (h.back.start_need) std.log.info("flash-next-xpu: TF_FLASH_POOL_START_NEED=1: a starting prompt is priced at its slot's position 0{s}", .{if (h.back.serial) " and its first chunk (serial)" else ""});
+    // TF_FLASH_POOL_BACKSTOP=0 (fn-final; TEST ONLY, the windows refuse it in prod's ENVS): the pool's two clock-bounded
+    // waits (roomFor's landing wait, TF_FLASH_STEPS=0's whole-pass start wait) are backstops; off, the pool's progress
+    // rests on page-budget admission alone (Lanes.backstop). Stepped prompts only: a whole pass has no claim
+    if (std.c.getenv("TF_FLASH_POOL_BACKSTOP")) |v| if (std.mem.eql(u8, std.mem.span(v), "0")) {
+        if (h.back.steps) {
+            h.back.backstop = false;
+            fq.pathRan("pool_backstop_off");
+            std.log.warn("flash-next-xpu: TF_FLASH_POOL_BACKSTOP=0: TEST ONLY, the KV pool's landing wait and whole-pass start wait are off (page-budget admission alone)", .{});
+        } else std.log.warn("flash-next-xpu: TF_FLASH_POOL_BACKSTOP=0 ignored with TF_FLASH_STEPS=0 (a whole pass has no claim on its pages): the backstops stay on", .{});
+    };
+    // TF_FLASH_GRAPH_COUNT=1 (off by default, a counter only): batched graphs recorded, named at each long prefill's end
+    if (std.c.getenv("TF_FLASH_GRAPH_COUNT")) |v| if (std.mem.eql(u8, std.mem.span(v), "1")) {
+        h.back.graph_count = true;
+        fq.Runner.srvCount(true);
+        fq.pathRan("graph_count");
+    };
+    // TF_FLASH_POOL_CHUNK_DECODE=rows (off by default; a multiple of 256 under 1,024): a long prompt's chunk while a
+    // decoder runs is cut to that many rows (Lanes.chunk_decode; the same kernels a row, the window's bits)
+    if (std.c.getenv("TF_FLASH_POOL_CHUNK_DECODE")) |v| {
+        if (fq.chunkCapOf(std.mem.span(v))) |n| {
+            h.back.chunk_decode = n;
+            std.log.info("flash-next-xpu: TF_FLASH_POOL_CHUNK_DECODE={d}: a long prompt's chunk is cut to {d} rows while a decoder runs beside it (whole 1,024-row chunks when none does){s}", .{ n, n, if (h.back.steps) "" else "; no effect: prompts are not stepped (TF_FLASH_STEPS=0)" });
+        } else std.log.warn("flash-next-xpu: TF_FLASH_POOL_CHUNK_DECODE={s} is not a multiple of 256 under 1,024: off", .{std.mem.span(v)});
+    }
+    if (h.back.serial) std.log.info("flash-next-xpu: KV pool policy: fair, serial (one long prefill at a time, oldest first, grown chunk by chunk beside what the others hold and {d} short streams' reserves; shorts start at once against the hard needs; the head waits {d:.0} s a level: decoders' margin, then the floor, then new shorts queue while {d} decoders run; a spill takes a long fill between chunks first; running streams keep their position plus {d} tokens; TF_FLASH_POOL_SERIAL=0 / TF_FLASH_POOL_SHORT_FLOOR / TF_FLASH_POOL_HEAD_WAIT_S / TF_FLASH_POOL_MIN_DECODERS / TF_FLASH_POOL_FAIR unset or =0: off)", .{ h.back.short_floor, h.back.head_wait_s, h.back.min_decoders, fq.pool_fair.grow() }) else if (h.back.fair) std.log.info("flash-next-xpu: KV pool policy: fair (a long prompt waits for pages, chunk by chunk; running streams keep their position plus {d} tokens; a spill takes a long prompt mid-pass first; TF_FLASH_POOL_FAIR unset or =0: off); head of line {s} (a waiting long prompt's reserve is promised against every request after it; shorts queue behind it after {d:.0} s; TF_FLASH_POOL_HOL=0 / TF_FLASH_POOL_HOL_SHORT_S)", .{ fq.pool_fair.grow(), if (h.back.hol) "on" else "off", h.back.hol_short_s }) else std.log.info("flash-next-xpu: KV pool policy: a starting prompt spills the coldest streams for its whole prompt (TF_FLASH_POOL_FAIR unset or not 1, or TF_FLASH_STEPS=0)", .{});
     {
         // pinned host for spills: what the box has available less the host prompt-cache tier and a 20 GiB floor
         // (health.sh fails under 12 GiB; the CPU reference and the page cache need room). Fails closed: an
@@ -489,7 +574,52 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     h.back.adaptLine(h.core.rule.k); // TF_FLASH_DEPTH_ADAPT's line, from the rule the engine runs (fn-adapt3)
     // stepped prompts: decoders get half the wall time while a long prompt fills (the lane host default, all of it to
     // the prompt, left 14 streams at 0.6 tok/s beside a 200K prefill); --decode-share overrides
-    h.host = api.LaneHost.init(gpa, io, &h.core, .{ .name = "flash-next-xpu", .draft_sources = .{ .drafter = null, .mtp = runner.hasHead() }, .lanes = slots, .context_window = context, .prefill_step = 0, .structures = true, .admit = .{ .ctx = &h.back, .fits = poolFits }, .decode_share = if (h.back.steps) 0.5 else null });
+    h.host = api.LaneHost.init(gpa, io, &h.core, .{ .name = "flash-next-xpu", .draft_sources = .{ .drafter = null, .mtp = runner.hasHead() }, .lanes = slots, .context_window = context, .prefill_step = 0, .structures = true, .admit = .{ .ctx = &h.back, .fits = poolFits, .never = &poolNever }, .decode_share = if (h.back.steps) o.decode_share orelse 0.5 else o.decode_share });
+    h.host.progress.after_ns = progress_ns;
+    // fn-final (review, Nov 29): the KV pool's census on /metrics (kv_pool_*_tokens) and /v1/load, from the engine
+    // thread as it changes (FlashLanes.publishPool), its first one now, before the engine thread owns the pool
+    if (runner.kvPool() != null) {
+        h.host.capacity = .{ .mode = .paged };
+        h.back.host = &h.host;
+        h.back.publishPool();
+    }
+    h.host.progress.cap_mult = progress_cap;
+    h.host.progress.test_stall = progress_test;
+    // the KV pool's PoolFull fix (fn-watchdog4, Nov 28: a streaming request dying because the pool filled is an
+    // engine correctness bug): on whether or not the progress watchdog is (TF_FLASH_PROGRESS_S=0 turns off only the
+    // watchdog's rescues and ends). The pool's tick every host loop (FlashLanes.tickFn: held streams run again, the next
+    // return asked back, while no stream runs), and a short prompt the pool refused ends that visit's short prompts
+    // (FlashLanes counts Stream.steps_ran)
+    h.host.progress.upkeep = .{ .ctx = &h.back, .tick = FlashLanes.tickFn };
+    h.host.progress.steps = true;
+    std.log.info("flash-next-xpu: KV pool full under a stream: a prompt pass begins only when its pages fit, a chunk whose pages did not come runs again after room is made, a whole pass goes back to the queue, a reply's growth spills or holds colder streams, a reply at the pool's end ends as length; never PoolFull mid-stream, the progress watchdog on or off", .{});
+    // fn-final (the D1 ruling): the pool's own progress guarantee for streams that wait on it is page-budget admission
+    // (FlashLanes.firstWaiter / poolUsedFor / claimStart), the watchdog on or off; the two clock waits are backstops
+    std.log.info("flash-next-xpu: KV pool admission by page budget: the first stream on the host tier (or a refused prompt start, whichever waited first) has its pages reserved from the moment it waits; a new prompt pass, short or long, begins only when its pages fit beside that reservation and is held otherwise; the streams on the cards are never spilled for it; no timer; a stream brought back is mapped ahead only once it runs; backstops (the 2 s landing wait, the 4 s whole-pass start wait) {s}; the progress watchdog on or off", .{if (h.back.backstop) "on" else "OFF (TF_FLASH_POOL_BACKSTOP=0, test only)"});
+    if (progress_ns > 0) {
+        h.host.progress.rescue = .{ .ctx = &h.back, .call = FlashLanes.rescueFn, .short = FlashLanes.shortFn };
+        const ts = @as(f64, @floatFromInt(progress_ns)) / 1e9;
+        std.log.info("flash-next-xpu: progress watchdog on: a request with no prompt chunk and no token for {d:.0} s is rescued (again every {d:.0} s while it gets closer), whatever it waits on; only when the engine makes no progress on any request for {d:.0} s (a livelock) does the youngest stalled request end with a retryable 503 (engine_stalled); absolute cap {d:.0} s of no progress of its own, waits on others included (TF_FLASH_PROGRESS_CAP={d}); a request the KV pool can never hold ends at once (400 context_length_exceeded); TF_FLASH_PROGRESS_S=0: off", .{ ts, ts, 2 * ts, ts * @as(f64, @floatFromInt(progress_cap)), progress_cap });
+        if (progress_test != .off) std.log.warn("flash-next-xpu: TF_FLASH_PROGRESS_TEST_STALL={s}: TEST ONLY, every long prompt is held before its first chunk ({s})", .{ @tagName(progress_test), switch (progress_test) {
+            .rescue => "each released at its rescue",
+            .fail => "none released: each is rescued while others progress and ends at the cap; alone, at twice the threshold (a global stall)",
+            else => "the 1st, 3rd, ... released at their rescue; the 2nd, 4th, ... held for good (the cap beside others, twice the threshold alone)",
+        } });
+    } else std.log.info("flash-next-xpu: progress watchdog off (TF_FLASH_PROGRESS_S=0); a request the KV pool can never hold still ends at once (400 context_length_exceeded)", .{});
+    // the fair pool's fill order (lane_host_fill `pool`): the oldest long prompt that can run takes the chunk, the
+    // waiting ones before it polled each visit (the head-of-line waiters' FCFS), bursts while every decoder is fresh.
+    // TENSORFOLD_PREFILL_POLICY set: that order instead.
+    if (h.back.fair and std.c.getenv("TENSORFOLD_PREFILL_POLICY") == null) h.host.share.policy = .pool;
+    // fcfs steps the oldest long prompt every visit whether or not it can run: a head-of-line waiter there would hold
+    // the fills whose pages it waits for, for good
+    if (h.back.fair and (h.back.hol or h.back.serial) and h.host.share.policy == .fcfs) {
+        std.log.warn("flash-next-xpu: TENSORFOLD_PREFILL_POLICY=fcfs under the fair pool's head of line would stall: the `pool` order instead (oldest long prompt that can run)", .{});
+        h.host.share.policy = .pool;
+    }
+    {
+        const sh = h.host.share;
+        std.log.info("flash-next-xpu: prompt steps: order {s}, prompt share {d:.2} (--decode-share); bursts {s}: more chunks a visit while every decoder's last token is under {d} ms through the next chunk, up to {d} ms a visit, then the decoders' {d:.2} share of it (TENSORFOLD_PREFILL_BURST_AGE_MS / TENSORFOLD_PREFILL_BURST_MS=0: off / TENSORFOLD_PREFILL_BURST_DECODE)", .{ @tagName(sh.policy), sh.p, if (sh.policy == .pool and sh.burst_ns > 0) "on" else "off", @divTrunc(sh.burst_age_ns, std.time.ns_per_ms), @divTrunc(sh.burst_ns, std.time.ns_per_ms), sh.burst_decode });
+    }
     if (vis_cfg) |c| {
         const vo = o.vision.?;
         // v1 tower attention is scalar (O(patches^2)): 1,024 image tokens a request unless --vision-image-tokens says

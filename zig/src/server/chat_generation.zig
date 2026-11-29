@@ -71,6 +71,11 @@ pub const Generation = struct {
     chunk_index: usize = 0,
     lp: ?@import("logprob_parts.zig").Live = null, // the request asked for logprobs: its rows, copied with each round
     loop_stop: bool = false, // --loop-guard-stop: the engine ends the reply where the loop guard fires
+    /// The stream's head (sink.begin: the SSE 200) is sent: at the first token, or when a keepalive is due (fn-final,
+    /// the Nov 29 ruling: no error as HTTP 200). Until then a reply the engine cannot finish is answered with its own status
+    /// (503 with Retry-After for capacity, 500 for internal), not a 200 head and an error event.
+    head_open: bool = false,
+    prompt_len: usize = 0, // the head's prompt count (sink.begin)
 
     fn eos(g: *const Generation, t: u32) bool {
         return !g.ignore_eos and std.mem.indexOfScalar(u32, g.srv.eos, t) != null;
@@ -186,6 +191,18 @@ pub const Generation = struct {
         g.wrote_ns = nowNs(g.srv.io);
     }
 
+    /// Opens the stream's head once (sink.begin; no sink or no begin: nothing to open).
+    pub fn open(g: *Generation) Failure!void {
+        if (g.head_open) return;
+        g.head_open = true;
+        const s = g.sink orelse return;
+        const begin = s.begin orelse return;
+        begin(s.ctx, g.prompt_len) catch {
+            g.cancel();
+            return error.Cancelled;
+        };
+    }
+
     /// End the request and wait for the engine; unfinished requests count as disconnects.
     pub fn cancel(g: *Generation) void {
         if (!g.engine_done) g.srv.engine.cancel(g.id);
@@ -250,12 +267,15 @@ pub const Generation = struct {
                 const now = nowNs(g.srv.io);
                 const since = g.wrote_ns orelse now;
                 if (g.wrote_ns == null) g.wrote_ns = now;
+                // the first due keepalive opens the head (streaming starts there): an end before it gets its status
+                if (!g.head_open and @hasField(Gone, "every_ns")) if (gone.every_ns > 0 and now - since >= gone.every_ns) try g.open();
                 if (gone.beat(now - since) catch {
                     g.cancel();
                     return error.Cancelled;
                 }) g.wrote_ns = now;
             }
             const tokens = chunk orelse continue;
+            try g.open(); // the first tokens: the stream's head, then them
             if (g.reason == null) try g.commit(tokens);
         }
     }
@@ -264,13 +284,28 @@ pub const Generation = struct {
         const a = g.a;
         const m = g.box;
         if (!g.engine_done) g.drain();
+        const wait = @import("wait_reason.zig");
         const ended: []const u8 = g.reason orelse switch (m.reason) {
             .stop => "stop",
             .length => "length",
-            .silence => return cx.other("the text engine returned a speech-only finish reason"),
-            .cancelled => "cancelled",
-            .failed => return cx.other(if (m.message.len > 0) try a.dupe(u8, m.message) else "the reply failed"),
+            .silence => return cx.fail(.server, "the text engine returned a speech-only finish reason", .{}),
+            // a cancel the server asked for (the cancel route; a client that left never gets here): "cancelled". One it
+            // did not ask for is the engine stopping under the reply (a halt, a shutdown): a retryable 503, not a 200
+            .cancelled => if (g.cancel_sent) "cancelled" else return cx.wait(wait.engine_unavailable, "the engine stopped before the reply finished; retry after it restarts", .{}),
+            // fn-final (the Nov 29 ruling: no error as HTTP 200; api.failureOf): the progress watchdog's ends, a retryable 503
+            // that says why; a request that can never fit the KV pool, a 400 context_length_exceeded (the text after the
+            // prefix); the engine short of room (PoolFull, lane memory, ...), a retryable 503; anything else, a 500
+            .failed => return switch (api.failureOf(m.message)) {
+                .stalled => cx.wait(wait.engine_stalled, "{s}", .{m.message}),
+                .never_fits => cx.fail(.context_length, "{s}", .{m.message[api.never_fits_prefix.len..]}),
+                .capacity => if (std.mem.startsWith(u8, m.message, api.restart_words))
+                    cx.wait(wait.restarting.code, "{s}", .{m.message})
+                else
+                    cx.wait(wait.engine_busy, "the engine had no room to finish this reply ({s}); retry shortly", .{m.message}),
+                .internal => cx.fail(.server, "{s}", .{if (m.message.len > 0) m.message else "the reply failed"}),
+            },
         };
+        try g.open(); // a reply that ends well streams from here even if no token came (its head first)
         const stopped: ?u32 = if (g.loop_stop) m.stats.loop_period else null;
         const reason = if (stopped != null) @import("loop_stop.zig").finish_reason else ended;
         const finished_ns = nowNs(g.srv.io);

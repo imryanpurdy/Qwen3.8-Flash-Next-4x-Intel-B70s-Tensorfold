@@ -45,18 +45,13 @@ test "context gate: late refusals at both windows terminate once and the same se
         try ask(&r, a, &conn, &got, try body(a, streaming, true));
         try t.expect(r.web.searches > 0);
         try t.expectEqual(@as(usize, 1), r.eng.prompts.items.len);
-        if (streaming) {
-            try t.expect(got.opened);
-            try t.expectEqual(@as(usize, 1), got.opens);
-            try t.expectEqual(@as(usize, 1), got.errors);
-            try t.expectEqual(@as(usize, 1), got.terminals);
-            try t.expectEqual(@as(usize, 0), got.replies);
-            try t.expectEqual(@as(usize, 0), got.after_terminal);
-        } else {
-            try t.expectEqual(@as(?u16, 400), got.status);
-            try t.expectEqual(@as(usize, 1), got.replies);
-            try t.expectEqual(@as(usize, 0), got.opens);
-        }
+        // fn-final (the Nov 29 ruling): streamed or whole, a refusal before the head is its 400 (no 200 head with an
+        // error event in it)
+        try t.expectEqual(@as(?u16, 400), got.status);
+        try t.expectEqual(@as(usize, 1), got.replies);
+        try t.expectEqual(@as(usize, 0), got.opens);
+        try t.expectEqual(@as(usize, 0), got.errors);
+        try t.expectEqual(@as(usize, 0), got.terminals);
         try clean(&r);
         try next(&r, a);
     };
@@ -76,12 +71,11 @@ test "context gate: pre-prepare and compact-prepare refusals retain stream and w
         var got: fixture.Got = .{ .a = a };
         try ask(&r, a, &conn, &got, try body(a, streaming, false));
         try t.expectEqual(@as(usize, 0), r.eng.prompts.items.len);
-        if (streaming) {
-            try t.expectEqual(@as(usize, 1), got.opens);
-            try t.expectEqual(@as(usize, 1), got.errors);
-            try t.expectEqual(@as(usize, 1), got.terminals);
-            try t.expectEqual(@as(usize, 0), got.replies);
-        } else try t.expectEqual(@as(?u16, 400), got.status);
+        // fn-final (the Nov 29 ruling): streamed or whole, the refusal is its 400 before any head
+        try t.expectEqual(@as(?u16, 400), got.status);
+        try t.expectEqual(@as(usize, 1), got.replies);
+        try t.expectEqual(@as(usize, 0), got.opens);
+        try t.expectEqual(@as(usize, 0), got.terminals);
         try clean(&r);
         r.srv.info.context_window = 4096;
         try next(&r, a);
@@ -153,6 +147,9 @@ test "context gate: output Closed cancels one admitted research request and drai
         var engine: GateEngine = .{ .original = &r.eng, .at = 1 };
         defer engine.join();
         r.srv.engine = engine.engine();
+        // fn-final: the stream's head waits for the first token or a due keepalive (an end before it gets its own
+        // status); the held turn sends no token, so a keepalive due at once is what opens it here
+        r.srv.config.sse_keepalive_s = 0.001;
         var got: fixture.Got = .{ .a = a, .close_open = !event_closed, .close_event = event_closed };
         try ask(&r, a, &conn, &got, try body(a, true, true));
         engine.join();
@@ -196,7 +193,7 @@ test "context gate: cancellation during compaction drains one submitted note and
     try next(&r, a);
 }
 
-test "context gate: an already-open engine failure emits one error and terminal without success" {
+test "context gate: an engine failure before the stream's head is its status (500), never a 200 head, an error event and a terminal (fn-final)" {
     var r: fixture.Rig = .{};
     try r.start(false);
     defer r.stop();
@@ -209,11 +206,13 @@ test "context gate: an already-open engine failure emits one error and terminal 
     r.srv.engine = engine.engine();
     var got: fixture.Got = .{ .a = a };
     try ask(&r, a, &conn, &got, try body(a, true, false));
-    try t.expectEqual(@as(usize, 1), got.opens);
-    try t.expectEqual(@as(usize, 1), got.errors);
-    try t.expectEqual(@as(usize, 1), got.terminals);
-    try t.expectEqual(@as(usize, 0), got.after_terminal);
-    try t.expectEqual(@as(usize, 0), got.replies);
+    // the Nov 29 ruling: "Errors must not return as HTTP 200": the failure came before any token, so nothing was streamed
+    try t.expectEqual(@as(usize, 0), got.opens);
+    try t.expectEqual(@as(usize, 0), got.errors);
+    try t.expectEqual(@as(usize, 0), got.terminals);
+    try t.expectEqual(@as(usize, 1), got.replies);
+    try t.expectEqual(@as(?u16, 500), got.status);
+    try t.expect(got.body != null and got.body.?.get("error") != null);
     try clean(&r);
     engine.at = null;
     try next(&r, a);

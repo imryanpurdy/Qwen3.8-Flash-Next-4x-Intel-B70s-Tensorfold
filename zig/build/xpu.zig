@@ -43,6 +43,9 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         // the same at 128 registers a thread (fn-qsasel): qsa_select3's 1,024-thread work-group (Q4_QSA_SEL=2) needs it
         // (256 registers: at most 512 threads a work-group); only qsa_select3 is taken from this image
         .{ "rows_qsa_q4", "zig/kernels/xpu/qwen4exp/qsa.cl", " -I zig/kernels/xpu/qwen4exp -DQ27_D=2560 -DQ27_D512=5 -DQ27_AQ=24 -DQ27_AKV=2 -DQ27_GQA=12 -DQ27_QPG=6 -DQ27_QPARTS=2 -DQSA_SEL1024" },
+        // the same at 128 registers with the split selection (fn-headsel, -DQSA_SPLIT: qsa_sp_part / qsa_sp_merge, 1,024
+        // threads; Q4_QSA_SPLIT=1); only those two are taken from this image, and no other image sees QSA_SPLIT
+        .{ "rows_qsasp_q4", "zig/kernels/xpu/qwen4exp/qsa.cl", " -I zig/kernels/xpu/qwen4exp -DQ27_D=2560 -DQ27_D512=5 -DQ27_AQ=24 -DQ27_AKV=2 -DQ27_GQA=12 -DQ27_QPG=6 -DQ27_QPARTS=2 -DQSA_SPLIT" },
         .{ "decode_q4", "zig/kernels/xpu/qwen27/decode.cl", " -DQ27_QSA -DQ27_SPLIT=256 -DQ27_D=2560 -DQ27_D512=5 -DQ27_AQ=24 -DQ27_AKV=2 -DQ27_GQA=12 -DQ27_QPG=6 -DQ27_QPARTS=2" },
         // qwen4_exp at TP4: a card's slice is 6 query heads over 1 K/V head and 4 GDN key / 12 value heads
         .{ "glue_q4tp4", "zig/kernels/xpu/qwen27/glue.cl", " -DQ4_ROPE_MT -DQ27_GATE_SIGMOID -DQ27_TP=4 -DQ27_D=2560 -DQ27_D512=5 -DQ27_AQ=6 -DQ27_AKV=1 -DQ27_GQA=6 -DQ27_QPG=6 -DQ27_QPARTS=1" },
@@ -138,6 +141,7 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         \\pub const ple align(8) = @embedFile("ple_q4.bin").*;
         \\pub const qsa align(8) = @embedFile("qsa_q4.bin").*;
         \\pub const qsa128 align(8) = @embedFile("rows_qsa_q4.bin").*; // qsa.cl at 128 registers: qsa_select3 (Q4_QSA_SEL=2)
+        \\pub const qsasp align(8) = @embedFile("rows_qsasp_q4.bin").*; // the same with -DQSA_SPLIT: qsa_sp_part / qsa_sp_merge (Q4_QSA_SPLIT=1)
         \\pub const vision align(8) = @embedFile("vision_q4.bin").*;
         \\pub const glue_tp4 align(8) = @embedFile("glue_q4tp4.bin").*;
         \\pub const decode_tp4 align(8) = @embedFile("decode_q4tp4.bin").*;

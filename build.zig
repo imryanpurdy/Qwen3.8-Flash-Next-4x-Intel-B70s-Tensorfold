@@ -60,6 +60,22 @@ fn poolChecks(b: *std.Build, target: std.Build.ResolvedTarget, test_step: *std.B
     const ze = b.createModule(.{ .root_source_file = b.path("zig/src/xpu/ze.zig"), .target = target, .optimize = .Debug, .link_libc = true });
     const flash = b.createModule(.{ .root_source_file = b.path("zig/src/xpu/qwen4exp_pool_test.zig"), .target = target, .optimize = .Debug, .link_libc = true, .imports = &.{.{ .name = "ze", .module = ze }} });
     step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = flash })).step);
+    // the flash lanes' pool decisions, the progress watchdog on or off (fn-watchdog3 / 4: a return's margin, the rescued
+    // order, a prompt chunk's PoolFull retried)
+    const plan = b.createModule(.{ .root_source_file = b.path("zig/src/xpu/qwen4exp_pool_plan.zig"), .target = target, .optimize = .Debug });
+    step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = plan })).step);
+    // fn-watchdog4: the pool's PoolFull paths in FlashLanes are not gated on the progress watchdog's switch (from the
+    // sources: FlashLanes needs the cards)
+    const decouple = b.createModule(.{ .root_source_file = b.path("zig/src/native/xpu_flash_decouple_test.zig"), .target = target, .optimize = .Debug });
+    step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = decouple })).step);
+    // fn-watchdog4c: the pool's progress guarantee for waiting streams (the lanes' pool loop over a page-count model,
+    // fn-watchdog4b's loop its negative control) and its sites in FlashLanes, from the sources
+    // fn-final: page-budget admission, fair2's serial policy (its decisions from qwen4exp_pool_fair.zig, which prices
+    // pages through the pool: ze), the backstops on and off
+    const sim = b.createModule(.{ .root_source_file = b.path("zig/src/xpu/qwen4exp_pool_sim_test.zig"), .target = target, .optimize = .Debug, .link_libc = true, .imports = &.{.{ .name = "ze", .module = ze }} });
+    step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = sim })).step);
+    const guard = b.createModule(.{ .root_source_file = b.path("zig/src/native/xpu_flash_guard_test.zig"), .target = target, .optimize = .Debug });
+    step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = guard })).step);
     // the prompt cache's host-tier ledger (its drops must name what the caller frees)
     const tier = b.createModule(.{ .root_source_file = b.path("zig/src/xpu/snap_host.zig"), .target = target, .optimize = .Debug });
     step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = tier })).step);

@@ -6,7 +6,12 @@ const std = @import("std");
 const ze = @import("ze");
 const dv = @import("qwen4exp_dev.zig");
 const kvp = @import("qwen4exp_pool.zig");
+const fair = @import("qwen4exp_pool_fair.zig");
 const expect = std.testing.expect;
+
+test {
+    _ = @import("qwen4exp_pool_fair.zig"); // the fair policy's rules (TF_FLASH_POOL_FAIR)
+}
 
 const R = 4;
 const CTX: usize = 16384; // a slot's ranges: 4 + 4 + 2 + 1 pages over one paged layer
@@ -41,8 +46,15 @@ fn fakeFree(_: ze.H, h: ?*anyopaque) callconv(.c) u32 {
 fn fakeMap(_: ze.H, _: ?*const anyopaque, _: usize, _: ze.H, _: usize, _: u32) callconv(.c) u32 {
     return 0;
 }
+// unmaps inside [watch_lo, watch_hi) (a slot's range on one card), counted: a page taken from that slot
+var watch_lo: usize = 0;
+var watch_hi: usize = 0;
+var watched_unmaps = std.atomic.Value(usize).init(0);
+
 fn fakeUnmap(_: ze.H, at: ?*const anyopaque, n: usize) callconv(.c) u32 {
     @memset(@as([*]u8, @ptrCast(@constCast(at.?)))[0..n], 0xAA); // a page gone: its rows are not there any more
+    const a = @intFromPtr(at.?);
+    if (a >= watch_lo and a < watch_hi) _ = watched_unmaps.fetchAdd(1, .monotonic);
     return 0;
 }
 fn fakePhysical(_: ze.H, _: ze.H, _: *const ze.PhysicalMemDesc, out: *ze.H) callconv(.c) u32 {
@@ -272,4 +284,276 @@ test "a spill past the host budget is refused before any page leaves: the stream
     p.stopMapper();
     try expect(f.check(0));
     try expect(f.conserved());
+}
+
+// fn-watchdog3 (Nov 28): the pool full under a request that is already streaming. need() fails (PoolFull after the
+// pool's 2 s wait) only before anything is written for the rows it asked: the flash lanes (the watchdog on or off) price a
+// pass at its start, retry a chunk or a restore after making room, spill or hold colder streams for a reply's growth,
+// and never let a round reach a need whose pages cannot come. These pin the pool's side of that: the failed need left
+// the stream's rows whole, and a colder stream's spill gives the pages, the colder stream itself coming back whole.
+
+/// Three streams in 22 pages a card: slot 0 at `at0` rows (the one that grows), slot 1 a colder full stream (11 pages),
+/// slot 2 at 8,192 rows (6 pages); the rest free.
+fn fullUnder(f: *Fake, at0: usize) !void {
+    try f.init(3, 22);
+    const p = &f.pool;
+    if (at0 > 0) try p.ensure(0, at0);
+    try p.ensure(1, CTX);
+    try p.ensure(2, 8192);
+    if (at0 > 0) f.write(0);
+    f.write(1);
+    try p.startMapper();
+}
+
+/// The colder stream goes to the host tier, then `sl`'s need for `tokens` is met.
+fn spillColderThenNeed(f: *Fake, sl: usize, tokens: usize) !void {
+    const p = &f.pool;
+    p.spillRequest(1);
+    _ = try waitState(p, 1, &.{.out});
+    try p.need(sl, tokens);
+    try expect(p.covered(sl) >= tokens);
+}
+
+/// Slot 0 ends; the colder stream comes back whole (spilled and resumed, never lost).
+fn colderBack(f: *Fake) !void {
+    const p = &f.pool;
+    p.release(0);
+    p.resumeRequest(1);
+    _ = try waitState(p, 1, &.{ .in_done, .lost });
+    try expect(p.state(1) == .in_done);
+    p.resumed(1);
+    p.stopMapper();
+    try expect(f.check(1));
+    try expect(f.conserved());
+}
+
+test "the pool full under a long reply's growth: its need fails with its rows whole; a colder stream's spill gives it the pages and comes back whole" {
+    std.testing.log_level = .err;
+    var f: Fake = undefined;
+    try fullUnder(&f, 4096); // a reply at 4,096 rows (4 pages) growing to 16,384 (11): 7 more, 1 free
+    defer f.deinit();
+    const p = &f.pool;
+    try std.testing.expectError(error.PoolFull, p.need(0, CTX)); // the failure the lanes must never let a round reach
+    try expect(p.covered(0) >= 4096 and f.checkUnder(0, 4096)); // nothing it had is lost
+    try spillColderThenNeed(&f, 0, CTX);
+    try expect(f.checkUnder(0, 4096));
+    try colderBack(&f);
+}
+
+test "the pool full under a prompt continuation: the chunk's need fails before any row, the pass's rows whole; after a colder stream's spill the same chunk's need is met" {
+    std.testing.log_level = .err;
+    var f: Fake = undefined;
+    try fullUnder(&f, 4096); // a pass 4,096 rows in; its next chunk reaches 12,288 rows (9 pages: 5 more, 1 free)
+    defer f.deinit();
+    const p = &f.pool;
+    try std.testing.expectError(error.PoolFull, p.need(0, 12288));
+    try expect(f.checkUnder(0, 4096)); // the retry runs the same chunk on the same rows
+    try spillColderThenNeed(&f, 0, 12288);
+    try expect(f.checkUnder(0, 4096));
+    try colderBack(&f);
+}
+
+test "the pool full under a restore: its rows' need fails before anything is copied in; after a colder stream's spill the restore's pages are there" {
+    std.testing.log_level = .err;
+    var f: Fake = undefined;
+    try fullUnder(&f, 0); // a new pass restoring a kept 12,288-row state into an empty slot (9 pages: 5 free)
+    defer f.deinit();
+    const p = &f.pool;
+    try std.testing.expectError(error.PoolFull, p.need(0, 12288));
+    try spillColderThenNeed(&f, 0, 12288);
+    try colderBack(&f);
+}
+
+// fn-watchdog4c (Nov 28): fn-watchdog4b's tightoff arm, slot 0's prompt pass (19,343 rows, 156 pages a card) beside a
+// decoder the mapper had just brought back (slot 7, 52 pages, in_done): the mapper mapped the returned slot ahead to its
+// target (its need + AHEAD: 78 pages) while it sat in_done, where steal passes it by, so the pass found 152 of its 156
+// pages and its chunk failed PoolFull 152 times (2 s each) until slot 7's client left. Scaled to one layer: the lanes
+// count 4 + 11 = 15 of 15 pages; mapped ahead the return holds 6 and the pass gets 9 of its 11.
+
+test "a stream brought back is mapped no further than its need until the decode thread has it back: a prompt pass beside it gets every page the lanes counted for it" {
+    std.testing.log_level = .err;
+    var f: Fake = undefined;
+    try f.init(3, 15);
+    defer f.deinit();
+    const p = &f.pool;
+    try p.ensure(0, 8192); // the pass, 8,192 rows in: 6 pages
+    try p.ensure(1, 2048); // a decoder at 2,048 tokens: one page a buffer (4)
+    f.write(1);
+    try p.startMapper();
+    p.spillRequest(1);
+    _ = try waitState(p, 1, &.{.out});
+    p.resumeRequest(1); // the oldest spill asked back while the pass runs
+    _ = try waitState(p, 1, &.{ .in_done, .lost });
+    try expect(p.state(1) == .in_done);
+    sleepMs(50); // the mapper's idle steps: nothing for a slot in_done past its need
+    // no round takes slot 1 back (the pass runs alone); its next chunk reaches the prompt's end: 5 more pages (mapped
+    // ahead, slot 1 would hold 6 and this need fail PoolFull: the pre-fix pool)
+    _ = @atomicRmw(usize, &p.target[0], .Max, CTX, .seq_cst);
+    try p.need(0, CTX);
+    try expect(p.covered(0) >= CTX);
+    var mapped: usize = 0;
+    for (0..kvp.KINDS) |k| mapped += p.pages[1][0][k][0].items.len;
+    try expect(mapped == kvp.streamPages(1, 2048)); // 4, not 6
+    p.resumed(1); // the lanes take it back: mapped ahead from here as any running slot
+    try expect(p.target[1] >= 2048 + kvp.AHEAD);
+    p.stopMapper();
+    try expect(f.checkUnder(1, 2048));
+    try expect(f.conserved());
+}
+
+/// Watches slot `sl`'s range on card 0 for unmaps (pages taken from it), from 0.
+fn watch(f: *Fake, sl: usize) void {
+    watch_lo = @intFromPtr(f.ranges[0].ptr) + sl * f.pool.slot_bytes;
+    watch_hi = watch_lo + f.pool.slot_bytes;
+    watched_unmaps.store(0, .monotonic);
+}
+
+fn unwatch() void {
+    watch_lo = 0;
+    watch_hi = 0;
+}
+
+test "fair: a fill mapped chunk by chunk under the chunk rule never takes a decoder's pages ahead of it" {
+    var f: Fake = undefined;
+    try f.init(2, 12);
+    defer f.deinit();
+    defer unwatch();
+    const p = &f.pool;
+    watch(&f, 0);
+    try p.startMapper();
+    // a decoder at 3,000 rows: its next forward's rows, and the mapper's AHEAD past them (6 pages)
+    try p.need(0, 3000 + 17 + kvp.slack());
+    const target = @atomicLoad(usize, &p.target[0], .seq_cst);
+    try waitCovered(p, 0, target);
+    // a long prompt beside it, its chunks asked for one by one while the chunk rule lets them
+    var slots = [_]fair.Slot{ .{ .kind = .decoding, .pos = 3000, .admitted = 2 }, .{ .kind = .filling, .prompt = 16000, .admitted = 1 } };
+    const v: fair.View = .{ .slots = &slots, .capacity = 12, .layers = 1, .ctx = CTX };
+    var end: usize = 1024;
+    while (v.chunkFits(1, end)) : (end += 1024) {
+        try p.need(1, end + kvp.slack()); // what the prompt chunk's forward waits for
+        slots[1].pos = end;
+    }
+    try expect(end == 4096); // 3,072 rows in: the next chunk would need the decoder's reserve, so the fill waits
+    sleepMs(30); // the mapper done with both targets
+    try expect(watched_unmaps.load(.monotonic) == 0);
+    try expect(p.covered(0) >= target and p.covered(1) >= 3072 + kvp.slack());
+    try expect(!@atomicLoad(bool, &p.starved, .seq_cst));
+    // the decoder grows past the reserve the fill left it: it is the fill's pages ahead that go, never below its
+    // rows, and the chunk rule keeps the fill waiting
+    try p.need(0, 4096 + 17 + kvp.slack());
+    slots[0].pos = 4096;
+    try expect(p.covered(1) >= 3072 + kvp.slack());
+    try expect(!v.chunkFits(1, 4096));
+    p.stopMapper();
+    try expect(f.conserved());
+}
+
+test "a fill that asks for its whole prompt at once (the old start) takes the decoder's pages ahead of it" {
+    var f: Fake = undefined;
+    try f.init(2, 12);
+    defer f.deinit();
+    defer unwatch();
+    const p = &f.pool;
+    watch(&f, 0);
+    try p.startMapper();
+    try p.need(0, 3000 + 17 + kvp.slack());
+    const target = @atomicLoad(usize, &p.target[0], .seq_cst);
+    try waitCovered(p, 0, target);
+    try p.need(1, 1024 + kvp.slack());
+    _ = @atomicRmw(usize, &p.target[1], .Max, 16000 + kvp.slack(), .seq_cst); // beginSlot's poolWant
+    for (0..2000) |_| {
+        if (watched_unmaps.load(.monotonic) > 0) break;
+        sleepMs(1);
+    }
+    p.stopMapper();
+    try expect(watched_unmaps.load(.monotonic) > 0); // pages above the decoder's hard need, below its target
+    try expect(f.conserved());
+}
+
+/// FlashLanes.unspill then releaseFn's poolRelease, as a stream that ends while spilled has them (the pool's side).
+fn endSpilled(p: *kvp.Pool, sl: usize) !void {
+    for (0..100_000) |_| {
+        switch (p.state(sl)) {
+            .none => break,
+            .out => {
+                p.dropSpilled(sl);
+                break;
+            },
+            .in_done => {
+                p.resumed(sl);
+                break;
+            },
+            .failed, .lost => {
+                p.acknowledge(sl);
+                break;
+            },
+            .out_req, .in_req => if (p.cancel(sl)) continue,
+            .out_working, .in_working => {},
+        }
+        var ts: std.c.timespec = .{ .sec = 0, .nsec = 50_000 };
+        _ = std.c.nanosleep(&ts, null);
+    } else return error.Timeout;
+    p.release(sl);
+}
+
+test "fn-final (the stall-1 question): after a load with spills, resumes, a return not yet taken back and ends while spilled drains, no page is lost or held: every slot idle, room back to the capacity, no host copy; twenty such loads leave the same idle pool, and a new load reaches every page" {
+    std.testing.log_level = .err;
+    var f: Fake = undefined;
+    const cap: usize = 30;
+    try f.init(4, cap);
+    defer f.deinit();
+    const p = &f.pool;
+    try p.startMapper();
+    var cycle: usize = 0;
+    while (cycle < 20) : (cycle += 1) {
+        // four streams: two long, two short (8 pages a card of the 30 held as surplus from the last cycle, or new)
+        try p.need(0, 8192);
+        try p.need(1, 4096);
+        try p.need(2, 8192);
+        try p.need(3, 2048);
+        // slot 1 spills and comes back (taken back: resumed), slot 2 spills and ends on the host tier
+        p.spillRequest(1);
+        _ = try waitState(p, 1, &.{.out});
+        p.spillRequest(2);
+        _ = try waitState(p, 2, &.{.out});
+        p.resumeRequest(1);
+        _ = try waitState(p, 1, &.{ .in_done, .lost });
+        try expect(p.state(1) == .in_done);
+        p.resumed(1);
+        try endSpilled(p, 2); // ended while out: its host copy dropped
+        // slot 3 spills and is brought back by the mapper, and its stream ends before the lanes take it back (stall
+        // 1's state: in_done, mapped no further than its need, unstealable until acknowledged)
+        p.spillRequest(3);
+        _ = try waitState(p, 3, &.{.out});
+        p.resumeRequest(3);
+        _ = try waitState(p, 3, &.{ .in_done, .lost });
+        try expect(p.state(3) == .in_done);
+        try endSpilled(p, 3);
+        // slot 0 spills, its resume is asked, and it ends while that resume is pending or done
+        p.spillRequest(0);
+        _ = try waitState(p, 0, &.{.out});
+        p.resumeRequest(0);
+        try endSpilled(p, 0);
+        // slot 1 ends on the cards
+        p.release(1);
+        // idle: nothing spilled or moving, no need, no host copy, every page the pool's to give
+        for (0..4) |sl| {
+            try expect(p.state(sl) == .none);
+            try expect(@atomicLoad(usize, &p.hard[sl], .seq_cst) == 0 and @atomicLoad(usize, &p.target[sl], .seq_cst) == 0);
+            for (0..R) |r| try expect(p.host[sl][r] == null);
+        }
+        try expect(!p.busy());
+        try expect(p.room() == cap); // the expected value: the whole capacity (no fixed reservation in the pool)
+        try expect(p.hostHeld() == 0);
+        try expect(p.created <= cap);
+    }
+    // a new load reaches every page: two streams at the slot's whole range (11 + 11) and one at 8,192 rows (6): 28 of
+    // the 30, from the free list and the ended streams' surplus (steal), with nothing to spare for a leak
+    try p.need(0, CTX);
+    try p.need(1, CTX);
+    try p.need(2, 8192);
+    try expect(p.covered(0) >= CTX and p.covered(1) >= CTX and p.covered(2) >= 8192);
+    p.stopMapper();
+    try expect(f.conserved()); // every page made is free or mapped, on every card
+    try expect(p.created <= cap);
 }

@@ -71,6 +71,19 @@ pub const Slow = struct {
         const hang = std.mem.indexOf(u8, prompt, "@hang") != null;
         const wait = std.mem.indexOf(u8, prompt, "@wait") != null;
         const hold = std.mem.indexOf(u8, prompt, "@hold") != null;
+        // error_status_test.zig's ends (fn-final): the engine fails before any token ("@poolfull": the KV pool's
+        // PoolFull, "@internal": an internal error, "@engcancel": the engine cancels on its own), or after 3 tokens
+        // ("@poolmid", "@internalmid")
+        if (std.mem.indexOf(u8, prompt, "@poolfull") != null) return sink.event(sink.ctx, id, &.{ .finished = .{ .reason = .failed, .message = "PoolFull" } });
+        if (std.mem.indexOf(u8, prompt, "@internal\"") != null or std.mem.indexOf(u8, prompt, "@internal ") != null) return sink.event(sink.ctx, id, &.{ .finished = .{ .reason = .failed, .message = "SpillLost" } });
+        if (std.mem.indexOf(u8, prompt, "@engcancel") != null) return sink.event(sink.ctx, id, &.{ .finished = .{ .reason = .cancelled } });
+        // "@neverfit": the lane host's never-fit end (a prompt the KV pool can never hold), before any token
+        if (std.mem.indexOf(u8, prompt, "@neverfit") != null) return sink.event(sink.ctx, id, &.{ .finished = .{ .reason = .failed, .message = api.never_fits_prefix ++ "This server's maximum context length is 1000 tokens for one request (all of its KV pool, with nothing else running), but the prompt has 3000 tokens: it can never fit, so it ended at once instead of waiting. Compact or shorten the conversation." } });
+        if (std.mem.indexOf(u8, prompt, "@latefail") != null) { // PoolFull after 500 ms of silence (a keepalive opened the stream)
+            std.Io.sleep(s.io, .fromMilliseconds(500), .awake) catch {};
+            return sink.event(sink.ctx, id, &.{ .finished = .{ .reason = .failed, .message = "PoolFull" } });
+        }
+        const fail_mid: ?[]const u8 = if (std.mem.indexOf(u8, prompt, "@poolmid") != null) "PoolFull" else if (std.mem.indexOf(u8, prompt, "@internalmid") != null) "SpillLost" else null;
         // a long prefill: nothing for 800 ms ("@wait"), or nothing until stopped ("@hang")
         var quiet: u32 = 0;
         while (hang or (wait and quiet < 80) or (hold and !s.release.load(.acquire))) : (quiet += 1) {
@@ -83,6 +96,7 @@ pub const Slow = struct {
         while (true) : (n += 1) {
             if (s.halted.load(.acquire)) return sink.event(sink.ctx, id, &.{ .finished = .{ .reason = .failed, .message = s.reason } });
             if (s.cancelled.load(.acquire) == id) return sink.event(sink.ctx, id, &.{ .finished = .{ .reason = .cancelled } });
+            if (fail_mid) |m| if (n == 3) return sink.event(sink.ctx, id, &.{ .finished = .{ .reason = .failed, .message = m } });
             if (!long and n == 12) return sink.event(sink.ctx, id, &.{ .finished = .{ .reason = .stop } });
             sink.event(sink.ctx, id, &.{ .tokens = word });
             std.Io.sleep(s.io, .fromMilliseconds(15), .awake) catch {};

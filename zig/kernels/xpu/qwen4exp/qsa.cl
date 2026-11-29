@@ -1110,3 +1110,268 @@ KERNEL(512) void qsa_select3h(global const float *SC, global int *IDS, global in
   local uint res_l[3];
   qsa_select3_run(512, SC, IDS, NKR, SPR, maxblocks, pos0, POS, hist, sg_l, res_l);
 }
+
+// ------------------------------------------------------------------ selection, split form (Q4_QSA_SPLIT=1)
+
+// fn-headsel (only in the rows_qsasp_q4 image, -DQSA_SPLIT: every other image preprocesses to the same source as
+// before). A decode / verify / head launch of n <= QSA_DEC_ROWS rows runs qsa_select3 as one 1,024-thread work-group a
+// row: at 250K one Xe core walks 62.5K scores ~6 times (16 serial iterations a sweep), 93 us a head launch. Here the row
+// is cut into chunks over an (n, G) grid (G work-groups a row, G = min(16, 32 / n): one launch fills the 32 Xe cores), each
+// work-group selects its chunk's TOP picks (qsa_select3's search and emit on the chunk), then one work-group a row selects
+// the row's TOP among the chunks' picks (qsa_sp_merge). What it computes is qsa_select3's, id for id:
+//   - the order: block a before block b iff key(a) > key(b), or key(a) == key(b) and a < b (a total order: blocks are
+//     distinct). qsa_select3's picks are the row's first TOP blocks in it (the keys above the cut, then the first `need`
+//     at the cut in ascending block order), written in ascending block order.
+//   - a chunk's picks are the chunk's first TOP blocks in the same order (the same search on the chunk's keys; a chunk of
+//     at most TOP blocks: all of them). A block among the row's first TOP has fewer than TOP blocks before it in the row,
+//     so fewer than TOP before it in its chunk: it is among its chunk's picks. So the row's first TOP are the first TOP
+//     of the union of the chunks' picks, in the same order.
+//   - the merge runs the same search on the picks' keys (the same uint keys, stored), in position order: chunk g's picks
+//     at slots g x TOP.. in ascending block order, chunks in block order, every chunk but the last exactly TOP picks
+//     (chunks of >= QSA_SP_CH > TOP blocks), so the positions are contiguous and ascending in block. Ties at the cut go
+//     to the lowest positions = the lowest blocks, and a pick's slot is its rank among the picks in position order =
+//     ascending block order: the same int4 ids at the same slots, the same tail ids, NKR and SPR; IDS slots past them
+//     untouched, as qsa_select3 leaves them.
+//   - a row of complete <= QSA_SP_DMAX blocks (two sweeps or fewer: no gain from a split) is qsa_select3 itself on work-
+//     group (row, 0) (the same search and emit on the whole row) and the merge leaves it; a dense row (complete <= TOP)
+//     is left to the merge, which writes NKR = end and SPR = 0 and leaves IDS untouched.
+// Scratch: CK / CB, (rows x G x TOP) uints / ints at the launch's first row; the launch's rows each their own G x TOP.
+#ifdef QSA_SPLIT
+#define QSA_SP_NT 1024  // threads a work-group (4 x 1,024 keys a sweep iteration)
+#define QSA_SP_CH 4096  // a chunk's least length: one sweep iteration; > TOP
+#define QSA_SP_DMAX 8192 // complete <= this: qsa_select3's work-group alone (direct)
+
+// the chunk length of a row of `complete` blocks over G work-groups: a multiple of 4, at least QSA_SP_CH
+static inline int qsa_sp_chunk(int complete, int G) {
+  const int c = (complete + G - 1) / G;
+  return max(QSA_SP_CH, (c + 3) & ~3);
+}
+
+// keys of positions b .. b + 3 of a source (b a multiple of 4): scores as their order-preserving keys (fsrc) or stored
+// keys; positions at or past lim read as 0 bits (never counted by the caller)
+static inline uint4 qsa_sp_ld4(const global uint *src, int fsrc, int b, int lim) {
+  uint4 u = (uint4)(0u);
+  if (b + 3 < lim) u = vload4(0, src + b);
+  else {
+    if (b < lim) u.s0 = src[b];
+    if (b + 1 < lim) u.s1 = src[b + 1];
+    if (b + 2 < lim) u.s2 = src[b + 2];
+  }
+  if (fsrc) u = (uint4)(qsa_key(as_float(u.s0)), qsa_key(as_float(u.s1)), qsa_key(as_float(u.s2)), qsa_key(as_float(u.s3)));
+  return u;
+}
+
+// qsa_select3_run's search on positions 0 .. n - 1 of src (n > TOP), step for step: (prefix, hi, need) at its end into
+// *o_prefix / *o_hi / *o_need (scalars: a vector return through the barriers misread lanes on the CPU runtime)
+static inline void qsa_sp_cut(const global uint *src, int fsrc, int n, local uint *hist, local uint *sg_l, local uint *res_l,
+                              uint *o_prefix, int *o_hi, uint *o_need) {
+  const int NT = QSA_SP_NT;
+  const int tid = get_local_id(0), sg = get_sub_group_id(), sl = get_sub_group_local_id();
+  const int nsg = NT / 16, spt = QSA_SB / NT, step = 4 * NT;
+  uint kmax = 0u, kmin = 0xFFFFFFFFu;
+  for (int b = 4 * tid; b < n; b += step) {
+    const uint4 k = qsa_sp_ld4(src, fsrc, b, n);
+    kmax = max(kmax, k.s0);
+    kmin = min(kmin, k.s0);
+    if (b + 1 < n) {
+      kmax = max(kmax, k.s1);
+      kmin = min(kmin, k.s1);
+    }
+    if (b + 2 < n) {
+      kmax = max(kmax, k.s2);
+      kmin = min(kmin, k.s2);
+    }
+    if (b + 3 < n) {
+      kmax = max(kmax, k.s3);
+      kmin = min(kmin, k.s3);
+    }
+  }
+  kmax = sub_group_reduce_max(kmax);
+  kmin = sub_group_reduce_min(kmin);
+  if (sl == 0) {
+    sg_l[sg] = kmax;
+    sg_l[QSA_S3SG + sg] = kmin;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  uint mx = 0u, mn = 0xFFFFFFFFu;
+  for (int i = sl; i < nsg; i += 16) {
+    mx = max(mx, sg_l[i]);
+    mn = min(mn, sg_l[QSA_S3SG + i]);
+  }
+  mx = sub_group_reduce_max(mx);
+  mn = sub_group_reduce_min(mn);
+  barrier(CLK_LOCAL_MEM_FENCE);
+  int hi = (mx == mn) ? 0 : 32 - (int)clz(mx ^ mn); // bits [hi, 32) are common
+  uint prefix = hi >= 32 ? 0u : (mx >> hi) << hi;
+  uint need = QSA_TOP;
+#pragma unroll 1
+  while (hi > 0) {
+    const int sh = max(hi - QSA_SW, 0);
+    const uint mask = (1u << (hi - sh)) - 1u;
+    for (int i = tid; i < QSA_SB; i += NT) hist[i] = 0u;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const uint ph = qsa_shr(prefix, hi);
+    for (int b0 = 0; b0 < n; b0 += step) { // uniform trip count: the sub-group calls below need every lane
+      const int b = b0 + 4 * tid;
+      const uint4 k = qsa_sp_ld4(src, fsrc, b, n);
+      qsa_hist1(hist, k.s0, b < n, hi, ph, sh, mask, sl);
+      qsa_hist1(hist, k.s1, b + 1 < n, hi, ph, sh, mask, sl);
+      qsa_hist1(hist, k.s2, b + 2 < n, hi, ph, sh, mask, sl);
+      qsa_hist1(hist, k.s3, b + 3 < n, hi, ph, sh, mask, sl);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const int top = QSA_SB - 1 - spt * tid;
+    uint own = 0u;
+    for (int j = 0; j < spt; ++j) own += hist[top - j];
+    const uint s_in = qsa_wg_scan2n(own, 0u, sg_l).x;
+    const uint s_ex = s_in - own;
+    if (s_ex < need && need <= s_in) {
+      uint cum = s_ex;
+      int c = top;
+      for (int j = 0; j < spt; ++j, --c) {
+        const uint h = hist[c];
+        if (cum + h >= need) break;
+        cum += h;
+      }
+      res_l[0] = prefix | ((uint)c << sh);
+      res_l[1] = need - cum;
+      res_l[2] = hist[c];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    prefix = res_l[0];
+    need = res_l[1];
+    const uint grp = res_l[2];
+    hi = sh;
+    if (need == grp) break; // the cut bin taken whole: the picks are fixed at prefix bits [hi, 32)
+  }
+  *o_prefix = prefix;
+  *o_hi = hi;
+  *o_need = need;
+}
+
+// qsa_select3_run's emit on positions 0 .. n - 1 of src with the cut: a pick's slot is its rank among the picks in
+// position order. To ids (ock null: block bsrc[i], or bbase + i without bsrc; 4 ids a block) or as candidates
+// (ock[slot] = its key, ocb[slot] = bbase + i)
+static inline void qsa_sp_emit(const global uint *src, int fsrc, int n, uint prefix, int hi, uint need, global uint *ock,
+                               global int *ocb, int bbase, const global int *bsrc, global int *ids, local uint *sg_l) {
+  const int tid = get_local_id(0), step = 4 * QSA_SP_NT;
+  const uint cutp = qsa_shr(prefix, hi);
+  const int per = ((n + step - 1) / step) * 4;
+  const int c0 = min(tid * per, n), c1 = min(c0 + per, n);
+  uint na = 0u, nt = 0u;
+  for (int b = c0; b < c1; b += 4) {
+    const uint4 v = qsa_sp_ld4(src, fsrc, b, c1);
+    const uint k[4] = {qsa_shr(v.s0, hi), qsa_shr(v.s1, hi), qsa_shr(v.s2, hi), qsa_shr(v.s3, hi)};
+    for (int j = 0; j < 4 && b + j < c1; ++j) {
+      if (k[j] > cutp) na++;
+      else if (k[j] == cutp) nt++;
+    }
+  }
+  const uint2 inc = qsa_wg_scan2n(na, nt, sg_l);
+  uint ab = inc.x - na, tb = inc.y - nt;
+  for (int b = c0; b < c1; b += 4) {
+    const uint4 v = qsa_sp_ld4(src, fsrc, b, c1);
+    const uint kf[4] = {v.s0, v.s1, v.s2, v.s3};
+    for (int j = 0; j < 4 && b + j < c1; ++j) {
+      const int i = b + j;
+      const uint k = qsa_shr(kf[j], hi);
+      int at = -1;
+      if (k > cutp) {
+        at = (int)(ab + min(tb, need));
+        ab++;
+      } else if (k == cutp) {
+        if (tb < need) at = (int)(ab + tb);
+        tb++;
+      }
+      if (at >= 0) {
+        if (ock) {
+          ock[at] = kf[j];
+          ocb[at] = bbase + i;
+        } else {
+          const int bb = bsrc ? bsrc[i] : bbase + i;
+          vstore4((int4)(bb * QSA_RATIO, bb * QSA_RATIO + 1, bb * QSA_RATIO + 2, bb * QSA_RATIO + 3), at, ids);
+        }
+      }
+    }
+  }
+}
+
+// the incomplete tail's ids, NKR and SPR of a sparse row (qsa_select3's, by work-item 0)
+static inline void qsa_sp_tail(global int *ids, global int *NKR, global int *SPR, int row, int end, int complete) {
+  if (get_local_id(0) == 0) {
+    for (int t = QSA_RATIO * complete; t < end; ++t) ids[QSA_TOP * QSA_RATIO + (t - QSA_RATIO * complete)] = t;
+    NKR[row] = QSA_TOP * QSA_RATIO + (end - QSA_RATIO * complete);
+    SPR[row] = 1;
+  }
+}
+
+// grid (rows, G): work-group (row, g) selects chunk g's picks into CK / CB, or (complete <= QSA_SP_DMAX) work-group
+// (row, 0) is qsa_select3 on the row; a dense row: nothing (the merge writes it)
+KERNEL(1024) void qsa_sp_part(global const float *SC, global uint *CK, global int *CB, global int *IDS, global int *NKR,
+                              global int *SPR, int maxblocks, int pos0, global const int *POS, int G) {
+  local uint hist[QSA_SB];
+  local uint sg_l[2 * QSA_S3SG];
+  local uint res_l[3];
+  const int row = get_group_id(0), g = get_group_id(1);
+  const int end = (POS ? POS[row] : pos0 + row) + 1;
+  const int complete = end / QSA_RATIO;
+  if (complete <= QSA_TOP) return;
+  const global uint *sc = (const global uint *)(SC + (long)row * maxblocks);
+  if (complete <= QSA_SP_DMAX) {
+    if (g != 0) return;
+    global int *ids = IDS + (long)row * QSA_IDW;
+    uint prefix, need;
+    int hi;
+    qsa_sp_cut(sc, 1, complete, hist, sg_l, res_l, &prefix, &hi, &need);
+    qsa_sp_emit(sc, 1, complete, prefix, hi, need, 0, 0, 0, 0, ids, sg_l);
+    qsa_sp_tail(ids, NKR, SPR, row, end, complete);
+    return;
+  }
+  const int ch = qsa_sp_chunk(complete, G), ng = (complete + ch - 1) / ch;
+  if (g >= ng) return;
+  const int b0 = g * ch, n = min(ch, complete - b0);
+  global uint *ck = CK + ((long)row * G + g) * QSA_TOP;
+  global int *cb = CB + ((long)row * G + g) * QSA_TOP;
+  if (n <= QSA_TOP) { // the last chunk, short: every block a pick, in block order
+    for (int i = get_local_id(0); i < n; i += QSA_SP_NT) {
+      ck[i] = qsa_key(as_float(sc[b0 + i]));
+      cb[i] = b0 + i;
+    }
+    return;
+  }
+  uint prefix, need;
+  int hi;
+  qsa_sp_cut(sc + b0, 1, n, hist, sg_l, res_l, &prefix, &hi, &need);
+  qsa_sp_emit(sc + b0, 1, n, prefix, hi, need, ck, cb, b0, 0, 0, sg_l);
+}
+
+// one work-group a row: the row's TOP picks among its chunks' (CK / CB as qsa_sp_part left them), into IDS / NKR / SPR;
+// a direct row (complete <= QSA_SP_DMAX) is left as qsa_sp_part wrote it; a dense row: NKR = end, SPR = 0, IDS untouched
+KERNEL(1024) void qsa_sp_merge(global const uint *CK, global const int *CB, global int *IDS, global int *NKR, global int *SPR,
+                               int pos0, global const int *POS, int G) {
+  local uint hist[QSA_SB];
+  local uint sg_l[2 * QSA_S3SG];
+  local uint res_l[3];
+  const int row = get_group_id(0);
+  const int end = (POS ? POS[row] : pos0 + row) + 1;
+  const int complete = end / QSA_RATIO;
+  if (complete <= QSA_TOP) {
+    if (get_local_id(0) == 0) {
+      NKR[row] = end;
+      SPR[row] = 0;
+    }
+    return; // dense: IDS untouched, as the reference leaves it
+  }
+  if (complete <= QSA_SP_DMAX) return;
+  const int ch = qsa_sp_chunk(complete, G), ng = (complete + ch - 1) / ch;
+  const int n = QSA_TOP * (ng - 1) + min(QSA_TOP, complete - (ng - 1) * ch);
+  const global uint *ck = CK + (long)row * G * QSA_TOP;
+  const global int *cb = CB + (long)row * G * QSA_TOP;
+  global int *ids = IDS + (long)row * QSA_IDW;
+  uint prefix, need;
+  int hi;
+  qsa_sp_cut(ck, 0, n, hist, sg_l, res_l, &prefix, &hi, &need);
+  qsa_sp_emit(ck, 0, n, prefix, hi, need, 0, 0, 0, cb, ids, sg_l);
+  qsa_sp_tail(ids, NKR, SPR, row, end, complete);
+}
+#endif

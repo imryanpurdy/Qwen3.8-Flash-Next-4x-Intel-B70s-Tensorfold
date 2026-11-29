@@ -399,9 +399,10 @@ test "image reuse: a cancelled image pass and an evicting cache leave later turn
     const ub = try user(a, "Describe it.", &.{try picture(a, 'b', 12)});
     const a1 = try conv(a, &.{ system, ua });
     h.cancel_at = 1; // the pass is cancelled in the middle of the image prompt, as a client leaving does
-    const cancelled = try h.ask(a, a1);
-    try t.expectEqualStrings("cancelled", cancelled.finish);
-    try t.expectEqual(@as(usize, 0), cancelled.tokens.len);
+    // fn-final: the harness cancels in the engine, not through the reply (a leaving client's reply never reaches its
+    // finish; the cancel route's does, as "cancelled"), so the reply reads an engine that stopped under it: a 503, not
+    // a 200 "cancelled" (the Nov 29 ruling: no error as HTTP 200)
+    try t.expectError(error.Refused, h.ask(a, a1));
     const retried = try h.ask(a, a1);
     try t.expectEqual(@as(usize, 12), retried.rows);
     try expectFresh(a, small, a1, retried);

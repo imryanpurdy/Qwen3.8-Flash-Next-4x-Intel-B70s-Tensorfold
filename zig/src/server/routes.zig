@@ -75,8 +75,14 @@ fn consumeBody(conn: *Conn, a: Allocator) bool {
 /// Python's ``json.dumps(payload)`` sent as a JSON reply.
 pub fn sendValue(conn: *Conn, a: Allocator, code: u16, payload: json.Value) void {
     const body = json.stringify(a, payload, .{}) catch return;
+    // fn-final (the Nov 29 ruling): every 503 a JSON reply carries says when to retry (capacity: the engine had no room)
+    if (code == 503) return conn.sendJsonWith(code, body, &.{.{ "Retry-After", std.fmt.comptimePrint("{d}", .{capacity_retry_s}) }});
     conn.sendJson(code, body);
 }
+
+/// Seconds a request refused for capacity (a 503 JSON reply: the KV pool or lanes had no room, the engine stalled) is
+/// told to wait before it is sent again (Retry-After).
+pub const capacity_retry_s = 5;
 
 pub fn unknown(conn: *Conn, a: Allocator) void {
     const message = std.fmt.allocPrint(a, "unknown path {s}", .{conn.requestPath(a)}) catch return;

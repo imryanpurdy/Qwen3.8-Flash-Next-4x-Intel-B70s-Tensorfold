@@ -32,6 +32,11 @@ test {
 }
 
 test {
+    _ = @import("lane_host_progress.zig");
+    _ = @import("lane_host_progress_test.zig");
+}
+
+test {
     _ = @import("lane_wait_reason_test.zig");
     _ = @import("wait_reason.zig");
 }

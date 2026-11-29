@@ -61,7 +61,8 @@ fn choose(h: *LaneHost) ?usize {
     head.wait_reason = room;
     if (head.waits_since == null) head.waits_since = h.admissions;
     // it waits on the streams admitted before it waited: while one runs, later requests that fit go first; then none do
-    for (h.admitted.items) |j| if (j.seq < head.waits_since.?) {
+    // (none at all once the progress watchdog rescued it: first in the queue, no later request passes it)
+    for (h.admitted.items) |j| if (j.seq < head.waits_since.? and !head.watch.front) {
         for (h.queued.items[first + 1 ..], first + 1..) |j2, i| {
             j2.wait_reason = passedFor(h, j2) orelse if (fits(h, j2)) return i else room;
         }
